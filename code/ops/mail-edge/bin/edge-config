@@ -249,10 +249,12 @@ def check(cfg: Config, role: str) -> list[str]:
             ("SPOOL_MAX_BYTES", 104857600, 1 << 42), ("SPOOL_MIN_FREE_BYTES", 104857600, 1 << 42),
             ("FUZZY_SPAM_FLAG", 1, 99), ("CERT_WARN_DAYS", 1, 60), ("ALERT_REPEAT_HOURS", 1, 168),
             ("MAIN_SILENCE_MINUTES", 10, 1440), ("SUBMIT_MAX_RCPTS", 1, 1000),
-            ("SCAN_MAX_RATE", 1, 500),
+            ("SCAN_MAX_RATE", 1, 500), ("LOG_RETENTION_DAYS", 1, 90), ("EVENTS_RETENTION_DAYS", 1, 90),
         ):
             if cfg.values.get(key) and not low <= cfg.int(key) <= high:
                 errors.append(f"{key} must be between {low} and {high}")
+        if "EVENT_RETENTION_DAYS" in cfg.values:
+            errors.append("EVENT_RETENTION_DAYS is no longer used: EVENTS_RETENTION_DAYS (read event files only)")
         if cfg.values.get("REJECT_SCORE") and not 6 < cfg.float("REJECT_SCORE") <= 100:
             # Above 6: the two free blocklists (3.0 each, edge_rspamd_feeds.py)
             # together must never reach a reject.

@@ -12,14 +12,14 @@ passes everything else here with `podman exec`.
                                    read the user's step-up token from stdin
     address retire ADDRESS         read the user's step-up token from stdin
     address unpause                lift the pause after the global daily cap
-    account show ADDRESS           trust level and its facts, usage, send state, cohorts
+    account show ADDRESS           trust level and its facts, usage, send state, cohort number
     account hold|release|block|unblock ADDRESS [REASON]
     account level ADDRESS 0|1|auto
     account close ADDRESS --yes REASON
                                    retire every address of the account (never automatic)
-    cohort list                    cohort holds (number, cohort id, state)
-    cohort show HOLD|COHORT        members of a cohort (by hold number or cohort id)
-    cohort release HOLD            end a cohort hold
+    cohort list                    cohort holds (cohort number, state, reason)
+    cohort show NUMBER             accounts of a cohort, by their hosted addresses
+    cohort release NUMBER          end a cohort hold
     outbox [--state S]             outgoing messages and their state
     outbox release ID              a message held by out1's scan goes back to the queue
     outbox drop ID                 refuse a message that has not been submitted
@@ -348,9 +348,8 @@ def cmd_account(args):
             info = {**dict(acct), "level": level, "facts": OUT.account_facts(cfg, conn, acct),
                     "caps": {**OUT.caps_of(cfg, level), "reply_per_day": cfg.int("REPLY_RCPTS_PER_DAY", 100)},
                     "usage": OUT._usage(conn, iss, sub, now), "cohort_exempt": OUT.cohort_exempt(cfg, conn, acct),
-                    "cohorts": OUT.cohorts_of(cfg, conn, iss, sub),
                     "addresses": [dict(r) for r in conn.execute(
-                        "SELECT address, status, created_prefix FROM addresses WHERE iss = ? AND sub = ?", (iss, sub))]}
+                        "SELECT address, status FROM addresses WHERE iss = ? AND sub = ?", (iss, sub))]}
             say(json.dumps(info, indent=1, sort_keys=True))
             return 0
         reason = " ".join(rest)[:200] or "operator"
@@ -381,30 +380,27 @@ def cmd_account(args):
 
 
 def cmd_cohort(args):
-    cfg = C.config()
     conn = S.connect()
     try:
         if args == ["list"]:
             for r in conn.execute("SELECT * FROM cohort_holds ORDER BY held_at DESC LIMIT 200"):
                 state = "held" if r["released_at"] is None else f"released {C.iso(r['released_at'])}"
-                say(f"{r['id']:>5} {r['cohort']:36} {state:30} {C.iso(r['held_at'])} {r['reason']}")
+                say(f"cohort {r['cohort']:<8} {state:30} {C.iso(r['held_at'])} {r['reason']}")
             return 0
+        if len(args) == 2 and args[0] in ("show", "release") and not args[1].isdigit():
+            return fail("a cohort is a number (see 'cohort list' or 'account show')", 2)
         if len(args) == 2 and args[0] == "show":
-            cohort = OUT.find_cohort(conn, args[1])
-            if cohort is None:
-                return fail("no such cohort: give a hold number from 'cohort list' or a cohort id "
-                            "(PREFIXHASH@START) from 'account show'", 2)
-            for m in OUT.cohort_members(cfg, conn, cohort):
+            for m in OUT.cohort_members(conn, args[1]):
                 say(f"{m['address']:40} {m['status']:9} created {C.iso(m['created_at'])} "
                     f"first sent {C.iso(m['first_sent_at']) if m['first_sent_at'] else '-':20} {m['send_state']}")
             return 0
         if len(args) == 2 and args[0] == "release":
             result = OUT.release_cohort(conn, args[1])
-            say(f"{args[1]}: {result}")
+            say(f"cohort {args[1]}: {result}")
             return 0 if result == "released" else 1
     finally:
         conn.close()
-    return fail("usage: cohort list | show HOLD|COHORT | release HOLD", 2)
+    return fail("usage: cohort list | show NUMBER | release NUMBER", 2)
 
 
 def cmd_outbox(args):

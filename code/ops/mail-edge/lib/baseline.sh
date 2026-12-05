@@ -171,8 +171,18 @@ baseline_host() {
         | write_file 0644 root:root /etc/systemd/system.conf.d/50-mail-edge-watchdog.conf \
         && systemctl daemon-reexec || true
 
+    # Journal: the mail container's Postfix and rspamd lines carry sender and
+    # recipient addresses. A fixed retention of LOG_RETENTION_DAYS for the
+    # whole journal of this single-purpose host; one journal file per day,
+    # so a line is gone at most one day after the limit. Nothing is passed
+    # on to a syslog daemon (no copy in /var/log with its own rotation).
+    local log_days
+    log_days="$(cfg LOG_RETENTION_DAYS 7)"
+    if grep -Eqs '^[^#]*imjournal' /etc/rsyslog.conf /etc/rsyslog.d/*.conf; then
+        die "rsyslog reads the journal directly (imjournal in /etc/rsyslog.conf or /etc/rsyslog.d): mail log lines would be kept in /var/log beyond LOG_RETENTION_DAYS; remove that module or rsyslog, then re-run"
+    fi
     install -d -m 0755 /etc/systemd/journald.conf.d
-    printf '[Journal]\nStorage=persistent\nSystemMaxUse=400M\nMaxRetentionSec=1month\n' \
+    printf '[Journal]\nStorage=persistent\nSystemMaxUse=400M\nMaxRetentionSec=%sday\nMaxFileSec=1day\nForwardToSyslog=no\n' "$log_days" \
         | write_file 0644 root:root /etc/systemd/journald.conf.d/50-mail-edge.conf \
         && systemctl restart systemd-journald || true
 }

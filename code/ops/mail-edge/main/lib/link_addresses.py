@@ -2,9 +2,9 @@
 
 Entry points:
   assign(token, local_part, client_ip)
-                                a user adds an address (step-up token); a
-                                keyed hash of the client's network prefix is
-                                kept for the cohort rule
+                                a user adds an address (step-up token); the
+                                client's network prefix places the account
+                                in a cohort (a fixed, opaque number)
   retire(token, address)        a user retires one of their addresses (step-up token)
   sync_accounts()               Keycloak sync: an account that is disabled or
                                 deleted suspends its addresses, enabled again
@@ -15,7 +15,8 @@ Entry points:
                                 account (mail-edge-main account close) and
                                 deletes its contact hashes
   expire_prefixes()             deletes prefix hashes after
-                                CONTACT_PREFIX_RETENTION_DAYS
+                                CONTACT_PREFIX_RETENTION_DAYS (cohort
+                                numbers stay)
   unpause_assignments()         operator lifts the global daily-cap pause
 
 Every action and every refusal is appended to the audit log
@@ -170,10 +171,15 @@ def account_key(iss: str, sub: str) -> str:
     return hashlib.sha256(f"{iss}\n{sub}".encode()).hexdigest()[:12]
 
 
-def cohort_id(cfg: Config, prefix_hash: str, created_at: int) -> str:
-    """'<prefix hash>@<start of the COHORT_WINDOW_HOURS window>'."""
+def cohort_number(conn: sqlite3.Connection, cfg: Config, prefix_hash: str, now: int) -> int:
+    """The cohort of this prefix hash in the current COHORT_WINDOW_HOURS
+    window, created on first use (inside the caller's transaction)."""
     width = cfg.int("COHORT_WINDOW_HOURS", 24) * 3600
-    return f"{prefix_hash}@{created_at - created_at % width}"
+    start = now - now % width
+    conn.execute("INSERT OR IGNORE INTO cohorts (prefix_hash, window_start, created_at) VALUES (?, ?, ?)",
+                 (prefix_hash, start, now))
+    return conn.execute("SELECT id FROM cohorts WHERE prefix_hash = ? AND window_start = ?",
+                        (prefix_hash, start)).fetchone()["id"]
 
 
 def network_prefix(cfg: Config, client_ip: str | None) -> str | None:
@@ -266,7 +272,9 @@ def assign(conn: sqlite3.Connection, kc: Keycloak, cfg: Config, token: str, loca
 
     client_ip: the address the user's request came from (the API of the
     next task passes it); its network prefix places the account in a
-    cohort. Without it (operator command) the address has no cohort.
+    cohort. Membership is fixed then: the account keeps the cohort number
+    of its first address created with a client address until it is closed.
+    Without it (operator command) the address adds no cohort.
     """
     primary = cfg.str("PRIMARY_DOMAIN").lower()
     iss, sub, fingerprint = _stepup(conn, kc, token, "assign")
@@ -294,12 +302,13 @@ def assign(conn: sqlite3.Connection, kc: Keycloak, cfg: Config, token: str, loca
             _limits(conn, cfg, iss, sub, local, now)
             _global_cap(conn, cfg, now)
             _consume(conn, fingerprint)
-            conn.execute("INSERT INTO addresses (address, local_part, iss, sub, status, created_at, status_changed_at, "
-                         "created_prefix) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)", (address, local, iss, sub, now, now, prefix))
-            conn.execute("INSERT INTO accounts (iss, sub, first_address_at, kc_state, kc_checked_at) "
-                         "VALUES (?, ?, ?, 'enabled', ?) ON CONFLICT (iss, sub) DO UPDATE SET "
-                         "kc_state = 'enabled', kc_checked_at = excluded.kc_checked_at, kc_missing_since = NULL",
-                         (iss, sub, now, now))
+            conn.execute("INSERT INTO addresses (address, local_part, iss, sub, status, created_at, status_changed_at) "
+                         "VALUES (?, ?, ?, ?, 'active', ?, ?)", (address, local, iss, sub, now, now))
+            cohort = cohort_number(conn, cfg, prefix, now) if prefix else None
+            conn.execute("INSERT INTO accounts (iss, sub, first_address_at, kc_state, kc_checked_at, cohort) "
+                         "VALUES (?, ?, ?, 'enabled', ?, ?) ON CONFLICT (iss, sub) DO UPDATE SET "
+                         "kc_state = 'enabled', kc_checked_at = excluded.kc_checked_at, kc_missing_since = NULL, "
+                         "cohort = COALESCE(accounts.cohort, excluded.cohort)", (iss, sub, now, now, cohort))
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
@@ -314,7 +323,7 @@ def assign(conn: sqlite3.Connection, kc: Keycloak, cfg: Config, token: str, loca
     except Temporary as exc:
         audit("assign", "temporary-failure", iss, sub, address, str(exc))
         raise
-    audit("assign", "ok", iss, sub, address, f"second factor: {', '.join(factors)}; cohort prefix: {'kept' if prefix else 'none'}")
+    audit("assign", "ok", iss, sub, address, f"second factor: {', '.join(factors)}; cohort: {cohort or 'none'}")
     C.log(f"address assigned ({address})")
     return {"address": address, "status": "active"}
 
@@ -424,7 +433,7 @@ def _set_state(conn: sqlite3.Connection, iss: str, sub: str, state: str, now: in
 def close_account(conn: sqlite3.Connection, iss: str, sub: str, reason: str) -> list[str]:
     """Operator only: close one account. Every address of it is retired
     (leaves the recipient table, never assigned again) and its sending is
-    blocked. The account's contact hashes (recipients it wrote to, senders
+    blocked. Its cohort number and its contact hashes (recipients it wrote to, senders
     that wrote to it, recipient hashes of its messages and their reports)
     are deleted. Returns the retired addresses."""
     now = C.now()
@@ -434,8 +443,8 @@ def close_account(conn: sqlite3.Connection, iss: str, sub: str, reason: str) -> 
                             (iss, sub)).fetchall()
         conn.execute("UPDATE addresses SET status = 'retired', retired_reason = 'account-closed', status_changed_at = ? "
                      "WHERE iss = ? AND sub = ? AND status != 'retired'", (now, iss, sub))
-        conn.execute("UPDATE accounts SET closed_at = ?, send_state = 'blocked', send_reason = ?, send_changed_at = ? "
-                     "WHERE iss = ? AND sub = ?", (now, f"account closed: {reason}"[:300], now, iss, sub))
+        conn.execute("UPDATE accounts SET closed_at = ?, send_state = 'blocked', send_reason = ?, send_changed_at = ?, "
+                     "cohort = NULL WHERE iss = ? AND sub = ?", (now, f"account closed: {reason}"[:300], now, iss, sub))
         forget_contacts(conn, iss, sub)
         conn.execute("COMMIT")
     except BaseException:
@@ -459,31 +468,18 @@ def forget_contacts(conn: sqlite3.Connection, iss: str, sub: str) -> None:
 
 
 def expire_prefixes(conn: sqlite3.Connection, cfg: Config, now: int | None = None) -> int:
-    """Delete prefix hashes CONTACT_PREFIX_RETENTION_DAYS after the address
-    was created, and released cohort holds as old. A prefix whose cohort is
-    on hold stays until the operator releases the hold (a hold has no timer
-    and must not end by expiry). Returns the number of addresses changed."""
+    """Delete the prefix hash of every cohort whose window started more than
+    CONTACT_PREFIX_RETENTION_DAYS ago (so no address keeps it longer). The
+    cohort numbers stay on the accounts: the burst rule still counts an
+    account that starts sending months later. Returns the number of
+    cohorts changed."""
     now = C.now() if now is None else now
     cutoff = now - cfg.int("CONTACT_PREFIX_RETENTION_DAYS", 30) * 86400
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        held = {r["cohort"] for r in conn.execute("SELECT cohort FROM cohort_holds WHERE released_at IS NULL")}
-        rows = conn.execute("SELECT address, created_prefix, created_at FROM addresses "
-                            "WHERE created_prefix IS NOT NULL AND created_at < ?", (cutoff,)).fetchall()
-        expired = [r["address"] for r in rows if cohort_id(cfg, r["created_prefix"], r["created_at"]) not in held]
-        conn.executemany("UPDATE addresses SET created_prefix = NULL WHERE address = ?", [(a,) for a in expired])
-        width = cfg.int("COHORT_WINDOW_HOURS", 24) * 3600
-        for r in conn.execute("SELECT id, cohort FROM cohort_holds WHERE released_at IS NOT NULL").fetchall():
-            start = r["cohort"].rpartition("@")[2]
-            if start.isdigit() and int(start) + width <= cutoff:
-                conn.execute("DELETE FROM cohort_holds WHERE id = ?", (r["id"],))
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    if expired:
-        C.log(f"retention: prefix hash deleted for {len(expired)} address(es)")
-    return len(expired)
+    changed = conn.execute("UPDATE cohorts SET prefix_hash = NULL WHERE prefix_hash IS NOT NULL AND window_start < ?",
+                           (cutoff,)).rowcount
+    if changed:
+        C.log(f"retention: prefix hash deleted for {changed} cohort(s)")
+    return changed
 
 
 def unpause_assignments(conn: sqlite3.Connection) -> bool:

@@ -291,6 +291,7 @@ class LinkTest(unittest.TestCase):
         for name, value in {"DATA": data, "STATE": f"{data}/state", "SPOOL": f"{data}/spool/new",
                             "RECIPIENTS": f"{data}/recipients", "TLS": f"{data}/tls", "MAIN_LOGS": f"{data}/main-logs",
                             "EVENTS": f"{data}/state/events", "SUBMISSIONS": f"{data}/state/submissions",
+                            "EVENTS_READ": f"{data}/state/events.read",
                             "SCAN_ALLOW": f"{data}/state/scan-allow"}.items():
             setattr(GATE, name, value)
         for d in (GATE.SPOOL, GATE.RECIPIENTS, GATE.EVENTS, f"{GATE.STATE}/alerts", GATE.SCAN_ALLOW):
@@ -841,8 +842,10 @@ class Outbound(LinkTest):
         with self.assertRaises(A.Refused) as ctx:
             self.assign("other", sub="user-2", client_ip="not-an-ip")
         self.assertEqual(ctx.exception.code, "client-ip")
-        cohort = OUT.cohorts_of(self.cfg, self.conn, ISSUER, "c1")[0]
-        self.assertTrue(cohort.startswith(C.prefix_hash("203.0.113.0/24") + "@"))
+        cohort = self.acct("c1")["cohort"]
+        self.assertIsNotNone(cohort)
+        self.assertEqual({self.acct(f"c{n}")["cohort"] for n in (1, 2, 3)}, {cohort})
+        self.assertIsNone(self.acct("user-1")["cohort"])  # created without a client address
         sent = [self.outbox([f"x{n}@ext.net"], sender=f"cohort{n}@example.com", sub=f"c{n}") for n in (1, 2)]
         OUT.process(self.cfg, self.conn)
         self.assertEqual([self.state(i)["state"] for i in sent], ["submitted", "submitted"])
@@ -855,11 +858,10 @@ class Outbound(LinkTest):
         self.assertIn("cohort", self.state(third)["reason"])
         self.assertEqual(self.state(follow)["state"], "waiting")  # the whole cohort, not only the newcomer
         self.assertEqual(self.state(outsider)["state"], "submitted")
-        self.assertIn("cohort-1", self.link_alerts())
+        self.assertIn(f"cohort-{cohort}", self.link_alerts())
         OUT.process(self.cfg, self.conn)
         self.assertEqual(self.state(third)["state"], "waiting")  # no timer
-        self.assertEqual(OUT.find_cohort(self.conn, "1"), cohort)
-        self.assertEqual(OUT.release_cohort(self.conn, "1"), "released")
+        self.assertEqual(OUT.release_cohort(self.conn, str(cohort)), "released")
         OUT.process(self.cfg, self.conn)
         self.assertEqual((self.state(third)["state"], self.state(follow)["state"]), ("submitted", "submitted"))
         self.assertFalse(any(k.startswith("cohort-") for k in self.link_alerts()))
@@ -943,26 +945,73 @@ class Outbound(LinkTest):
         senders = {r[0] for r in self.conn.execute("SELECT sender_hash FROM inbound_contacts")}
         self.assertEqual(len(senders), 2)
 
-    def test_prefix_hashes_expire_unless_the_cohort_is_held(self):
-        self.values.update(COHORT_BURST_ACCOUNTS="2")
-        for n in (1, 2, 3):
-            FakeKeycloak.users[f"c{n}"] = {"id": f"c{n}", "enabled": True, "emailVerified": True}
-            FakeKeycloak.credentials[f"c{n}"] = [{"type": "otp"}]
-        self.assign("cohort1", sub="c1", client_ip="203.0.113.1")
-        self.assign("cohort2", sub="c2", client_ip="203.0.113.2")
-        self.assign("lone", sub="c3", client_ip="198.51.100.7")
-        for n in (1, 2):
-            self.outbox([f"x{n}@ext.net"], sender=f"cohort{n}@example.com", sub=f"c{n}")
-        OUT.process(self.cfg, self.conn)
-        self.assertIn("cohort-1", self.link_alerts())
+    def cohort_accounts(self, count: int, ip_prefix: str = "203.0.113") -> list[str]:
+        subs = []
+        for n in range(1, count + 1):
+            sub = f"c{n}"
+            FakeKeycloak.users[sub] = {"id": sub, "enabled": True, "emailVerified": True}
+            FakeKeycloak.credentials[sub] = [{"type": "otp"}]
+            self.assign(f"cohort{n}", sub=sub, client_ip=f"{ip_prefix}.{n}")
+            subs.append(sub)
+        return subs
+
+    def test_prefix_hash_expires_cohort_number_stays(self):
+        subs = self.cohort_accounts(2)
+        cohort = self.acct("c1")["cohort"]
         later = C.now() + 31 * 86400
-        self.assertEqual(A.expire_prefixes(self.conn, self.cfg, later), 1)  # only the address outside the held cohort
-        self.assertIsNone(self.conn.execute("SELECT created_prefix FROM addresses WHERE local_part = 'lone'").fetchone()[0])
-        self.assertEqual(OUT.release_cohort(self.conn, "1"), "released")
-        self.assertEqual(A.expire_prefixes(self.conn, self.cfg, later), 2)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM addresses WHERE created_prefix IS NOT NULL").fetchone()[0], 0)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM cohort_holds").fetchone()[0], 0)
         self.assertEqual(A.expire_prefixes(self.conn, self.cfg, C.now()), 0)
+        self.assertEqual(A.expire_prefixes(self.conn, self.cfg, later), 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM cohorts WHERE prefix_hash IS NOT NULL").fetchone()[0], 0)
+        self.assertEqual([self.acct(s)["cohort"] for s in subs], [cohort, cohort])  # membership stays
+        OUT.close_account(self.conn, ISSUER, "c2", "closed")
+        self.assertIsNone(self.acct("c2")["cohort"])  # until the account is closed
+
+    def test_sleepers_of_one_cohort_are_held_together(self):
+        subs = self.cohort_accounts(5)
+        cohort = self.acct("c1")["cohort"]
+        # 60 days pass: the prefix hash is gone, the cohort number is not.
+        days60 = 60 * 86400
+        self.conn.execute("UPDATE addresses SET created_at = created_at - ?, status_changed_at = status_changed_at - ?",
+                          (days60, days60))
+        self.conn.execute("UPDATE accounts SET first_address_at = first_address_at - ?", (days60,))
+        self.conn.execute("UPDATE cohorts SET window_start = window_start - ?, created_at = created_at - ?", (days60, days60))
+        self.assertEqual(A.expire_prefixes(self.conn, self.cfg), 1)
+        self.assertEqual({self.acct(s)["cohort"] for s in subs}, {cohort})
+        for n, sub in enumerate(subs, 1):
+            self.assertEqual(OUT.level_of(self.cfg, self.conn, self.acct(sub)), 0)
+        first = [self.outbox([f"x{n}@ext.net"], sender=f"cohort{n}@example.com", sub=sub) for n, sub in enumerate(subs, 1)]
+        OUT.process(self.cfg, self.conn)
+        states = sorted(self.state(i)["state"] for i in first)
+        self.assertEqual(states, ["submitted"] * 4 + ["waiting"])  # the fifth starter triggers the hold
+        self.assertIn(f"cohort-{cohort}", self.link_alerts())
+        again = [self.outbox([f"y{n}@ext.net"], sender=f"cohort{n}@example.com", sub=sub) for n, sub in enumerate(subs, 1)]
+        OUT.process(self.cfg, self.conn)
+        self.assertEqual({self.state(i)["state"] for i in again}, {"waiting"})  # held together
+        self.assertTrue(all(f"cohort {cohort} on hold" in self.state(i)["reason"] for i in again))
+
+    def test_out1_deletes_only_read_event_files(self):
+        loader = importlib.machinery.SourceFileLoader("edge_retention", os.path.join(ROOT, "bin", "edge-retention"))
+        spec = importlib.util.spec_from_loader("edge_retention", loader)
+        retention = importlib.util.module_from_spec(spec)
+        loader.exec_module(retention)
+        old = time.time() - 8 * 86400
+        for day, seqs, mtime in (("2026-11-01", (1, 2), old), ("2026-11-02", (3, 4), old), ("2026-12-05", (5,), None)):
+            path = os.path.join(GATE.EVENTS, f"{day}.jsonl")
+            with open(path, "w") as fh:
+                fh.write("".join(json.dumps({"seq": q, "id": "m1", "rcpt": "a@ext.net", "status": "sent"}) + "\n"
+                                 for q in seqs))
+            if mtime:
+                os.utime(path, (mtime, mtime))
+        alerts = f"{GATE.STATE}/alerts"
+        rc, line, _ = self.edges.call(self.cfg, "sender", "submit", ["events", "--since", "2"])
+        self.assertEqual(rc, 0, line)
+        self.assertEqual(retention.expire_events(GATE.EVENTS, GATE.EVENTS_READ, 7 * 86400, alerts), (1, 1))
+        self.assertEqual(sorted(os.listdir(GATE.EVENTS)), ["2026-11-02.jsonl", "2026-12-05.jsonl"])
+        self.assertIn("events-unread", self.edge_alerts())  # unread and old: kept, alert
+        self.edges.call(self.cfg, "sender", "submit", ["events", "--since", "5"])
+        self.assertEqual(retention.expire_events(GATE.EVENTS, GATE.EVENTS_READ, 7 * 86400, alerts), (1, 0))
+        self.assertEqual(os.listdir(GATE.EVENTS), ["2026-12-05.jsonl"])  # read but fresh: kept
+        self.assertNotIn("events-unread", self.edge_alerts())
 
     def test_outbound_scan_holds_then_operator_releases(self):
         FakeRspamd.score = 12.5

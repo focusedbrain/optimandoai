@@ -7,12 +7,20 @@ intake  spool/new    unpulled items older than SPOOL_RETENTION_DAYS are
         spool/tmp    partial writes older than 1 day
         selftest     self-test items older than 1 day
         ledger       daily ledgers older than LEDGER_RETENTION_DAYS (90)
-sender  events, submissions   older than EVENT_RETENTION_DAYS (30)
-        main-logs    log copies older than LOG_RETENTION_DAYS (30)
+sender  events       a day file is deleted once the main server has read
+                     past it (state/events.read, written by the gate's
+                     events command) and it is older than
+                     EVENTS_RETENTION_DAYS (7). An unread file is never
+                     deleted by age: the critical alert events-unread fires.
+        submissions  older than SUBMISSION_KEEP_DAYS (30; client id, queue
+                     id and counts only, no addresses)
+        main-logs    log copies from the main server older than
+                     LOG_RETENTION_DAYS (7)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -51,6 +59,58 @@ def expire(path: str, max_age: float, dirs: bool = False) -> int:
     return removed
 
 
+SUBMISSION_KEEP_DAYS = 30
+
+
+def last_seq(path: str) -> int:
+    """The highest sequence number in one event day file (0 if none)."""
+    high = 0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                high = max(high, int(json.loads(line)["seq"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+    return high
+
+
+def expire_events(events: str, read_file: str, keep: float, alert_base: str, now: float | None = None) -> tuple[int, int]:
+    """Delete day files the main server has read past that are older than
+    `keep` seconds. Returns (deleted, unread and older than keep)."""
+    now = time.time() if now is None else now
+    try:
+        with open(read_file, encoding="utf-8") as fh:
+            read = int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        read = 0
+    deleted, unread = 0, []
+    try:
+        names = sorted(n for n in os.listdir(events) if n.endswith(".jsonl"))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        path = os.path.join(events, name)
+        try:
+            if os.stat(path).st_mtime >= now - keep:
+                continue
+            if last_seq(path) <= read:
+                os.unlink(path)
+                deleted += 1
+            else:
+                unread.append(name[:-6])
+        except FileNotFoundError:
+            continue
+    if unread:
+        edge_alerts.raise_alert(
+            "events-unread",
+            f"{len(unread)} delivery event day file(s) older than the retention ({', '.join(unread[:5])}) have not "
+            "been read by the main server; they are kept. Check the main server's events job",
+            "critical", base=alert_base)
+    else:
+        edge_alerts.clear_alert("events-unread", base=alert_base)
+    return deleted, len(unread)
+
+
 def main() -> int:
     cfg = H.config()
     if H.role() == "intake":
@@ -65,11 +125,11 @@ def main() -> int:
         expire(f"{H.DATA}/selftest", DAY)
         expire(f"{H.DATA}/ledger", cfg.int("LEDGER_RETENTION_DAYS", 90) * DAY)
     else:
-        keep = cfg.int("EVENT_RETENTION_DAYS", 30) * DAY
-        expire(f"{H.STATE}/events", keep)
-        expire(f"{H.STATE}/submissions/id", keep)
-        expire(f"{H.STATE}/submissions/qid", keep)
-        expire(f"{H.DATA}/main-logs", cfg.int("LOG_RETENTION_DAYS", 30) * DAY, dirs=True)
+        expire_events(f"{H.STATE}/events", f"{H.STATE}/events.read", cfg.int("EVENTS_RETENTION_DAYS", 7) * DAY,
+                      f"{H.STATE}/alerts")
+        expire(f"{H.STATE}/submissions/id", SUBMISSION_KEEP_DAYS * DAY)
+        expire(f"{H.STATE}/submissions/qid", SUBMISSION_KEEP_DAYS * DAY)
+        expire(f"{H.DATA}/main-logs", cfg.int("LOG_RETENTION_DAYS", 7) * DAY, dirs=True)
     return 0
 
 

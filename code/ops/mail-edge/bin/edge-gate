@@ -45,6 +45,7 @@ RECIPIENTS = f"{DATA}/recipients"
 TLS = f"{DATA}/tls"
 MAIN_LOGS = f"{DATA}/main-logs"
 EVENTS = f"{STATE}/events"
+EVENTS_READ = f"{STATE}/events.read"
 SUBMISSIONS = f"{STATE}/submissions"
 SCAN_ALLOW = f"{STATE}/scan-allow"
 SUBMIT_SIZE_HEADROOM = 65536  # room for the headers added on out1 (INTERFACE.md, submit)
@@ -631,6 +632,10 @@ def cmd_events(args: list[str], cfg: Config) -> int:
             limit = max(1, min(int(value), 10000))
         else:
             raise GateError(2, "usage: events [--since SEQ] [--limit N]")
+    # The main server asks from the last sequence number it has stored: every
+    # event up to `since` is read. edge-retention deletes a day file only
+    # when all of its events are at or below this mark.
+    write_file(EVENTS_READ, f"{since}\n".encode())
     lines = []
     try:
         names = sorted(n for n in os.listdir(EVENTS) if n.endswith(".jsonl"))

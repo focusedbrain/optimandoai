@@ -35,7 +35,9 @@ separately (INTERNAL_PER_DAY) and uses none of the external budgets.
   scan. A held account's mail stays in this outbox, no timer, nothing is
   dropped; only the operator releases it.
 - Cohorts: accounts whose addresses were created in the same
-  COHORT_WINDOW_HOURS window from the same network prefix. When
+  COHORT_WINDOW_HOURS window from the same network prefix. Membership is a
+  number fixed on the account at address creation; it outlives the prefix
+  hash, so an account that starts sending months later still counts. When
   COHORT_BURST_ACCOUNTS level-0 accounts of one cohort start sending within
   COHORT_BURST_MINUTES, the cohort's sending is held and the operator
   alerted. Accounts at level 1, paid or attested are never counted and never
@@ -43,7 +45,7 @@ separately (INTERNAL_PER_DAY) and uses none of the external budgets.
 
 Privacy: external addresses are stored only as keyed hashes per account
 (link_common.contact_hash), network prefixes only as keyed hashes
-(prefix_hash). The plaintext recipients of a message exist only in its
+(prefix_hash, deleted after CONTACT_PREFIX_RETENTION_DAYS). The plaintext recipients of a message exist only in its
 queue files until it leaves or is refused; logs, reasons and the audit log
 never name an external address.
 """
@@ -229,15 +231,6 @@ def record_contact(conn, iss: str, sub: str, sender: str, when: int) -> None:
 # ================================================================ cohorts
 
 
-def cohorts_of(cfg: Config, conn, iss: str, sub: str) -> list[str]:
-    """'<prefix hash>@<window start>' for each address of the account that
-    still has a prefix hash."""
-    import link_addresses as A
-    rows = conn.execute("SELECT DISTINCT created_prefix, created_at FROM addresses WHERE iss = ? AND sub = ? "
-                        "AND created_prefix IS NOT NULL", (iss, sub)).fetchall()
-    return sorted({A.cohort_id(cfg, r["created_prefix"], r["created_at"]) for r in rows})
-
-
 def cohort_exempt(cfg: Config, conn, acct) -> bool:
     """The burst rule is for level-0 accounts: an account at level 1, or with
     the paid or the attested condition, is never counted for a burst and
@@ -246,93 +239,64 @@ def cohort_exempt(cfg: Config, conn, acct) -> bool:
     return facts["paid"] or facts["attested"] or level_of(cfg, conn, acct) >= 1
 
 
-def _cohort_window(cfg: Config, cohort: str) -> tuple[str, int, int]:
-    prefix, _, start = cohort.rpartition("@")
-    return prefix, int(start), int(start) + cfg.int("COHORT_WINDOW_HOURS", 24) * HOUR
-
-
-def _cohort_members_started(conn, cfg: Config, cohort: str, since: int, iss: str, sub: str) -> int:
+def _cohort_members_started(conn, cfg: Config, cohort: int, since: int, iss: str, sub: str) -> int:
     """Other level-0 accounts of the cohort whose first message ever went
     out after `since`."""
-    prefix, start, end = _cohort_window(cfg, cohort)
-    rows = conn.execute(
-        "SELECT * FROM accounts a WHERE a.first_sent_at > ? AND NOT (a.iss = ? AND a.sub = ?) AND EXISTS "
-        "(SELECT 1 FROM addresses d WHERE d.iss = a.iss AND d.sub = a.sub AND d.created_prefix = ? "
-        "AND d.created_at >= ? AND d.created_at < ?)", (since, iss, sub, prefix, start, end)).fetchall()
+    rows = conn.execute("SELECT * FROM accounts WHERE cohort = ? AND first_sent_at > ? AND NOT (iss = ? AND sub = ?)",
+                        (cohort, since, iss, sub)).fetchall()
     return sum(1 for r in rows if not cohort_exempt(cfg, conn, r))
-
-
-def _hold_ref(conn, cohort: str) -> str:
-    row = conn.execute("SELECT id FROM cohort_holds WHERE cohort = ?", (cohort,)).fetchone()
-    return f"cohort hold {row['id']}" if row else "cohort hold"
 
 
 def _cohort_check(cfg: Config, conn, acct, now: int) -> str:
     """'' or the reason this account's mail waits for its cohort."""
     import link_addresses as A
-    cohorts = cohorts_of(cfg, conn, acct["iss"], acct["sub"])
-    if not cohorts or cohort_exempt(cfg, conn, acct):
+    cohort = acct["cohort"]
+    if cohort is None or cohort_exempt(cfg, conn, acct):
         return ""
-    holds = {r["cohort"]: r for r in conn.execute(
-        f"SELECT * FROM cohort_holds WHERE cohort IN ({','.join('?' for _ in cohorts)})", cohorts)}
-    for cohort in cohorts:
-        if cohort in holds and holds[cohort]["released_at"] is None:
-            return f"{_hold_ref(conn, cohort)}: accounts created from the same network started sending together"
+    waiting = f"cohort {cohort} on hold: accounts created from the same network started sending together"
+    hold_row = conn.execute("SELECT released_at FROM cohort_holds WHERE cohort = ?", (cohort,)).fetchone()
+    if hold_row is not None and hold_row["released_at"] is None:
+        return waiting
     if acct["first_sent_at"] is not None:
         return ""
     needed = cfg.int("COHORT_BURST_ACCOUNTS", 5)
     minutes = cfg.int("COHORT_BURST_MINUTES", 60)
-    for cohort in cohorts:
-        released = holds[cohort]["released_at"] if cohort in holds else 0
-        since = max(now - minutes * 60, released or 0)
-        started = _cohort_members_started(conn, cfg, cohort, since, acct["iss"], acct["sub"]) + 1
-        if started >= needed:
-            reason = (f"{started} level-0 accounts of one cohort started sending within {minutes} minutes "
-                      f"(COHORT_BURST_ACCOUNTS={needed})")
-            conn.execute("INSERT INTO cohort_holds (cohort, held_at, reason, released_at) VALUES (?, ?, ?, NULL) "
-                         "ON CONFLICT (cohort) DO UPDATE SET held_at = excluded.held_at, reason = excluded.reason, "
-                         "released_at = NULL", (cohort, now, reason))
-            ref = _hold_ref(conn, cohort)
-            number = ref.rpartition(" ")[2]
-            A.audit("cohort-hold", "ok", reason=f"{ref}: {reason}", actor="system")
-            C.log(f"{ref}: {reason}")
-            raise_alert(f"cohort-{number}", f"sending held for {ref}: {reason}. Check with "
-                        f"'mail-edge-main cohort show {number}', release with 'mail-edge-main cohort release {number}'",
-                        "critical", base=C.ALERTS)
-            return f"{ref}: accounts created from the same network started sending together"
-    return ""
+    since = max(now - minutes * 60, (hold_row["released_at"] if hold_row else 0) or 0)
+    started = _cohort_members_started(conn, cfg, cohort, since, acct["iss"], acct["sub"]) + 1
+    if started < needed:
+        return ""
+    reason = (f"{started} level-0 accounts of cohort {cohort} started sending within {minutes} minutes "
+              f"(COHORT_BURST_ACCOUNTS={needed})")
+    conn.execute("INSERT INTO cohort_holds (cohort, held_at, reason, released_at) VALUES (?, ?, ?, NULL) "
+                 "ON CONFLICT (cohort) DO UPDATE SET held_at = excluded.held_at, reason = excluded.reason, "
+                 "released_at = NULL", (cohort, now, reason))
+    A.audit("cohort-hold", "ok", reason=reason, actor="system")
+    C.log(f"cohort hold: {reason}")
+    raise_alert(f"cohort-{cohort}", f"sending held for cohort {cohort}: {reason}. Check with "
+                f"'mail-edge-main cohort show {cohort}', release with 'mail-edge-main cohort release {cohort}'",
+                "critical", base=C.ALERTS)
+    return waiting
 
 
-def find_cohort(conn, ref: str) -> str | None:
-    """A cohort hold's number, or a cohort id as 'account show' lists it."""
-    if ref.isdigit():
-        row = conn.execute("SELECT cohort FROM cohort_holds WHERE id = ?", (int(ref),)).fetchone()
-        return row["cohort"] if row else None
-    prefix, _, start = ref.rpartition("@")
-    return ref if prefix and start.isdigit() else None
-
-
-def release_cohort(conn, ref: str) -> str:
+def release_cohort(conn, cohort) -> str:
     """Operator: end a cohort hold (the burst count starts again from now)."""
     import link_addresses as A
+    cohort = int(cohort)
     with outbox_lock():
-        cohort = find_cohort(conn, ref)
-        row = conn.execute("SELECT id, released_at FROM cohort_holds WHERE cohort = ?", (cohort,)).fetchone() \
-            if cohort else None
+        row = conn.execute("SELECT released_at FROM cohort_holds WHERE cohort = ?", (cohort,)).fetchone()
         if row is None or row["released_at"] is not None:
             return "not on hold"
-        conn.execute("UPDATE cohort_holds SET released_at = ? WHERE id = ?", (C.now(), row["id"]))
-    A.audit("cohort-release", "ok", reason=f"cohort hold {row['id']}", actor="operator")
-    clear_alert(f"cohort-{row['id']}", base=C.ALERTS)
+        conn.execute("UPDATE cohort_holds SET released_at = ? WHERE cohort = ?", (C.now(), cohort))
+    A.audit("cohort-release", "ok", reason=f"cohort {cohort}", actor="operator")
+    clear_alert(f"cohort-{cohort}", base=C.ALERTS)
     return "released"
 
 
-def cohort_members(cfg: Config, conn, cohort: str) -> list[dict]:
-    prefix, start, end = _cohort_window(cfg, cohort)
+def cohort_members(conn, cohort) -> list[dict]:
+    """Accounts of a cohort, listed by their hosted addresses."""
     return [dict(r) for r in conn.execute(
-        "SELECT d.address, d.status, d.created_at, a.first_sent_at, a.send_state FROM addresses d JOIN accounts a "
-        "ON a.iss = d.iss AND a.sub = d.sub WHERE d.created_prefix = ? AND d.created_at >= ? AND d.created_at < ? "
-        "ORDER BY d.created_at", (prefix, start, end))]
+        "SELECT d.address, d.status, d.created_at, a.first_sent_at, a.send_state FROM accounts a JOIN addresses d "
+        "ON d.iss = a.iss AND d.sub = a.sub WHERE a.cohort = ? ORDER BY d.created_at", (int(cohort),))]
 
 
 # ================================================================ files and locks

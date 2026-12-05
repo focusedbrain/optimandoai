@@ -298,8 +298,10 @@ One line per recipient outcome, ascending `seq`. `status`: `sent`,
 `SENDER_QUEUE_LIFETIME`; `rcpt` is `null`: it applies to every recipient of
 the message without a final result). Keep the highest `seq` and pass it as
 `--since` next time; `seq` restarts when out1 is rebuilt, so the main
-server keeps one cursor per out1 host key. Events are kept
-`EVENT_RETENTION_DAYS` (30).
+server keeps one cursor per out1 host key. `--since` is also the read
+mark: out1 stores it and deletes a day file only when every event in it is
+at or below the mark and the file is older than `EVENTS_RETENTION_DAYS`
+(7). An unread file is never deleted by age; out1 raises `events-unread`.
 
 ## Sender: log drop
 
@@ -308,7 +310,7 @@ server keeps one cursor per out1 host key. Events are kept
 stdin: a log file from the main server (at most 64 MB). `name`: lowercase
 letters, digits, `.`, `_`, `-`. Stored under
 `/var/lib/mail-edge/main-logs/<UTC day>/<name>-<HHMMSS>-<sha prefix>`, kept
-`LOG_RETENTION_DAYS` (30). Reply: `ok stored <file>`. Logs must not contain
+`LOG_RETENTION_DAYS` (7, the same limit as the edges' journal). Reply: `ok stored <file>`. Logs must not contain
 message content or subjects.
 
 ## Status (every purpose)
@@ -371,8 +373,10 @@ The link is the only writer. Readers open it read-only
 `outbound_recipients`, `delivery_events`. External addresses appear in
 no table: recipients and senders are stored as keyed hashes per account
 (`rcpt_hash`, `sender_hash`; `link_common.contact_hash(iss, sub, address)`,
-key in `secrets/contact-hash.key`), the network prefix of an address as a
-keyed hash (`created_prefix`). A reader that needs to know whether an
+key in `secrets/contact-hash.key`). An account's cohort is an opaque
+number (`accounts.cohort`), fixed when its address is created; the network
+prefix exists only as a keyed hash in `cohorts.prefix_hash`, deleted after
+`CONTACT_PREFIX_RETENTION_DAYS`. A reader that needs to know whether an
 address is a contact of an account computes the hash; it cannot list the
 contacts. Addresses are written only by
 `link_addresses.py`: `assign(token, local_part, client_ip)` and

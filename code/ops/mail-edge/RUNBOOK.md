@@ -163,7 +163,7 @@ link schedules its own jobs.
 | poll | 5 min | status of both edges; alerts mailed through out1 |
 | cert | 12 h | renew in1's certificate (`--reuse-key`) and push it |
 | logcopy | 1 h | yesterday's link log and audit lines to out1 (`put-log`) |
-| retention | 1 h | delete prefix hashes after `CONTACT_PREFIX_RETENTION_DAYS` |
+| retention | 1 h | delete prefix hashes after `CONTACT_PREFIX_RETENTION_DAYS` (cohort numbers stay) |
 
 ### Keycloak
 
@@ -252,11 +252,14 @@ step-up, the app did not request `max_age=0`.
   next task); the operator command uses the same function and needs the
   user's step-up token on stdin:
   `mail-edge-main address assign LOCAL-PART [--client-ip IP] < token.txt`.
-  The API passes the client's IP address; a keyed hash of its network
-  prefix (`COHORT_PREFIX_V4` /24, `COHORT_PREFIX_V6` /48) is stored with
-  the address for the cohort rule, for `CONTACT_PREFIX_RETENTION_DAYS` (30).
-  Neither the IP address nor the prefix is stored. Without it the address
-  belongs to no cohort.
+  The API passes the client's IP address. Its network prefix
+  (`COHORT_PREFIX_V4` /24, `COHORT_PREFIX_V6` /48) and the
+  `COHORT_WINDOW_HOURS` window select a cohort, and the account gets that
+  cohort's opaque number at this moment, for good (until the account is
+  closed; a later address does not change it). The prefix is kept only as a
+  keyed hash in the cohort record, for `CONTACT_PREFIX_RETENTION_DAYS` (30);
+  neither the IP address nor the prefix is stored. Without a client address
+  (operator command) the address adds no cohort.
 - Rules: lower case letters, digits, `.` and `-`, starting and ending with
   a letter or digit, `ADDRESS_MIN_LENGTH`–`ADDRESS_MAX_LENGTH` (3–32);
   names in `reserved-localparts.txt` refused (compared without dots and
@@ -368,18 +371,20 @@ raised. An account at level 1, or with the `paid` or the `attested`
 condition, is never counted for a burst and never held by a cohort hold. No
 forecast, no expected-versus-actual comparison.
 
-The cohort id is `<prefix hash>@<window start>` (24 hex characters, then
-Unix time): the network prefix itself is not stored, so no command shows
-it. Each hold has a number; logs, alerts and the audit log name only that
-number. Check and release:
+Membership is the cohort number fixed on the account when its address was
+created, not the prefix: the prefix hash is deleted after
+`CONTACT_PREFIX_RETENTION_DAYS`, the number stays until the account is
+closed. Accounts created together that start sending months later are
+still counted together. Commands, logs, alerts and the audit log name a
+cohort only by its number (the network prefix is not stored, so no command
+shows it). Check and release:
 ```
-mail-edge-main cohort list               # number, cohort id, state, reason
-mail-edge-main cohort show NUMBER        # members: hosted address, state, first send
+mail-edge-main cohort list               # cohort number, state, held since, reason
+mail-edge-main cohort show NUMBER        # accounts: hosted address, state, created, first send, send state
 mail-edge-main cohort release NUMBER
 ```
-`cohort show` also takes a cohort id from `account show`. After a release
-the burst count starts again. A prefix hash is kept while its cohort is on
-hold, so a hold never ends by expiry.
+`account show ADDRESS` names the account's cohort number. After a release
+the burst count starts again.
 
 **out1's own limits**, independent of the main server and from out1's own
 config: the outbound scan (`OUTBOUND_HOLD_SCORE`, 10) and the server-wide
@@ -406,15 +411,16 @@ are kept only as keyed hashes (HMAC-SHA-256) with the installation's key,
 the installer, never printed). The account id is part of the input of a
 contact hash, so the same address gives different values for different
 accounts and the hashes of two accounts cannot be joined. Network prefixes
-are hashed with the same key, without the account (the cohort rule compares
-them across accounts).
+are hashed with the same key, without the account (accounts created from
+the same prefix in one window share a cohort).
 
 | What | Form | Kept |
 |---|---|---|
 | Hosted addresses, their account id (`iss`, `sub`), state, times | plaintext | for good (a retired name is never assigned again) |
 | Account state: Keycloak state, send state and reason, plan, level pin, first send, closing time | plaintext | for good |
-| Network prefix of the client that created an address | keyed hash, no account | `CONTACT_PREFIX_RETENTION_DAYS` (30) after creation; longer only while its cohort is on hold |
-| Cohort holds | cohort id (prefix hash and window), number, reason, times | held: until released; released: deleted `CONTACT_PREFIX_RETENTION_DAYS` after the window |
+| Network prefix of the client that created an address | keyed hash in the cohort record, no account | `CONTACT_PREFIX_RETENTION_DAYS` (30) after the cohort window started |
+| Cohort membership | opaque cohort number on the account; cohort window start | number: until the account is closed; cohort record (without the hash) for good |
+| Cohort holds | cohort number, reason, times | for good |
 | Recipients an account wrote to; senders that wrote to it (and when they replied) | keyed hash per account | until the account is closed (`account close`) |
 | Recipients of each outgoing message, delivery results, bounce and complaint reports | keyed hash per account; status, DSN code, remote answer with every address replaced by `<address>` | hashes until the account is closed |
 | Outgoing message records | id, account, hosted sender, recipient counts, keyed fingerprint of the body, size, times, state, reason (no external address) | for good |
@@ -423,15 +429,55 @@ them across accounts).
 | Inbound items | sealed (the link never decrypts); item id, digest, size, key id, times | until the conversion stage takes them; held items of a suspended address `SUSPENDED_RETENTION_DAYS` (60) |
 | Hardware-attested devices | device id from the app, account | for good |
 | Used step-up tokens | SHA-256 of the token | for good |
-| Audit log | time, account, action, hosted address, result, reason (no external address, no prefix; cohort holds by number) | for good, append-only, copied to out1 |
+| Audit log | time, account, action, hosted address, result, reason (no external address, no prefix; cohorts by number) | for good, append-only; the copy on out1 `LOG_RETENTION_DAYS` (7) |
 | Link log | metadata only: no content, no subjects, no external address | `LOG_KEEP_DAYS` (30) |
 
 The key is part of `/etc/mail-edge-main/` and belongs in the server backup.
 Never replace it: with a new key every stored hash is meaningless (all
 contacts become first contacts again, follow-up and reply counting restart,
-cohorts no longer match). Mail that is still being delivered by out1 is
-outside this table: out1 is a separate server and holds the recipients of
-its own queue and of its delivery events (`state/events/` there).
+new addresses no longer join the cohort of their prefix). The edges are
+listed in [Plaintext addresses per host](#plaintext-addresses-per-host).
+
+### Plaintext addresses per host
+
+Every place where an e-mail address can exist in plain text, and how long.
+"Hosted" addresses are our own users' addresses at our domains; "external"
+are everyone else's.
+
+**in1 (intake)**
+
+| Where | Addresses | Kept |
+|---|---|---|
+| Journal (`journalctl -u mail-edge`): Postfix lines (`from=`, `to=`, client) and rspamd module lines | external senders, hosted recipients | `LOG_RETENTION_DAYS` (7), at most one day longer (one journal file per day; `MaxRetentionSec`, `MaxFileSec=1day`). Not passed to a syslog daemon (`ForwardToSyslog=no`); the installer refuses a host whose rsyslog reads the journal itself (`imjournal`). The limit applies to the whole journal of this single-purpose host. |
+| Recipient table (`/var/lib/mail-edge/recipients/`) | hosted, active and suspended | the current table only; replaced on each push |
+| Message in transit | the SMTP session in the capture proxy's memory | the transaction; inbound mail never enters the Postfix queue |
+| Spool (`spool/new`, `spool/tmp`, `selftest/`) | none readable: items are sealed to the preparation key before they are written | until pulled; `SPOOL_RETENTION_DAYS` (14) at most |
+| rspamd scan history | none: `history_rows = 0` (nothing in memory, no `rspamd.history` file) | – |
+| Ledger, alerts, status | none (item ids, digests, sizes, counts) | ledger 90 days |
+
+**out1 (sender)**
+
+| Where | Addresses | Kept |
+|---|---|---|
+| Postfix queue (`/var/lib/mail-edge-postfix`): messages, envelopes, bounce and defer logs | hosted senders, external recipients | until delivered or bounced; `SENDER_QUEUE_LIFETIME` (5d) at most |
+| Delivery events (`state/events/<day>.jsonl`): recipient, remote answer, relay | external recipients | deleted once the main server has read past the file (`state/events.read`) and it is older than `EVENTS_RETENTION_DAYS` (7). An unread file is never deleted by age: critical alert `events-unread` |
+| Journal: Postfix lines (`from=`, `to=`, relay) and rspamd module lines | hosted senders, external recipients | `LOG_RETENTION_DAYS` (7), at most one day longer, as on in1 |
+| Log copies from the main server (`main-logs/`: link log, audit lines) | hosted addresses | `LOG_RETENTION_DAYS` (7) |
+| rspamd scan history | none: `history_rows = 0` | – |
+| Submission records, budget window, alerts | none (client id, queue id, counts) | submissions 30 days |
+
+**Main server**: the table in [Metadata on the main server](#metadata-on-the-main-server).
+Plaintext external addresses exist only in an unsent message's queue files
+and in entries moved to `outbound/bad/` and `reports/bad/`. The link's
+container log (`podman logs mail-edge-main`, the host's journal) and the
+link log carry no external address. The host's own Postfix and Plesk mail
+logs are not part of the link.
+
+Existing logs from before this retention (an edge installed with an earlier
+version): the journal shrinks to the limit at the next journald rotation;
+syslog files that an earlier forwarding wrote (`/var/log/syslog*`,
+`/var/log/mail.log*`) age out with logrotate or can be removed by the
+operator.
 
 ### Operation
 
@@ -722,6 +768,7 @@ monitoring.
 | `address-assignments-paused` | main | global daily cap of new addresses reached |
 | `account-hold-<id>` | main | an account's outgoing mail is on automatic hold |
 | `cohort-<number>` | main | burst rule: sending held for a cohort's level-0 accounts (`mail-edge-main cohort show <number>`) |
+| `events-unread` | out1 | delivery event files older than `EVENTS_RETENTION_DAYS` that the main server has not read; kept until it does (check the link's `events` job) |
 | `account-deleted-<id>` | main | a Keycloak account was deleted; its addresses are suspended until the operator closes it |
 | `outbox-bad`, `outbox-waiting`, `report-bad` | main | an outbox entry or report was not understood; a message out1 has not taken for `OUTBOUND_WAIT_ALERT_HOURS` |
 | `cert`, `cert-token` | main | certificate renewal or push failed; Cloudflare token missing or refused |

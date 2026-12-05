@@ -30,16 +30,10 @@ CREATE TABLE IF NOT EXISTS addresses (
     status            TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'retired')),
     created_at        INTEGER NOT NULL,
     status_changed_at INTEGER NOT NULL,
-    retired_reason    TEXT CHECK (retired_reason IN ('user', 'account-closed')),
-    -- Keyed hash of the network prefix the address was created from (cohort
-    -- rule; link_common.prefix_hash). NULL when the operator created it
-    -- without a client address, and CONTACT_PREFIX_RETENTION_DAYS after
-    -- creation (unless its cohort is on hold).
-    created_prefix    TEXT
+    retired_reason    TEXT CHECK (retired_reason IN ('user', 'account-closed'))
 );
 CREATE INDEX IF NOT EXISTS addresses_account ON addresses (iss, sub);
 CREATE INDEX IF NOT EXISTS addresses_created ON addresses (created_at);
-CREATE INDEX IF NOT EXISTS addresses_prefix ON addresses (created_prefix, created_at);
 
 -- Per-account state: Keycloak view (from the sync) and operator send control.
 CREATE TABLE IF NOT EXISTS accounts (
@@ -56,8 +50,24 @@ CREATE TABLE IF NOT EXISTS accounts (
     level_override   INTEGER,
     first_sent_at    INTEGER,
     closed_at        INTEGER,
+    -- Cohort number, fixed when the account's first address with a client
+    -- address was created; kept until the account is closed.
+    cohort           INTEGER,
     PRIMARY KEY (iss, sub)
 );
+CREATE INDEX IF NOT EXISTS accounts_cohort ON accounts (cohort, first_sent_at);
+
+-- Cohorts: one per network prefix and COHORT_WINDOW_HOURS window. The number
+-- (id) is opaque. prefix_hash (link_common.prefix_hash) is needed only while
+-- new addresses can join the window; it is set to NULL
+-- CONTACT_PREFIX_RETENTION_DAYS after the window started. The number stays.
+CREATE TABLE IF NOT EXISTS cohorts (
+    id           INTEGER PRIMARY KEY,
+    prefix_hash  TEXT,
+    window_start INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cohorts_prefix ON cohorts (prefix_hash, window_start);
 
 -- Hardware-attested devices (written by the app task). The device is the
 -- key: one attested device counts for one account only.
@@ -84,13 +94,10 @@ CREATE TABLE IF NOT EXISTS inbound_contacts (
     PRIMARY KEY (iss, sub, sender_hash)
 );
 
--- Cohort holds (burst rule). No timer: only the operator releases one.
--- cohort: '<prefix hash>@<window start>'. The number (id) is what logs,
--- alerts and the audit log name. A released hold is deleted
--- CONTACT_PREFIX_RETENTION_DAYS after its window started.
+-- Cohort holds (burst rule), by cohort number. No timer: only the operator
+-- releases one.
 CREATE TABLE IF NOT EXISTS cohort_holds (
-    id          INTEGER PRIMARY KEY,
-    cohort      TEXT NOT NULL UNIQUE,
+    cohort      INTEGER PRIMARY KEY,
     held_at     INTEGER NOT NULL,
     reason      TEXT NOT NULL,
     released_at INTEGER

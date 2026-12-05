@@ -7,3 +7,8 @@ dns {
 }
 # Upper bound for one scan; the capture proxy waits RSPAMD_TIMEOUT.
 task_timeout = 30s;
+# No scan history: rspamd's roll history keeps the envelope sender of
+# each scan and writes it to $DBDIR/rspamd.history at shutdown. 0 rows:
+# nothing is kept, no file is written (checked with rspamd 4.3). The
+# controller's /history then answers with an error; nothing here uses it.
+history_rows = 0;
