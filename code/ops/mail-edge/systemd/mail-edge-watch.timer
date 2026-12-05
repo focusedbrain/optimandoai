@@ -1,0 +1,10 @@
+[Unit]
+Description=mail-edge watch (main server, intake) (timer)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,177 @@
+#!/usr/bin/python3
+"""Host health check, every minute (mail-edge-health.timer).
+
+Writes state/status.json (served by the gate's `status` command) and keeps
+alerts current. Escalation for a hung or failing container:
+  unhealthy 10 min  -> restart mail-edge.service (at most every 30 min)
+  unhealthy 30 min  -> reboot the host (at most once in 6 hours)
+A hung kernel or PID 1 is covered by the systemd watchdog (install.sh).
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
+
+import edge_alerts  # noqa: E402
+import edge_host as H  # noqa: E402
+
+RESTART_AFTER = 600
+REBOOT_AFTER = 1800
+RESTART_GAP = 1800
+REBOOT_GAP = 6 * 3600
+
+
+def cert_facts() -> dict | None:
+    facts = H.read_json(f"{H.DATA}/tls/current/facts.json", None)
+    chain = f"{H.DATA}/tls/current/fullchain.pem"
+    if not facts or not os.path.exists(chain):
+        return None
+    res = H.run(["openssl", "x509", "-in", chain, "-noout", "-enddate"])
+    end = res.stdout.decode().strip().partition("=")[2]
+    try:
+        expires = calendar.timegm(time.strptime(end, "%b %d %H:%M:%S %Y GMT"))
+    except ValueError:
+        return {"error": "unreadable certificate"}
+    return {"not_after": expires, "days_left": int((expires - time.time()) // 86400),
+            "fingerprint": facts.get("fingerprint", "")[:23]}
+
+
+def check_container(state: dict, status: dict) -> None:
+    running = H.container_running()
+    healthy = running and H.container_healthy()
+    status["container"] = {"running": running, "healthy": healthy}
+    now = H.now()
+    if healthy:
+        state.pop("unhealthy_since", None)
+        edge_alerts.clear_alert("container")
+        return
+    since = state.setdefault("unhealthy_since", now)
+    down = now - since
+    edge_alerts.raise_alert("container", f"container {'unhealthy' if running else 'not running'} for {down // 60} min", "critical" if down >= RESTART_AFTER else "warning")
+    if down >= REBOOT_AFTER and now - state.get("last_reboot", 0) >= REBOOT_GAP:
+        state["last_reboot"] = now
+        state.pop("unhealthy_since", None)
+        H.write_json(f"{H.STATE}/health.json", state)
+        edge_alerts.raise_alert("health-reboot", "host rebooted by the health check after 30 min of failure", "critical")
+        subprocess.run(["systemctl", "reboot"], check=False)
+        sys.exit(0)
+    if down >= RESTART_AFTER and now - state.get("last_restart", 0) >= RESTART_GAP:
+        state["last_restart"] = now
+        H.systemctl("restart", "mail-edge.service", timeout=600)
+
+
+def check_disk(cfg, status: dict) -> None:
+    usage = shutil.disk_usage(H.DATA)
+    status["disk"] = {"free_bytes": usage.free, "free_pct": round(100 * usage.free / usage.total, 1)}
+    low = usage.free < max(cfg.int("SPOOL_MIN_FREE_BYTES", 2 * 1024**3), int(usage.total * 0.10))
+    if low:
+        edge_alerts.raise_alert("disk-space", f"low disk space: {usage.free // 1048576} MB free", "critical")
+    else:
+        edge_alerts.clear_alert("disk-space")
+
+
+def check_intake(cfg, status: dict) -> None:
+    entries = []
+    spool = f"{H.DATA}/spool/new"
+    for name in os.listdir(spool):
+        try:
+            st = os.stat(os.path.join(spool, name))
+            entries.append((st.st_size, st.st_mtime))
+        except FileNotFoundError:
+            continue
+    now = time.time()
+    oldest = int(now - min((m for _, m in entries), default=now))
+    used = sum(s for s, _ in entries)
+    status["spool"] = {"items": len(entries), "bytes": used, "oldest_age_seconds": oldest}
+    if oldest > 7200:
+        edge_alerts.raise_alert("pull-stalled", f"oldest unpulled item is {oldest // 3600} h old ({len(entries)} items)", "critical" if oldest > 86400 else "warning")
+    else:
+        edge_alerts.clear_alert("pull-stalled")
+    cap = cfg.int("SPOOL_MAX_BYTES", 8 * 1024**3)
+    if used > cap * 0.8:
+        edge_alerts.raise_alert("spool-full", f"spool at {100 * used // cap}% of SPOOL_MAX_BYTES; new mail is deferred at 100%", "critical")
+    else:
+        edge_alerts.clear_alert("spool-full")
+
+    try:
+        version = open(f"{H.DATA}/recipients/version").read().strip()
+    except OSError:
+        version = None
+    try:
+        applied = open(f"{H.STATE}/recipients.applied").read().strip()
+    except OSError:
+        applied = None
+    status["recipients"] = {"version": (version or "")[:12], "applied": version is not None and version == applied}
+    if version is None:
+        edge_alerts.raise_alert("recipients-missing", "no recipient table pushed yet; only postmaster, abuse and bounces are accepted", "warning")
+    else:
+        edge_alerts.clear_alert("recipients-missing")
+
+    tls = cert_facts()
+    status["tls"] = tls
+    warn_days = cfg.int("CERT_WARN_DAYS", 14)
+    if tls is None:
+        edge_alerts.raise_alert("intake-cert", "no certificate installed; STARTTLS is off until the main server pushes one", "warning")
+    elif "error" in tls:
+        edge_alerts.raise_alert("intake-cert", "installed certificate is unreadable", "critical")
+    elif tls["days_left"] < warn_days:
+        edge_alerts.raise_alert("intake-cert", f"certificate expires in {tls['days_left']} days", "critical" if tls["days_left"] < 3 else "warning")
+    else:
+        edge_alerts.clear_alert("intake-cert")
+
+
+def check_sender(cfg, status: dict) -> None:
+    status["stop_sending"] = os.path.exists(f"{H.STATE}/stop-sending")
+    status["preflight_ok"] = os.path.exists(f"{H.STATE}/preflight.ok")
+    res = H.podman_exec(["postqueue", "-j"], timeout=60)
+    counts: dict[str, int] = {}
+    for line in res.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        counts[item.get("queue_name", "?")] = counts.get(item.get("queue_name", "?"), 0) + 1
+    status["queue"] = counts
+    deferred = counts.get("deferred", 0)
+    if deferred > 200 and not status["stop_sending"]:
+        edge_alerts.raise_alert("queue-backlog", f"{deferred} messages deferred in the outbound queue", "warning")
+    else:
+        edge_alerts.clear_alert("queue-backlog")
+
+
+def main() -> int:
+    os.umask(0o022)
+    cfg = H.config()
+    role = H.role()
+    state = H.read_json(f"{H.STATE}/health.json", {})
+    status: dict = {"host": H.hostname_for_role(cfg, role), "role": role, "at": H.now()}
+    check_container(state, status)
+    check_disk(cfg, status)
+    try:
+        if role == "intake":
+            check_intake(cfg, status)
+        else:
+            check_sender(cfg, status)
+    except OSError as exc:
+        edge_alerts.raise_alert("health-check", f"health check error: {type(exc).__name__}", "warning")
+    else:
+        edge_alerts.clear_alert("health-check")
+    selftest = H.read_json(f"{H.STATE}/selftest.json", None)
+    if selftest:
+        status["selftest"] = selftest
+    status["image_source"] = (open(f"{H.STATE}/image-source").read().strip() if os.path.exists(f"{H.STATE}/image-source") else None)
+    H.write_json(f"{H.STATE}/health.json", state)
+    H.write_json(f"{H.STATE}/status.json", status)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

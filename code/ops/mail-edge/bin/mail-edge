@@ -1,0 +1,557 @@
+#!/usr/bin/python3
+"""mail-edge operator commands (run as root on an edge host).
+
+    mail-edge status [--json]
+    mail-edge stop-sending [--reason TEXT]     sender: emergency stop, one command
+    mail-edge resume-sending                   sender: after the preflight passes
+    mail-edge preflight [--quiet]              sender: PTR, A, DKIM and SPF checks
+    mail-edge selftest [--quiet]               live end-to-end test of this role
+    mail-edge dkim-record                      sender: DNS record for the DKIM key
+    mail-edge dkim-new SELECTOR                sender: key for a DKIM rotation (no switch)
+    mail-edge tlsa-record                      intake: DANE TLSA record (DNS)
+    mail-edge alert-mail                       sender: mail active alerts (timer)
+    mail-edge scan-release ID                  sender: let a message the outbound scan
+                                               held pass the scan once (7 days)
+    mail-edge scan-dismiss ID                  sender: clear the alert; the message
+                                               stays held (drop it on the main server)
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import smtplib
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
+
+import edge_alerts  # noqa: E402
+import edge_dns  # noqa: E402
+import edge_host as H  # noqa: E402
+
+QUIET = "--quiet" in sys.argv
+
+
+def say(text: str = "") -> None:
+    if not QUIET:
+        print(text)
+
+
+def fail(text: str, code: int = 1) -> int:
+    print(f"mail-edge: {text}", file=sys.stderr)
+    return code
+
+
+def need_role(want: str) -> None:
+    if H.role() != want:
+        raise SystemExit(f"mail-edge: this command runs on the {want} host")
+
+
+# ================================================================ status
+
+
+def queue_summary() -> dict:
+    res = H.podman_exec(["postqueue", "-j"], timeout=60)
+    counts: dict[str, int] = {}
+    if res.returncode != 0:
+        return {"error": "postqueue failed"}
+    for line in res.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        counts[item.get("queue_name", "?")] = counts.get(item.get("queue_name", "?"), 0) + 1
+    return counts
+
+
+def cmd_status(args: list[str]) -> int:
+    cfg = H.config()
+    role = H.role()
+    status = H.read_json(f"{H.STATE}/status.json", {})
+    status["role"] = role
+    status["container"] = {"running": H.container_running(), "healthy": H.container_healthy()}
+    status["alerts"] = edge_alerts.active_alerts(H.ALERTS)
+    contacts = {}
+    for name in sorted(os.listdir(H.STATE)):
+        if name.startswith("last-contact-"):
+            try:
+                contacts[name[13:]] = int(open(os.path.join(H.STATE, name)).read().strip())
+            except (OSError, ValueError):
+                pass
+    status["last_contact"] = {k: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v)) for k, v in contacts.items()}
+    if role == "sender":
+        status["stop_sending"] = H.read_json(f"{H.STATE}/stop-sending", None) if os.path.exists(f"{H.STATE}/stop-sending") else None
+        status["preflight"] = H.read_json(f"{H.STATE}/preflight.json", {})
+        status["queue"] = queue_summary()
+        status["caps"] = {pool: {"per_hour": cfg.int(f"SEND_CAP_{pool}_PER_HOUR"), "per_day": cfg.int(f"SEND_CAP_{pool}_PER_DAY")}
+                          for pool in ("L0", "HIGH")}
+    if "--json" in args:
+        print(json.dumps(status, indent=1, sort_keys=True, default=str))
+        return 0
+    print(f"role:       {role} ({H.hostname_for_role(cfg, role)})")
+    c = status["container"]
+    print(f"container:  {'running' if c['running'] else 'STOPPED'}, {'healthy' if c['healthy'] else 'UNHEALTHY'}")
+    for key in ("spool", "tls", "recipients", "disk"):
+        if key in status:
+            print(f"{key + ':':11} {json.dumps(status[key], sort_keys=True)}")
+    if role == "sender":
+        print(f"sending:    {'STOPPED' if status['stop_sending'] else 'enabled'}; preflight "
+              f"{'ok' if status['preflight'].get('ok') else 'NOT OK'}; queue {json.dumps(status['queue'])}")
+    for name, value in status["last_contact"].items():
+        print(f"contact:    {name} at {value}")
+    if status["alerts"]:
+        for alert in status["alerts"]:
+            print(f"ALERT:      [{alert['severity']}] {alert['key']}: {alert['text']}")
+    else:
+        print("alerts:     none")
+    return 0
+
+
+# ================================================================ sending stop / resume
+
+
+def postfix_defer(on: bool) -> bool:
+    value = "smtp" if on else ""
+    a = H.podman_exec(["postconf", "-e", f"defer_transports={value}"])
+    b = H.podman_exec(["postfix", "reload"])
+    return a.returncode == 0 and b.returncode == 0
+
+
+def cmd_stop_sending(args: list[str]) -> int:
+    need_role("sender")
+    reason = "operator"
+    if "--reason" in args and args.index("--reason") + 1 < len(args):
+        reason = args[args.index("--reason") + 1][:200]
+    H.write_json(f"{H.STATE}/stop-sending", {"since": H.now(), "reason": reason})
+    fw = H.run(["/usr/local/lib/mail-edge/bin/edge-firewall", "apply"]).returncode == 0
+    pf = postfix_defer(True)
+    edge_alerts.raise_alert("stop-sending", f"sending stopped: {reason}", "warning")
+    print(f"sending stopped (flag set; firewall {'blocks' if fw else 'FAILED to block'} outbound 25; "
+          f"Postfix {'defers' if pf else 'NOT reachable, defers at next start'}). Queue: {json.dumps(queue_summary())}")
+    return 0 if fw else 1
+
+
+def cmd_resume_sending(args: list[str]) -> int:
+    need_role("sender")
+    if cmd_preflight(["--quiet"]) != 0:
+        return fail("preflight failed; sending stays stopped (run: mail-edge preflight)")
+    try:
+        os.unlink(f"{H.STATE}/stop-sending")
+    except FileNotFoundError:
+        pass
+    fw = H.run(["/usr/local/lib/mail-edge/bin/edge-firewall", "apply"]).returncode == 0
+    if not postfix_defer(False):
+        return fail("Postfix not reachable; outbound delivery resumes when the container is up")
+    H.podman_exec(["postqueue", "-f"])
+    edge_alerts.clear_alert("stop-sending")
+    print(f"sending resumed (firewall {'ok' if fw else 'FAILED'}); queue flushed")
+    return 0 if fw else 1
+
+
+# ================================================================ preflight
+
+
+def dkim_public_b64(cfg) -> str:
+    key = f"/etc/mail-edge/secrets/dkim/{cfg.str('DKIM_SELECTOR')}.key"
+    res = H.run(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    if res.returncode != 0:
+        raise SystemExit("mail-edge: cannot read the DKIM key")
+    return base64.b64encode(res.stdout).decode()
+
+
+def cmd_preflight(args: list[str]) -> int:
+    global QUIET
+    QUIET = QUIET or "--quiet" in args
+    need_role("sender")
+    cfg = H.config()
+    host = cfg.str("SENDER_HOSTNAME").lower()
+    primary = cfg.str("PRIMARY_DOMAIN").lower()
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str, required: bool = True) -> None:
+        checks.append({"check": name, "ok": ok, "detail": detail, "required": required})
+        say(f"{'ok  ' if ok else ('FAIL' if required else 'warn')} {name}: {detail}")
+
+    addresses = [("A", cfg.str("SENDER_IPV4"))]
+    if cfg.str("SENDER_IPV6", ""):
+        addresses.append(("AAAA", cfg.str("SENDER_IPV6")))
+    try:
+        for rtype, ip in addresses:
+            ptr = edge_dns.query(edge_dns.reverse_name(ip), "PTR")
+            names = [n.rstrip(".") for n in ptr.records]
+            check(f"PTR {ip}", names == [host], f"{', '.join(names) or ptr.rcode} (want {host})")
+            fwd = edge_dns.query(host, rtype)
+            check(f"{rtype} {host}", sorted(fwd.records) == [ip], f"{', '.join(fwd.records) or fwd.rcode} (want {ip})")
+        selector = cfg.str("DKIM_SELECTOR")
+        name = f"{selector}._domainkey.{primary}"
+        want = dkim_public_b64(cfg)
+        published = "".join(t for t in edge_dns.txt(name))
+        found = re.search(r"(?:^|;)\s*p=([A-Za-z0-9+/=\s]+)", published)
+        have = re.sub(r"\s", "", found.group(1)) if found else ""
+        check(f"DKIM {name}", have == want, "matches the local key" if have == want else ("no record" if not published else "record does not match the local key"))
+        for domain, required in ((primary, True), (host, False)):
+            allowed = edge_dns.spf_allows(domain, cfg.str("SENDER_IPV4"))
+            check(f"SPF {domain}", allowed is True,
+                  {True: f"authorises {cfg.str('SENDER_IPV4')}", False: "does not authorise this host",
+                   None: "no single SPF record or not evaluable"}[allowed], required)
+    except edge_dns.DNSError as exc:
+        check("DNS", False, f"lookup failed: {exc}")
+
+    ok = all(c["ok"] for c in checks if c["required"])
+    H.write_json(f"{H.STATE}/preflight.json", {"ok": ok, "at": H.now(), "checks": checks})
+    flag = f"{H.STATE}/preflight.ok"
+    if ok:
+        with open(flag, "w") as fh:
+            fh.write(f"{H.now()}\n")
+        os.chmod(flag, 0o644)
+        edge_alerts.clear_alert("preflight")
+        say("preflight passed: sending enabled")
+        return 0
+    try:
+        os.unlink(flag)
+    except FileNotFoundError:
+        pass
+    failed = ", ".join(c["check"] for c in checks if c["required"] and not c["ok"])
+    edge_alerts.raise_alert("preflight", f"sender preflight failed ({failed}); sending disabled", "critical")
+    say("preflight FAILED: sending stays disabled")
+    return 1
+
+
+# ================================================================ self-test
+
+
+class SMTPProbe:
+    """Line-level SMTP client: sends exactly the bytes given."""
+
+    def __init__(self, host: str, port: int, helo: str):
+        self.sock = socket.create_connection((host, port), timeout=240)
+        self.file = self.sock.makefile("rb")
+        self.reply()
+        self.ehlo = self.cmd(f"EHLO {helo}")
+
+    def reply(self) -> str:
+        lines = []
+        while True:
+            line = self.file.readline()
+            if not line:
+                raise OSError("connection closed")
+            lines.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+            if line[3:4] != b"-":
+                return "\n".join(lines)
+
+    def cmd(self, text: str) -> str:
+        self.sock.sendall(text.encode("utf-8") + b"\r\n")
+        return self.reply()
+
+    def raw(self, data: bytes) -> str:
+        self.sock.sendall(data)
+        return self.reply()
+
+    def close(self) -> None:
+        try:
+            self.sock.sendall(b"QUIT\r\n")
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def stuff(content: bytes) -> bytes:
+    """DATA transparency (RFC 5321 4.5.2) for content with CRLF line ends."""
+    out = re.sub(rb"(^|\r\n)\.", rb"\1..", content)
+    return out + b".\r\n"
+
+
+def intake_selftest(cfg) -> list[tuple[str, bool, str]]:
+    host = cfg.str("INTAKE_HOSTNAME").lower()
+    addr = cfg.str("INTAKE_IPV4")
+    selfaddr = f"{cfg.str('SELFTEST_LOCALPART', 'edge-selftest')}@{host}".lower()
+    selfdir = f"{H.DATA}/selftest"
+    results = []
+    stamp = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime())
+    head = (f"From: mail-edge selftest <{selfaddr}>\r\nTo: <{selfaddr}>\r\n"
+            f"Date: {stamp}\r\nMessage-ID: <{H.now()}.{os.getpid()}@{host}>\r\n").encode()
+
+    captures = {
+        "8bit-utf8-headers": head + "Subject: Prüfung ✓ ünïcödé\r\nX-Test: ärger\r\n\r\nGrüße — 8-bit body\r\n".encode(),
+        "line-over-998": head + b"Subject: long\r\n\r\n" + b"L" * 3000 + b"\r\nend\r\n",
+        "nul-byte": head + b"Subject: nul\r\n\r\nbefore\x00after\r\n",
+        "bare-cr": head + b"Subject: cr\r\n\r\nleft\rright\r\n",
+        "dot-lines": head + b"Subject: dots\r\n\r\n.leading dot\r\n..two\r\n.\r\nend\r\n",
+        "last-line-at-terminator": head + b"Subject: tail\r\n\r\nlast line, ended only by the terminator",
+    }
+    # DATA cannot carry content without a final CRLF: the CRLF before the
+    # terminating dot belongs to the content, and the digest covers it
+    # ("last-line-at-terminator"). BDAT, which could carry such content, is
+    # refused below.
+    for name, content in captures.items():
+        if not content.endswith(b"\r\n"):
+            content += b"\r\n"
+        expected = hashlib.sha256(content).hexdigest()
+        try:
+            p = SMTPProbe(addr, 25, host)
+            r1 = p.cmd(f"MAIL FROM:<{selfaddr}> BODY=8BITMIME SMTPUTF8")
+            r2 = p.cmd(f"RCPT TO:<{selfaddr}>")
+            r3 = p.cmd("DATA")
+            r4 = p.raw(stuff(content))
+            p.close()
+            match = re.search(r"queued as ([0-9A-HJKMNP-TV-Z]{26})", r4)
+            if not (r1.startswith("250") and r2.startswith("250") and r3.startswith("354") and match):
+                results.append((f"capture {name}", False, f"unexpected reply: {r4.splitlines()[-1] if r4 else r3}"))
+                continue
+            item = match.group(1)
+            meta = H.read_json(f"{selfdir}/{item}.json", {})
+            ok = meta.get("sha256") == expected and meta.get("size") == len(content)
+            results.append((f"capture {name}", ok, "digest identical" if ok else "DIGEST DIFFERS"))
+            for ext in (".json", ".b3mi"):
+                try:
+                    os.unlink(f"{selfdir}/{item}{ext}")
+                except FileNotFoundError:
+                    pass
+        except OSError as exc:
+            results.append((f"capture {name}", False, f"connection: {exc}"))
+
+    def refused(name: str, body: bytes | None, rcpt: str | None, want: str) -> None:
+        try:
+            p = SMTPProbe(addr, 25, host)
+            p.cmd(f"MAIL FROM:<{selfaddr}>")
+            r = p.cmd(f"RCPT TO:<{rcpt or selfaddr}>")
+            if body is not None and r.startswith("250"):
+                p.cmd("DATA")
+                r = p.raw(body)
+            p.close()
+            last = r.splitlines()[-1]
+            results.append((f"refuse {name}", last.startswith(want), last[:90]))
+        except OSError as exc:
+            results.append((f"refuse {name}", False, f"connection: {exc}"))
+
+    refused("bare-lf", b"Subject: x\r\n\r\nbare\nlf\r\n.\r\n", None, "5")
+    refused("mbox-from-line", b"From someone Sat Dec  5 14:00:00 2026\r\nSubject: x\r\n\r\nb\r\n.\r\n", None, "550 5.6.0")
+    refused("leading-whitespace", b" x\r\nSubject: x\r\n\r\nb\r\n.\r\n", None, "550 5.6.0")
+    refused("unknown-recipient", None, f"edge-selftest-unknown-{os.getpid()}@{cfg.str('PRIMARY_DOMAIN')}", "550")
+    refused("foreign-domain", None, "someone@example.net", "5")
+    try:
+        p = SMTPProbe(addr, 25, host)
+        offered = "CHUNKING" in p.ehlo.upper()
+        p.cmd(f"MAIL FROM:<{selfaddr}>")
+        p.cmd(f"RCPT TO:<{selfaddr}>")
+        r = p.raw(b"BDAT 7 LAST\r\nabc\r\nde")
+        p.close()
+        results.append(("refuse bdat", not offered and r.startswith("5"), f"CHUNKING {'offered' if offered else 'not offered'}; {r.splitlines()[-1][:60]}"))
+        size = re.search(r"SIZE (\d+)", p.ehlo)
+        results.append(("size limit", bool(size) and int(size.group(1)) == cfg.int("MESSAGE_SIZE_LIMIT", 41943040), f"SIZE {size.group(1) if size else 'missing'}"))
+    except OSError as exc:
+        results.append(("refuse bdat", False, f"connection: {exc}"))
+    return results
+
+
+def sender_selftest(cfg) -> list[tuple[str, bool, str]]:
+    results = []
+    primary = cfg.str("PRIMARY_DOMAIN").lower()
+    selector = cfg.str("DKIM_SELECTOR")
+    results.append(("postfix", H.podman_exec(["postfix", "status"]).returncode == 0, "status"))
+    results.append(("milter", H.tcp_open("127.0.0.1", cfg.int("RSPAMD_MILTER_PORT", 11332)), "rspamd proxy"))
+    try:
+        with smtplib.SMTP("127.0.0.1", cfg.int("SENDER_INJECT_PORT", 10587), timeout=30) as smtp:
+            code, _ = smtp.ehlo()
+        results.append(("inject listener", code == 250, f"EHLO {code}"))
+    except (OSError, smtplib.SMTPException) as exc:
+        results.append(("inject listener", False, str(exc)))
+    msg = (f"From: <selftest@{primary}>\r\nTo: <selftest@example.net>\r\nSubject: selftest\r\n"
+           f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime())}\r\n"
+           f"Message-ID: <{H.now()}@{primary}>\r\n\r\nsigning test\r\n").encode()
+    res = H.podman_exec(["rspamc", "-h", f"127.0.0.1:{cfg.int('RSPAMD_SCAN_PORT', 11333)}", "-i", "127.0.0.1",
+                         "-F", f"selftest@{primary}", "--mime"], input=msg, timeout=60)
+    out = res.stdout.decode("utf-8", "replace")
+    sig = re.search(r"DKIM-Signature:.*?d=([^;\s]+);.*?s=([^;\s]+);", out, re.S)
+    ok = bool(sig) and sig.group(1) == primary and sig.group(2) == selector
+    results.append(("dkim signing", ok, f"d={sig.group(1)} s={sig.group(2)}" if sig else "no signature added"))
+    return results
+
+
+def cmd_selftest(args: list[str]) -> int:
+    cfg = H.config()
+    role = H.role()
+    results = intake_selftest(cfg) if role == "intake" else sender_selftest(cfg)
+    for name, ok, detail in results:
+        say(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
+    failed = [n for n, ok, _ in results if not ok]
+    H.write_json(f"{H.STATE}/selftest.json", {"at": H.now(), "ok": not failed, "failed": failed})
+    if failed:
+        edge_alerts.raise_alert("selftest", f"self-test failed: {', '.join(failed)}", "critical")
+        return 1
+    edge_alerts.clear_alert("selftest")
+    say(f"self-test passed ({len(results)} checks)")
+    return 0
+
+
+# ================================================================ DNS records
+
+
+def cmd_dkim_record(args: list[str]) -> int:
+    need_role("sender")
+    cfg = H.config()
+    value = f"v=DKIM1; k=rsa; p={dkim_public_b64(cfg)}"
+    chunks = " ".join(f'"{value[i:i + 250]}"' for i in range(0, len(value), 250))
+    print(f"{cfg.str('DKIM_SELECTOR')}._domainkey.{cfg.str('PRIMARY_DOMAIN')}. 3600 IN TXT {chunks}")
+    print(f"\nCloudflare: type TXT, name {cfg.str('DKIM_SELECTOR')}._domainkey, content (one string):\n{value}")
+    return 0
+
+
+def cmd_dkim_new(args: list[str]) -> int:
+    """Prepare a DKIM rotation: create the key for a new selector and print
+    its record, without changing which key signs."""
+    need_role("sender")
+    cfg = H.config()
+    if len(args) != 1 or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", args[0]):
+        return fail("usage: mail-edge dkim-new <selector>   (lowercase letters, digits, '-')")
+    selector = args[0]
+    if selector == cfg.str("DKIM_SELECTOR"):
+        return fail("that selector is already in use")
+    key = f"/etc/mail-edge/secrets/dkim/{selector}.key"
+    if not os.path.exists(key):
+        old = os.umask(0o077)
+        try:
+            res = H.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key])
+        finally:
+            os.umask(old)
+        if res.returncode != 0:
+            return fail("key generation failed")
+    pub = H.run(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"]).stdout
+    value = f"v=DKIM1; k=rsa; p={base64.b64encode(pub).decode()}"
+    print(f"Publish first, then set DKIM_SELECTOR={selector} in the config and run install.sh:")
+    chunks = " ".join(f'"{value[i:i + 250]}"' for i in range(0, len(value), 250))
+    print(f"{selector}._domainkey.{cfg.str('PRIMARY_DOMAIN')}. 3600 IN TXT {chunks}")
+    return 0
+
+
+def cmd_tlsa_record(args: list[str]) -> int:
+    need_role("intake")
+    cfg = H.config()
+    chain = f"{H.DATA}/tls/current/fullchain.pem"
+    if not os.path.exists(chain):
+        return fail("no certificate yet; the main server pushes it with put-cert")
+    pub = subprocess.run(["openssl", "x509", "-in", chain, "-noout", "-pubkey"], capture_output=True, check=True).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pub, capture_output=True, check=True).stdout
+    digest = hashlib.sha256(der).hexdigest()
+    print(f"_25._tcp.{cfg.str('INTAKE_HOSTNAME')}. 3600 IN TLSA 3 1 1 {digest}")
+    print("\nDANE-EE, SPKI, SHA-256. Valid across renewals while the main server renews with --reuse-key.")
+    print("Publish only after DNSSEC is active for the zone (dns.md, last step).")
+    return 0
+
+
+# ================================================================ alert mail (sender)
+
+
+def cmd_alert_mail(args: list[str]) -> int:
+    need_role("sender")
+    cfg = H.config()
+    registry_path = f"{H.STATE}/alert-mail.json"
+    registry = H.read_json(registry_path, {})
+    active = {a["key"]: a for a in edge_alerts.active_alerts(H.ALERTS)}
+    repeat = cfg.int("ALERT_REPEAT_HOURS", 12) * 3600
+    now = H.now()
+    new, repeated, resolved = [], [], []
+    for key, alert in active.items():
+        if alert.get("severity") == "info":
+            continue
+        sent = registry.get(key)
+        if sent is None:
+            new.append(alert)
+        elif now - sent["sent"] >= repeat:
+            repeated.append(alert)
+    for key in list(registry):
+        if key not in active:
+            resolved.append(key)
+    if not (new or repeated or resolved):
+        return 0
+    if not os.path.exists(f"{H.STATE}/preflight.ok"):
+        return fail("alert mail held: sender preflight has not passed (the main server still sees alerts via status)")
+    host = cfg.str("SENDER_HOSTNAME")
+    lines = [f"mail-edge alerts from {host} ({time.strftime('%Y-%m-%d %H:%M:%S %Z')})", ""]
+    for title, items in (("NEW", new), ("STILL ACTIVE", repeated)):
+        for a in items:
+            lines.append(f"{title}: [{a['severity']}] {a['key']}: {a['text']}")
+    for key in resolved:
+        lines.append(f"RESOLVED: {key}")
+    lines += ["", f"Details: ssh -J root@<main server> root@{host} mail-edge status"]
+    worst = "critical" if any(a["severity"] == "critical" for a in new + repeated) else ("warning" if new or repeated else "resolved")
+    subject = f"[mail-edge {host.split('.')[0]}] {worst}: " + ", ".join([a["key"] for a in new + repeated] + [f"{k} resolved" for k in resolved])[:150]
+    try:
+        H.inject_alert_mail(cfg, subject, "\n".join(lines) + "\n")
+    except (OSError, smtplib.SMTPException) as exc:
+        return fail(f"alert mail not sent: {type(exc).__name__}")
+    for a in new + repeated:
+        registry[a["key"]] = {"sent": now}
+    for key in resolved:
+        registry.pop(key, None)
+    H.write_json(registry_path, registry)
+    return 0
+
+
+# ================================================================ outbound scan holds
+
+SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")  # same as edge-gate CLIENT_ID
+
+
+def cmd_scan_release(args: list[str]) -> int:
+    need_role("sender")
+    if len(args) != 1 or not SCAN_ID.match(args[0]):
+        return fail("usage: mail-edge scan-release MESSAGE-ID")
+    allow_dir = f"{H.STATE}/scan-allow"
+    os.makedirs(allow_dir, mode=0o755, exist_ok=True)
+    now = time.time()
+    for name in os.listdir(allow_dir):  # releases are valid for 7 days
+        path = os.path.join(allow_dir, name)
+        if now - os.stat(path).st_mtime > 7 * 86400:
+            os.unlink(path)
+    with open(os.path.join(allow_dir, args[0]), "w", encoding="utf-8") as fh:
+        fh.write(f"{int(now)}\n")
+    os.chmod(os.path.join(allow_dir, args[0]), 0o644)
+    edge_alerts.clear_alert(f"scan-{args[0].lower()[:59]}")
+    print(f"{args[0]} will pass the outbound scan once within 7 days. On the main server: "
+          f"mail-edge-main outbox release {args[0]}, then account release ADDRESS")
+    return 0
+
+
+def cmd_scan_dismiss(args: list[str]) -> int:
+    need_role("sender")
+    if len(args) != 1 or not SCAN_ID.match(args[0]):
+        return fail("usage: mail-edge scan-dismiss MESSAGE-ID")
+    edge_alerts.clear_alert(f"scan-{args[0].lower()[:59]}")
+    print(f"alert cleared; drop the message on the main server: mail-edge-main outbox drop {args[0]}")
+    return 0
+
+
+COMMANDS = {
+    "scan-release": cmd_scan_release,
+    "scan-dismiss": cmd_scan_dismiss,
+    "status": cmd_status,
+    "stop-sending": cmd_stop_sending,
+    "resume-sending": cmd_resume_sending,
+    "preflight": cmd_preflight,
+    "selftest": cmd_selftest,
+    "dkim-record": cmd_dkim_record,
+    "dkim-new": cmd_dkim_new,
+    "tlsa-record": cmd_tlsa_record,
+    "alert-mail": cmd_alert_mail,
+}
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        return fail("run as root")
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    os.umask(0o022)
+    return COMMANDS[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

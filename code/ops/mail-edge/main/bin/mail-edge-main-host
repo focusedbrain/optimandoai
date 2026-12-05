@@ -1,0 +1,113 @@
+#!/bin/bash
+# /usr/local/sbin/mail-edge-main on the main server (installed by main/install.sh).
+#
+# Host-only commands (they touch files the container cannot write or must
+# never see):
+#   keys                  public values for the edge config: purpose keys,
+#                         PREP_PUBLIC_KEY and PREP_KEY_ID
+#   prep-new              new preparation key pair (rotation); prints the
+#                         new PREP_* lines; the old key stays until retired
+#   prep-retire KID --yes delete an old preparation key pair once no queued
+#                         item uses it
+#   set-token             Cloudflare token from stdin (hidden when typed)
+#   set-keycloak-secret   Keycloak client secret from stdin (hidden when typed)
+# Everything else runs inside the container mail-edge-main (see
+# 'mail-edge-main help').
+set -euo pipefail
+umask 077
+
+ETC=/etc/mail-edge-main
+PREP=/etc/mail-edge-prep
+CONTAINER=mail-edge-main
+
+die() { printf 'mail-edge-main: %s\n' "$*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "run as root"
+
+prep_public() {  # KID -> base64 of the raw 32-byte X25519 public key
+    openssl pkey -in "$PREP/$1.pem" -pubout -outform DER | tail -c 32 | base64 -w0
+}
+
+prep_new() {
+    install -d -m 0700 -o root -g root "$PREP" "$ETC/prep"
+    local kid tmp
+    kid="prep-$(date -u +%Y%m%d)-$(openssl rand -hex 3)"
+    tmp="$(mktemp "$PREP/.new.XXXXXX")"
+    openssl genpkey -algorithm X25519 -out "$tmp" 2>/dev/null
+    chmod 0600 "$tmp"
+    mv "$tmp" "$PREP/$kid.pem"
+    prep_public "$kid" > "$ETC/prep/$kid.pub.tmp"
+    printf '\n' >> "$ETC/prep/$kid.pub.tmp"
+    chmod 0644 "$ETC/prep/$kid.pub.tmp"
+    mv "$ETC/prep/$kid.pub.tmp" "$ETC/prep/$kid.pub"
+    printf '%s\n' "$kid" > "$PREP/current"
+    printf '%s\n' "$kid" > "$ETC/prep/current"
+    chmod 0644 "$ETC/prep/current"
+    printf '%s\n' "$kid"
+}
+
+read_secret_to() {  # PATH LINE-PREFIX PROMPT
+    local value
+    if [ -t 0 ]; then
+        read -r -s -p "$3" value; echo >&2
+    else
+        IFS= read -r value || true
+    fi
+    case "$value" in
+        ""|*[[:space:]]*) die "no valid value read; nothing changed" ;;
+    esac
+    [ "${#value}" -le 512 ] || die "value too long; nothing changed"
+    install -d -m 0700 -o root -g root "$ETC/secrets"
+    local tmp
+    tmp="$(mktemp "$ETC/secrets/.tmp.XXXXXX")"
+    printf '%s%s\n' "$2" "$value" > "$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$1"
+}
+
+case "${1:-}" in
+    keys)
+        for p in pull recipients learn cert submit logdrop; do
+            printf '%s_SSH_KEY="%s"\n' "$(echo "$p" | tr a-z A-Z)" "$(cat "$ETC/keys/$p.pub")"
+        done
+        kid="$(cat "$PREP/current")"
+        printf 'PREP_KEY_ID=%s\nPREP_PUBLIC_KEY=%s\n' "$kid" "$(prep_public "$kid")"
+        ;;
+    prep-new)
+        kid="$(prep_new)"
+        printf 'New preparation key %s. Put these lines into the config, re-run\n' "$kid"
+        printf 'install.sh --role intake on in1 and main/install.sh here:\n'
+        printf 'PREP_KEY_ID=%s\nPREP_PUBLIC_KEY=%s\n' "$kid" "$(prep_public "$kid")"
+        ;;
+    prep-retire)
+        kid="${2:-}"
+        [ -n "$kid" ] && [ "${3:-}" = "--yes" ] || die "usage: prep-retire KID --yes"
+        [[ "$kid" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "invalid key id"
+        [ -f "$PREP/$kid.pem" ] || die "no such key: $kid"
+        [ "$kid" != "$(cat "$PREP/current")" ] || die "$kid is the current key; create a new one first (prep-new)"
+        used="$(podman exec "$CONTAINER" /opt/mail-edge-main/bin/mail-edge-main inbound-kids)" \
+            || die "cannot ask the link which keys queued items use; is the container running?"
+        if printf '%s\n' "$used" | grep -qxF "$kid"; then
+            die "items sealed with $kid are still queued; retire it after the conversion stage has taken them"
+        fi
+        rm -f "$ETC/prep/$kid.pub"
+        shred -u "$PREP/$kid.pem" 2>/dev/null || rm -f "$PREP/$kid.pem"
+        printf 'preparation key %s retired\n' "$kid"
+        ;;
+    set-token)
+        read_secret_to "$ETC/secrets/cloudflare.ini" "dns_cloudflare_api_token = " "Cloudflare API token (input hidden): "
+        printf 'stored in %s (0600 root); next: mail-edge-main verify-token\n' "$ETC/secrets/cloudflare.ini"
+        ;;
+    set-keycloak-secret)
+        read_secret_to "$ETC/secrets/keycloak-client-secret" "" "Keycloak client secret (input hidden): "
+        printf 'stored in %s (0600 root); next: mail-edge-main keycloak-check\n' "$ETC/secrets/keycloak-client-secret"
+        ;;
+    ""|help|-h|--help)
+        sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+        podman exec "$CONTAINER" /opt/mail-edge-main/bin/mail-edge-main 2>&1 | sed '1,/^$/d' || true
+        ;;
+    *)
+        flags=(-i)
+        [ -t 0 ] && [ -t 1 ] && flags+=(-t)
+        exec podman exec "${flags[@]}" "$CONTAINER" /opt/mail-edge-main/bin/mail-edge-main "$@"
+        ;;
+esac
