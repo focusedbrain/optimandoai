@@ -1,0 +1,21 @@
+#!/bin/bash
+# Offline check of an image against this host's config, before it replaces
+# the running image: render, external-feed guard, rspamd, Postfix, unbound.
+# Run with --network none and /etc/mail-edge mounted read-only.
+set -euo pipefail
+role="$(cat /etc/mail-edge/role)"
+printf 'nameserver 127.0.0.1\noptions edns0 trust-ad\n' > /etc/resolv.conf
+/opt/mail-edge/bin/edge-render "$role"
+/opt/mail-edge/bin/edge-feedcheck
+rspamadm configtest >/dev/null
+# This throwaway container has no network, so the host's public address is
+# not local here; check the rest of the Postfix configuration on loopback.
+postconf -e inet_interfaces=loopback-only
+postfix check
+install -d /var/lib/unbound
+cp /usr/share/dns/root.key /var/lib/unbound/root.key
+unbound-checkconf /etc/unbound/unbound.conf >/dev/null
+if [ "$role" = intake ]; then
+    python3 -B -c 'import sys; sys.path.insert(0, "/opt/mail-edge/lib"); import edge_intake, edge_config; s = edge_intake.Settings.from_config(edge_config.Config.from_file("/etc/mail-edge/mail-edge.env")); import edge_seal; edge_seal.load_recipient_key(s.recipient_key_b64)'
+fi
+echo "edge-verify: ok role=$role rspamd=$(rspamd --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"

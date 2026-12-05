@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+"""Operator extras on out1, nightly (install.sh --operator-extras).
+
+Only our own hosts are probed: the main server and in1 from the config.
+  reachability  ICMP echo and the expected TCP ports
+  port scan     full TCP range at SCAN_MAX_RATE packets/s (nmap -sT), and
+                a report of ports that are open but not in EXPECT_OPEN_<HOST>
+  blocklists    both edge addresses and the main server address against
+                the lists whose terms allow our use (UCEPROTECT level 1,
+                PSBL); only with EXTERNAL_CHECKS=yes
+Findings become alerts (mailed by mail-edge alert-mail). The full report is
+kept in state/extras-report.json.
+out1 itself is not scanned from out1 (the scan would arrive over loopback);
+its exposure is checked from its own firewall rules instead.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
+
+import edge_alerts  # noqa: E402
+import edge_dns  # noqa: E402
+import edge_host as H  # noqa: E402
+import edge_rspamd_feeds  # noqa: E402
+
+
+def ports(cfg, key: str) -> set[int]:
+    return {int(p) for p in cfg.list(key) if p.isdigit()}
+
+
+def scan(addr: str, rate: int) -> set[int] | None:
+    res = H.run(["nmap", "-Pn", "-n", "-sT", "-p-", "--max-rate", str(rate), "--max-retries", "2",
+                 "-oG", "-", addr], timeout=6 * 3600)
+    if res.returncode != 0:
+        return None
+    found = set()
+    for m in re.finditer(r"(\d+)/open/tcp", res.stdout.decode()):
+        found.add(int(m.group(1)))
+    return found
+
+
+def ping(addr: str) -> bool:
+    return H.run(["ping", "-c", "3", "-W", "3", "-q", addr], timeout=30).returncode == 0
+
+
+def listed(addr: str, zone: str) -> bool | None:
+    rev = ".".join(reversed(addr.split(".")))
+    try:
+        ans = edge_dns.query(f"{rev}.{zone}", "A")
+    except edge_dns.DNSError:
+        return None
+    if ans.rcode == "NXDOMAIN":
+        return False
+    if ans.ok and any(ipaddress.IPv4Address(a) in ipaddress.IPv4Network("127.0.0.0/8") for a in ans.records):
+        return True
+    return None
+
+
+def own_firewall_exposure() -> list[str]:
+    res = subprocess.run(["nft", "list", "chain", "inet", "mail_edge", "input"], capture_output=True, text=True, check=False)
+    text = res.stdout
+    issues = []
+    if "policy drop" not in text:
+        issues.append("out1 input policy is not drop")
+    for m in re.finditer(r"tcp dport (\S+) accept", text):
+        line = text[max(0, m.start() - 60):m.end()]
+        if "saddr" not in line:
+            issues.append(f"out1 accepts tcp {m.group(1)} from anywhere")
+    return issues
+
+
+def main() -> int:
+    cfg = H.config()
+    if H.role() != "sender":
+        return 0
+    rate = cfg.int("SCAN_MAX_RATE")
+    targets = {
+        "main": (cfg.str("MAIN_IPV4"), ports(cfg, "EXPECT_OPEN_MAIN")),
+        "intake": (cfg.str("INTAKE_IPV4"), ports(cfg, "EXPECT_OPEN_INTAKE") or {25}),
+    }
+    report: dict = {"at": H.now(), "hosts": {}}
+    findings: list[str] = []
+    for name, (addr, expected) in targets.items():
+        entry: dict = {"address": addr, "ping": ping(addr)}
+        missing = sorted(p for p in expected if not H.tcp_open(addr, p, 10))
+        entry["expected_closed"] = missing
+        if missing:
+            findings.append(f"{name} {addr}: expected open but closed: {missing}")
+        found = scan(addr, rate)
+        if found is None:
+            findings.append(f"{name} {addr}: port scan failed")
+        else:
+            unexpected = sorted(found - expected)
+            entry["open"] = sorted(found)
+            if unexpected:
+                findings.append(f"{name} {addr}: unexpected open ports {unexpected}")
+        report["hosts"][name] = entry
+    report["out1_firewall"] = own_firewall_exposure()
+    findings += report["out1_firewall"]
+
+    zones = edge_rspamd_feeds.free_zones(cfg)
+    report["blocklists"] = {}
+    for addr in (cfg.str("INTAKE_IPV4"), cfg.str("SENDER_IPV4"), cfg.str("MAIN_IPV4")):
+        for zone in zones:
+            hit = listed(addr, zone)
+            report["blocklists"][f"{addr}@{zone}"] = hit
+            if hit:
+                findings.append(f"{addr} is listed on {zone}")
+
+    H.write_json(f"{H.STATE}/extras-report.json", report)
+    if findings:
+        edge_alerts.raise_alert("extras", "; ".join(findings)[:480], "warning")
+    else:
+        edge_alerts.clear_alert("extras")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

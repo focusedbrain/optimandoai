@@ -1,0 +1,9 @@
+#!/bin/sh
+# Remote maps resolve to the local mirror of empty maps baked into the image
+# (see Containerfile), so maps.rspamd.com is never contacted.
+exec 2>&1
+export RSPAMD_MAPS_MIRROR=file:///opt/mail-edge/maps-mirror
+export RSPAMD_LOG_TYPE=console
+export RSPAMD_LOCAL_ADDR=127.0.0.1
+export RSPAMD_PIDFILE=
+exec /usr/bin/rspamd -f -u _rspamd -g _rspamd

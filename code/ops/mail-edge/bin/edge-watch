@@ -1,0 +1,112 @@
+#!/usr/bin/python3
+"""out1 watches the main server and in1 (every 5 minutes).
+
+main server  silent: no purpose-key call (status poll, submit, events,
+             log drop) for MAIN_SILENCE_MINUTES -> alert "main-silent"
+in1          port 25 answers with a banner from INTAKE_HOSTNAME, offers
+             STARTTLS once a certificate is installed, and the certificate
+             is valid for INTAKE_HOSTNAME with more than CERT_WARN_DAYS left
+
+Alerts are mailed by mail-edge alert-mail, so a main-server outage is still
+reported.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import ssl
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
+
+import edge_alerts  # noqa: E402
+import edge_host as H  # noqa: E402
+
+
+def check_main(cfg) -> None:
+    latest = 0
+    for name in os.listdir(H.STATE):
+        if name.startswith("last-contact-"):
+            try:
+                latest = max(latest, int(open(os.path.join(H.STATE, name)).read().strip()))
+            except (OSError, ValueError):
+                continue
+    limit = cfg.int("MAIN_SILENCE_MINUTES", 30) * 60
+    installed = os.path.getmtime("/etc/mail-edge/role")
+    reference = latest or installed
+    silent = H.now() - reference
+    if silent > limit:
+        edge_alerts.raise_alert("main-silent", f"no contact from the main server ({cfg.str('MAIN_IPV4')}) for {silent // 60} min", "critical")
+    else:
+        edge_alerts.clear_alert("main-silent")
+
+
+def smtp_line(f) -> str:
+    lines = []
+    while True:
+        line = f.readline()
+        if not line:
+            raise OSError("connection closed")
+        lines.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+        if line[3:4] != b"-":
+            return "\n".join(lines)
+
+
+def check_intake(cfg) -> None:
+    host = cfg.str("INTAKE_HOSTNAME").lower()
+    addr = cfg.str("INTAKE_IPV4")
+    problems: list[str] = []
+    days_left = None
+    try:
+        sock = socket.create_connection((addr, 25), timeout=60)
+        f = sock.makefile("rb")
+        banner = smtp_line(f)
+        if not banner.startswith("220 ") or host not in banner.lower():
+            problems.append(f"unexpected banner: {banner[:60]}")
+        sock.sendall(f"EHLO {cfg.str('SENDER_HOSTNAME')}\r\n".encode())
+        ehlo = smtp_line(f)
+        if "STARTTLS" not in ehlo.upper():
+            problems.append("STARTTLS not offered")
+            sock.sendall(b"QUIT\r\n")
+            sock.close()
+        else:
+            sock.sendall(b"STARTTLS\r\n")
+            if not smtp_line(f).startswith("220"):
+                problems.append("STARTTLS refused")
+            else:
+                ctx = ssl.create_default_context()
+                try:
+                    with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                        cert = tls.getpeercert()
+                        days_left = int((ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) // 86400)
+                        tls.sendall(b"QUIT\r\n")
+                except ssl.SSLCertVerificationError as exc:
+                    problems.append(f"certificate invalid: {exc.verify_message}")
+    except OSError as exc:
+        problems.append(f"port 25 not reachable: {type(exc).__name__}")
+        edge_alerts.raise_alert("intake-unreachable", f"{host} ({addr}) port 25: {exc}", "critical")
+    else:
+        edge_alerts.clear_alert("intake-unreachable")
+    warn = cfg.int("CERT_WARN_DAYS", 14)
+    if days_left is not None and days_left < warn:
+        problems.append(f"certificate expires in {days_left} days")
+    if problems:
+        edge_alerts.raise_alert("intake-smtp", f"{host}: " + "; ".join(problems),
+                                "critical" if any("invalid" in p or "reachable" in p for p in problems) else "warning")
+    else:
+        edge_alerts.clear_alert("intake-smtp")
+
+
+def main() -> int:
+    cfg = H.config()
+    if H.role() != "sender":
+        return 0
+    check_main(cfg)
+    check_intake(cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

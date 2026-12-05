@@ -1,0 +1,31 @@
+# Mail link of the main server. Built and started by main/install.sh
+# (context: code/ops/mail-edge). No listening port: every connection is
+# started here (SSH to the edges, HTTPS to Keycloak, Cloudflare and
+# Let's Encrypt).
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp
+
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        python3 python3-cryptography openssh-client openssl ca-certificates \
+        certbot python3-certbot-dns-cloudflare; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*
+
+COPY main/lib/ /opt/mail-edge-main/lib/
+COPY container/lib/edge_config.py container/lib/edge_alerts.py /opt/mail-edge-main/lib/
+COPY main/bin/mail-edge-main /opt/mail-edge-main/bin/mail-edge-main
+
+RUN set -eu; \
+    chmod 0755 /opt/mail-edge-main/bin/mail-edge-main; \
+    chmod -R a+rX /opt/mail-edge-main; \
+    python3 -c 'import compileall, sys; sys.exit(0 if compileall.compile_dir("/opt/mail-edge-main/lib", quiet=1, legacy=False, optimize=0) else 1)'; \
+    find /opt/mail-edge-main -name __pycache__ -prune -exec rm -rf {} +
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/opt/mail-edge-main/bin/mail-edge-main"]
+CMD ["run"]

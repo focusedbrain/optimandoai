@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Delivery events for the main server (sender, every minute).
+
+Reads Postfix's delivery log lines of the container from the journal and
+appends one JSON line per recipient outcome to state/events/<day>.jsonl,
+served by the gate's `events` command. Message content and subjects never
+appear in these lines; only envelope data and the remote server's reply.
+
+Event: {"seq", "time", "id", "queue_id", "rcpt", "status", "dsn", "relay",
+        "delay", "reply"}   status: sent | deferred | bounced | expired
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
+
+import edge_host as H  # noqa: E402
+
+EVENTS = f"{H.STATE}/events"
+CURSOR = f"{H.STATE}/events.cursor"
+SEQ = f"{H.STATE}/events.seq"
+QID_DIR = f"{H.STATE}/submissions/qid"
+
+DELIVERY = re.compile(
+    r"postfix/(?:smtp|error|retry)\[\d+\]: ([0-9A-F]{6,20}): to=<([^>]*)>,(?: orig_to=<[^>]*>,)?"
+    r" relay=([^,]*), delay=([0-9.]+),.*? dsn=([0-9.]+), status=(sent|deferred|bounced) \((.*)\)$")
+EXPIRED = re.compile(r"postfix/qmgr\[\d+\]: ([0-9A-F]{6,20}): from=<[^>]*>, status=expired, (.*)$")
+
+
+def client_id(qid: str) -> str | None:
+    try:
+        with open(os.path.join(QID_DIR, qid), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def main() -> int:
+    os.umask(0o022)
+    os.makedirs(EVENTS, exist_ok=True)
+    args = ["journalctl", "-q", "-o", "json", "--no-pager", "CONTAINER_NAME=mail-edge"]
+    try:
+        cursor = open(CURSOR).read().strip()
+    except OSError:
+        cursor = ""
+    args += ["--after-cursor", cursor] if cursor else ["--since", "-10min"]
+    res = subprocess.run(args, capture_output=True, timeout=120, check=False)
+    if res.returncode != 0:
+        print(f"edge-events: journalctl rc={res.returncode}", file=sys.stderr)
+        return 1
+    try:
+        seq = int(open(SEQ).read().strip())
+    except (OSError, ValueError):
+        seq = 0
+    out: dict[str, list[str]] = {}
+    last_cursor = cursor
+    for raw in res.stdout.splitlines():
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        last_cursor = entry.get("__CURSOR", last_cursor)
+        message = entry.get("MESSAGE")
+        if not isinstance(message, str):
+            continue
+        ts = int(int(entry.get("__REALTIME_TIMESTAMP", "0")) / 1_000_000)
+        m = DELIVERY.search(message)
+        if m:
+            qid, rcpt, relay, delay, dsn, status, reply = m.groups()
+            event = {"queue_id": qid, "rcpt": rcpt, "status": status, "dsn": dsn,
+                     "relay": relay, "delay": float(delay), "reply": reply[:300]}
+        else:
+            m = EXPIRED.search(message)
+            if not m:
+                continue
+            event = {"queue_id": m.group(1), "rcpt": None, "status": "expired", "dsn": "4.4.7",
+                     "relay": None, "delay": None, "reply": m.group(2)[:300]}
+        seq += 1
+        event.update({"seq": seq, "time": ts, "id": client_id(event["queue_id"])})
+        day = dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d")
+        out.setdefault(day, []).append(json.dumps(event, sort_keys=True))
+    for day, lines in out.items():
+        path = os.path.join(EVENTS, f"{day}.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(path, 0o644)
+    with open(SEQ + ".tmp", "w") as fh:
+        fh.write(f"{seq}\n")
+    os.replace(SEQ + ".tmp", SEQ)
+    if last_cursor:
+        with open(CURSOR + ".tmp", "w") as fh:
+            fh.write(last_cursor + "\n")
+        os.replace(CURSOR + ".tmp", CURSOR)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Render the role's configuration templates inside the container.
+
+    edge-render <role>
+
+Templates use {{NAME}}. NAME is a config key or a derived value below.
+An unknown name is an error, so a typo never yields an empty setting.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+sys.path.insert(0, "/opt/mail-edge/lib")
+
+from edge_config import Config  # noqa: E402
+
+TEMPLATES = "/opt/mail-edge/templates"
+TOKEN = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+
+
+def derived(cfg: Config, role: str) -> dict[str, str]:
+    domains = cfg.domains()
+    values = dict(cfg.values)
+    values.setdefault("RECIPIENT_DELIMITER", "+")
+    values.setdefault("BOUNCE_LOCALPART", "bounces")
+    values.setdefault("MESSAGE_SIZE_LIMIT", "41943040")
+    values.setdefault("INTAKE_PROXY_PORT", "10025")
+    values.setdefault("INTAKE_SMTPD_PROCESSES", "10")
+    values.setdefault("SENDER_INJECT_PORT", "10587")
+    values.setdefault("SENDER_QUEUE_LIFETIME", "5d")
+    values.setdefault("RSPAMD_TIMEOUT", "120")
+    values.setdefault("RSPAMD_SCAN_PORT", "11333")
+    values.setdefault("RSPAMD_CONTROLLER_PORT", "11334")
+    values.setdefault("RSPAMD_MILTER_PORT", "11332")
+    values.setdefault("REDIS_PORT", "6379")
+    values.setdefault("REDIS_MAXMEMORY", "256mb")
+    values.setdefault("FUZZY_EXPIRE", "180d")
+    # rspamd's reject action (limits.env, no built-in value). in1: the
+    # capture proxy's reject score. out1's rspamd only signs DKIM (milter
+    # settings "dkim_only"); the gate holds at OUTBOUND_HOLD_SCORE, so the
+    # same number is used there.
+    values["REJECT_SCORE"] = repr(cfg.float("REJECT_SCORE" if role == "intake" else "OUTBOUND_HOLD_SCORE"))
+    values["PRIMARY_DOMAIN"] = domains[0]
+    values["DOMAIN_LIST"] = ", ".join(domains)
+    values["PROXY_TIMEOUT"] = str(int(cfg.float("RSPAMD_TIMEOUT", 120.0)) + 60)
+    if role == "intake":
+        host = cfg.str("INTAKE_HOSTNAME").lower()
+        v6 = cfg.str("INTAKE_IPV6", "")
+        values["SELFTEST_ADDRESS"] = f"{cfg.str('SELFTEST_LOCALPART', 'edge-selftest')}@{host}".lower()
+        values["INET_PROTOCOLS"] = "ipv4, ipv6" if v6 else "ipv4"
+        listen = [cfg.str("INTAKE_IPV4"), "127.0.0.1"] + ([v6] if v6 else [])
+        values["INET_INTERFACES"] = ", ".join(listen)
+        values["RELAY_DOMAINS"] = ", ".join(domains + [host])
+    else:
+        v6 = cfg.str("SENDER_IPV6", "")
+        values["INET_PROTOCOLS"] = "ipv4, ipv6" if v6 else "ipv4"
+        values["SMTP_BIND_ADDRESS6"] = v6
+    values["UNBOUND_DO_IP6"] = "yes" if v6 else "no"
+    return values
+
+
+def render_dir(src: str, dst: str, values: dict[str, str]) -> None:
+    for root, _, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        out_dir = os.path.normpath(os.path.join(dst, rel))
+        os.makedirs(out_dir, exist_ok=True)
+        for name in files:
+            with open(os.path.join(root, name), encoding="utf-8") as fh:
+                text = fh.read()
+
+            def sub(match: re.Match) -> str:
+                key = match.group(1)
+                if key not in values:
+                    raise SystemExit(f"edge-render: {os.path.join(rel, name)} uses unknown setting {key}")
+                return values[key]
+
+            out_name = name[:-5] if name.endswith(".tmpl") else name
+            target = os.path.join(out_dir, out_name)
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(TOKEN.sub(sub, text))
+            os.chmod(target, 0o644)
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in ("intake", "sender"):
+        print("usage: edge-render intake|sender", file=sys.stderr)
+        return 2
+    role = sys.argv[1]
+    cfg = Config.from_file("/etc/mail-edge/mail-edge.env")
+    values = derived(cfg, role)
+    render_dir(os.path.join(TEMPLATES, role, "postfix"), "/etc/postfix", values)
+    # Template trees mirror /etc/rspamd: local.d/ and override.d/ subfolders.
+    render_dir(os.path.join(TEMPLATES, "common", "rspamd"), "/etc/rspamd", values)
+    render_dir(os.path.join(TEMPLATES, role, "rspamd"), "/etc/rspamd", values)
+    import edge_rspamd_feeds  # noqa: PLC0415 - generated rspamd feed config
+    edge_rspamd_feeds.write(cfg, role, "/etc/rspamd")
+    render_dir(os.path.join(TEMPLATES, "common", "unbound"), "/etc/unbound", values)
+    if role == "intake":
+        render_dir(os.path.join(TEMPLATES, "intake", "redis"), "/etc/mail-edge-redis", values)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

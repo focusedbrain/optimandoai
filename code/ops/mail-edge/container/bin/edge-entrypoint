@@ -1,0 +1,91 @@
+#!/bin/bash
+# Container entrypoint for both roles.
+#
+# Mounts (see systemd/mail-edge.container):
+#   /etc/mail-edge             config and role, read-only
+#   /etc/mail-edge/secrets     sender: DKIM key, read-only (root-only on the host)
+#   /var/lib/mail-edge         data (spool, state, recipients, tls, redis)
+#   /var/spool/postfix         Postfix queue (persists across rebuilds)
+#
+# Steps: render config, check the external-feed guard, prepare Postfix and
+# the resolver, then supervise the role's services with runit.
+
+set -euo pipefail
+
+log() { echo "edge-entrypoint: $*"; }
+
+role="$(cat /etc/mail-edge/role 2>/dev/null || true)"
+case "$role" in
+    intake) services=(unbound redis rspamd edge-intake edge-reloader postfix) ;;
+    sender) services=(unbound rspamd postfix) ;;
+    *) log "role file missing or invalid"; exit 1 ;;
+esac
+
+/opt/mail-edge/bin/edge-render "$role"
+
+# Every lookup made in the container goes to the local validating resolver.
+printf 'nameserver 127.0.0.1\noptions edns0 trust-ad\n' > /etc/resolv.conf
+
+data=/var/lib/mail-edge
+install -d -m 0755 /run/mail-edge
+if [ "$role" = intake ]; then
+    for d in spool spool/new spool/tmp selftest ledger state state/alerts recipients tls tls/releases; do
+        install -d -o mailedge -g mailedge -m 0750 "$data/$d"
+    done
+    install -d -o redis -g redis -m 0750 "$data/redis"
+else
+    for d in state state/alerts state/events state/submissions main-logs; do
+        install -d -o mailedge -g mailedge -m 0750 "$data/$d"
+    done
+    selector="$(sed -n 's/^DKIM_SELECTOR=//p' /etc/mail-edge/mail-edge.env | tail -n 1)"
+    key="/etc/mail-edge/secrets/dkim/${selector}.key"
+    if [ -z "$selector" ] || [ ! -s "$key" ]; then
+        log "DKIM key for selector '${selector}' is missing; run install.sh --role sender"
+        exit 1
+    fi
+    install -d -o _rspamd -g _rspamd -m 0700 /run/mail-edge/dkim
+    install -o _rspamd -g _rspamd -m 0400 "$key" "/run/mail-edge/dkim/${selector}.key"
+fi
+
+# Refuse to start if the rspamd configuration would contact any external
+# data source that is not on the allowlist (see RUNBOOK.md).
+/opt/mail-edge/bin/edge-feedcheck
+
+# Resolver trust anchor: start from the packaged root key, then let
+# unbound-anchor refresh it (RFC 5011). A failed refresh keeps the copy.
+install -d -o unbound -g unbound -m 0755 /var/lib/unbound
+if [ ! -s /var/lib/unbound/root.key ]; then
+    install -o unbound -g unbound -m 0644 /usr/share/dns/root.key /var/lib/unbound/root.key
+fi
+unbound-anchor -a /var/lib/unbound/root.key >/dev/null 2>&1 || true
+chown unbound:unbound /var/lib/unbound/root.key
+unbound-checkconf /etc/unbound/unbound.conf >/dev/null
+
+# Postfix: queue directories and permissions on the persistent spool.
+postfix set-permissions >/dev/null 2>&1 || true
+postfix check
+if [ "$role" = intake ]; then
+    /opt/mail-edge/bin/edge-reloader --once
+elif [ -e "$data/state/stop-sending" ]; then
+    postconf -e defer_transports=smtp
+    log "stop-sending flag present: outbound delivery deferred"
+fi
+
+rspamadm configtest >/dev/null
+
+for s in "${services[@]}"; do
+    ln -sfn "/etc/sv/$s" "/etc/service/$s"
+done
+
+stop() {
+    log "stopping services"
+    sv -w 30 down /etc/service/* >/dev/null 2>&1 || true
+    kill -HUP "$runsvdir_pid" 2>/dev/null || true
+}
+trap stop TERM INT
+
+runsvdir -P /etc/service &
+runsvdir_pid=$!
+log "role=$role services=${services[*]}"
+wait "$runsvdir_pid" || true
+wait "$runsvdir_pid" 2>/dev/null || true

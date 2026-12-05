@@ -1,0 +1,167 @@
+#!/usr/bin/python3
+"""Guard: refuse an rspamd configuration that would contact an external
+data source that is not on the allowlist.
+
+Runs at every container start (edge-entrypoint) and therefore also on the
+self-test of a freshly built image before it replaces the running one. A
+future rspamd release that enables a new module, list or remote map makes
+this check fail; the previous image keeps running and an alert is raised.
+
+Checks, on the effective configuration (`rspamadm configdump`):
+  1. Every enabled module is on ALLOWED_MODULES (reviewed: no external
+     data feed, or feed replaced by our own config).
+  2. Every DNS list zone (rbl rules, multimap dnsbl rules) is on the zone
+     allowlist: the commercial-use feeds when EXTERNAL_CHECKS=yes, plus
+     the zones in LICENSED_RBL_FILE.
+  3. Fuzzy, redis and resolver endpoints are loopback.
+  4. Every http(s) URL outside a disabled module and outside a description
+     is a maps.rspamd.com map that the local mirror serves.
+
+Exit 0 when clean, 1 with one line per finding otherwise.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, "/opt/mail-edge/lib")
+
+import edge_rspamd_feeds  # noqa: E402
+from edge_config import Config  # noqa: E402
+
+MIRROR = "/opt/mail-edge/maps-mirror"
+MIRRORED_PREFIX = "https://maps.rspamd.com/"
+
+# Reviewed for rspamd 4.x. Local checks only, or DNS queries to the domains
+# named in the message itself (SPF, DKIM, DMARC, ARC, hfilter), or feeds
+# whose configuration this project replaces (rbl, fuzzy_check).
+ALLOWED_MODULES = {
+    "aliases", "arc", "bayes_expiry", "chartable", "dkim", "dmarc",
+    "force_actions", "forged_recipients", "fuzzy_check", "hfilter",
+    "maillist", "mid", "milter_headers", "mime_types", "multimap",
+    "once_received", "rbl", "regexp", "settings", "spf", "trie",
+    "url_suspect", "whitelist",
+}
+ALLOWED_MODULES_SENDER = ALLOWED_MODULES | {"dkim_signing"}
+# Top-level keys of the dump that are not module configurations: always checked.
+NON_MODULE_KEYS = {
+    "actions", "classifier", "composites", "dynconf", "group", "lang_detection",
+    "logging", "lua", "metric", "modules", "options", "redis", "settings", "worker",
+}
+
+URL = re.compile(r"(?:https?|ftp)://[^\s\"';,)]+", re.IGNORECASE)
+LOOPBACK = re.compile(r"^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\]|::1)(?::\d+)?$")
+ZONE_IN_SNIPPET = re.compile(r"""\brbl\s*=\s*["']([A-Za-z0-9.-]+)["']""")
+
+
+def rspamadm(*args: str) -> str:
+    res = subprocess.run(["rspamadm", "configdump", *args], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise SystemExit(f"edge-feedcheck: rspamadm configdump {' '.join(args)} failed rc={res.returncode}")
+    return res.stdout
+
+
+def enabled_modules() -> set[str]:
+    for line in rspamadm("-m").splitlines():
+        if line.startswith("Modules enabled:"):
+            return {m.strip() for m in line.split(":", 1)[1].split(",") if m.strip()}
+    raise SystemExit("edge-feedcheck: cannot read module state")
+
+
+def allowed_zones(cfg: Config) -> set[str]:
+    zones = {z.lower() for z in edge_rspamd_feeds.free_zones(cfg)}
+    licensed = edge_rspamd_feeds.licensed_file(cfg)
+    if licensed:
+        with open(licensed, encoding="utf-8") as fh:
+            zones |= {z.lower().rstrip(".") for z in ZONE_IN_SNIPPET.findall(fh.read())}
+    return zones
+
+
+def walk(node, path):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from walk(value, path + [str(key)])
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from walk(value, path + [str(i)])
+    else:
+        yield path, node
+
+
+def endpoints(value) -> list[str]:
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [v for v in re.split(r"[\s,;]+", str(value)) if v]
+
+
+def main() -> int:
+    role = open("/etc/mail-edge/role", encoding="utf-8").read().strip()
+    cfg = Config.from_file("/etc/mail-edge/mail-edge.env")
+    findings: list[str] = []
+
+    enabled = enabled_modules()
+    allowed = ALLOWED_MODULES_SENDER if role == "sender" else ALLOWED_MODULES
+    for module in sorted(enabled - allowed):
+        findings.append(f"module enabled but not reviewed: {module}")
+    dump = json.loads(rspamadm("-j"))
+    zones = allowed_zones(cfg)
+
+    rbl = dump.get("rbl") or {}
+    if "rbl" in enabled:
+        for name, rule in (rbl.get("rbls") or {}).items():
+            zone = str(rule.get("rbl", "")).lower().rstrip(".")
+            if rule.get("enabled") is False:
+                continue
+            if zone not in zones:
+                findings.append(f"rbl rule {name}: zone {zone or '(none)'} not allowed")
+    for name, rule in ((dump.get("multimap") or {}).items() if "multimap" in enabled else []):
+        if isinstance(rule, dict) and str(rule.get("type", "")).lower() == "dnsbl":
+            zone = str(rule.get("map", "")).lower().rstrip(".")
+            if zone not in zones:
+                findings.append(f"multimap rule {name}: dnsbl zone {zone} not allowed")
+
+    if "fuzzy_check" in enabled:
+        for name, rule in ((dump.get("fuzzy_check") or {}).get("rule") or {}).items():
+            for server in endpoints(rule.get("servers", "")):
+                if not LOOPBACK.match(server):
+                    findings.append(f"fuzzy rule {name}: server {server} not loopback")
+    for path, value in walk(dump.get("redis") or {}, ["redis"]):
+        if path[-1] in ("servers", "read_servers", "write_servers") or (len(path) > 1 and path[-2] in ("servers", "read_servers", "write_servers")):
+            for server in endpoints(value):
+                if not LOOPBACK.match(server):
+                    findings.append(f"{'/'.join(path)}: {server} not loopback")
+    for server in endpoints(((dump.get("options") or {}).get("dns") or {}).get("nameserver", "")):
+        if not LOOPBACK.match(server):
+            findings.append(f"dns nameserver {server} not loopback")
+
+    for path, value in walk(dump, []):
+        if not isinstance(value, str) or "description" in path or path[0] in ("group", "symbols"):
+            continue
+        if path[0] not in enabled and path[0] not in NON_MODULE_KEYS:
+            continue  # configuration of a module that does not run
+        for url in URL.findall(value):
+            if url.startswith(MIRRORED_PREFIX):
+                local = os.path.join(MIRROR, url[len(MIRRORED_PREFIX):])
+                if os.path.isfile(local):
+                    continue
+                findings.append(f"{'/'.join(path)}: map {url} has no local mirror copy")
+                continue
+            host = re.sub(r"^[a-z]+://", "", url, flags=re.IGNORECASE).split("/", 1)[0]
+            if LOOPBACK.match(host):
+                continue
+            findings.append(f"{'/'.join(path)}: external URL {url}")
+
+    if findings:
+        for line in findings:
+            print(f"edge-feedcheck: {line}")
+        return 1
+    print(f"edge-feedcheck: ok modules={len(enabled)} zones={','.join(sorted(zones)) or 'none'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

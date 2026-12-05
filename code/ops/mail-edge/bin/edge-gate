@@ -1,0 +1,769 @@
+#!/usr/bin/python3
+"""SSH forced command for the purpose keys held by the main server.
+
+authorized_keys of user `mailedge` binds every key to one purpose:
+
+    restrict,from="<main>",command="/usr/local/lib/mail-edge/bin/edge-gate pull" ssh-ed25519 ...
+
+The requested command comes from SSH_ORIGINAL_COMMAND and must belong to
+that purpose. See INTERFACE.md for the contract.
+
+Output: line 1 is "ok ..." or "error <code> <text>". Exit codes:
+    0 ok   2 usage   3 not found   4 digest mismatch   65 invalid data
+    75 temporary failure (retry later)   76 the budget pool of this level is
+    full (retry later; the other pool may still send)   77 held by the
+    outbound scan   1 internal error
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import email.utils
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import smtplib
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
+
+import edge_alerts  # noqa: E402
+import edge_smtp  # noqa: E402
+from edge_config import Config  # noqa: E402
+
+DATA = "/var/lib/mail-edge"
+STATE = f"{DATA}/state"
+SPOOL = f"{DATA}/spool/new"
+RECIPIENTS = f"{DATA}/recipients"
+TLS = f"{DATA}/tls"
+MAIN_LOGS = f"{DATA}/main-logs"
+EVENTS = f"{STATE}/events"
+EVENTS_READ = f"{STATE}/events.read"
+SUBMISSIONS = f"{STATE}/submissions"
+SCAN_ALLOW = f"{STATE}/scan-allow"
+SUBMIT_SIZE_HEADROOM = 65536  # room for the headers added on out1 (INTERFACE.md, submit)
+ITEM = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+CLIENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")  # no dots: never "." or ".."
+LOG_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+LOCAL_PART = re.compile(r"^[a-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}$")
+
+PURPOSES = {
+    "intake": {
+        "pull": {"list", "get", "ack", "status"},
+        "recipients": {"put-recipients", "status"},
+        "learn": {"fuzzy-add", "fuzzy-del", "status"},
+        "cert": {"put-cert", "status"},
+    },
+    "sender": {
+        "submit": {"submit", "events", "status"},
+        "logdrop": {"put-log", "status"},
+    },
+}
+
+
+class GateError(Exception):
+    def __init__(self, code: int, text: str):
+        super().__init__(text)
+        self.code = code
+        self.text = text
+
+
+def out(line: str) -> None:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def read_stdin(limit: int) -> bytes:
+    data = sys.stdin.buffer.read(limit + 1)
+    if len(data) > limit:
+        raise GateError(65, "input exceeds size limit")
+    return data
+
+
+def write_file(path: str, data: bytes, mode: int = 0o640) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def wait_for(path: str, expected: str, seconds: int = 45) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                if fh.read().strip() == expected:
+                    return True
+        except OSError:
+            pass
+        time.sleep(1)
+    return False
+
+
+# ================================================================ intake: pull
+
+
+def spool_entries() -> list[tuple[str, int, float]]:
+    entries = []
+    with os.scandir(SPOOL) as it:
+        for entry in it:
+            name = entry.name
+            if name.endswith(".b3mi") and ITEM.match(name[:-5]):
+                st = entry.stat(follow_symlinks=False)
+                entries.append((name[:-5], st.st_size, st.st_mtime))
+    entries.sort()
+    return entries
+
+
+def sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def cmd_list(args: list[str], cfg: Config) -> int:
+    limit = 1000
+    if args[:1] == ["--limit"] and len(args) == 2 and args[1].isdigit():
+        limit = max(1, min(int(args[1]), 10000))
+    elif args:
+        raise GateError(2, "usage: list [--limit N]")
+    entries = spool_entries()[:limit]
+    out(f"ok {len(entries)}")
+    for item_id, size, _ in entries:
+        out(f"{item_id} {size} {sha256_file(os.path.join(SPOOL, item_id + '.b3mi'))}")
+    return 0
+
+
+def cmd_get(args: list[str], cfg: Config) -> int:
+    if len(args) != 1 or not ITEM.match(args[0]):
+        raise GateError(2, "usage: get <item-id>")
+    path = os.path.join(SPOOL, args[0] + ".b3mi")
+    try:
+        fh = open(path, "rb")
+    except FileNotFoundError:
+        raise GateError(3, "gone") from None
+    with fh:
+        size = os.fstat(fh.fileno()).st_size
+        out(f"ok {size}")
+        shutil.copyfileobj(fh, sys.stdout.buffer, 1 << 20)
+        sys.stdout.buffer.flush()
+    return 0
+
+
+def cmd_ack(args: list[str], cfg: Config) -> int:
+    if len(args) != 2 or not ITEM.match(args[0]) or not HEX64.match(args[1]):
+        raise GateError(2, "usage: ack <item-id> <sha256-of-sealed-file>")
+    path = os.path.join(SPOOL, args[0] + ".b3mi")
+    try:
+        actual = sha256_file(path)
+    except FileNotFoundError:
+        out("ok gone")
+        return 0
+    if actual != args[1]:
+        raise GateError(4, "digest mismatch; item kept")
+    os.unlink(path)
+    fd = os.open(SPOOL, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    out("ok deleted")
+    return 0
+
+
+# ================================================================ intake: recipients
+
+
+def normalise_recipients(data: bytes, cfg: Config) -> list[str]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateError(65, "table is not UTF-8") from None
+    primary = cfg.str("PRIMARY_DOMAIN").lower()
+    max_entries = cfg.int("RECIPIENTS_MAX", 200000)
+    seen: set[str] = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        address = line.lower()
+        local, _, domain = address.rpartition("@")
+        if domain != primary or not LOCAL_PART.match(local) or local.startswith(".") or local.endswith(".") or ".." in local:
+            raise GateError(65, f"line {lineno}: not an address at {primary}")
+        seen.add(address)
+        if len(seen) > max_entries:
+            raise GateError(65, f"more than {max_entries} entries")
+    return sorted(seen)
+
+
+def cmd_put_recipients(args: list[str], cfg: Config) -> int:
+    allow_empty = "--allow-empty" in args
+    rest = [a for a in args if a != "--allow-empty"]
+    if len(rest) != 1 or not HEX64.match(rest[0]):
+        raise GateError(2, "usage: put-recipients <sha256-of-input> [--allow-empty]")
+    data = read_stdin(64 * 1024 * 1024)
+    if hashlib.sha256(data).hexdigest() != rest[0]:
+        raise GateError(4, "input digest mismatch; table unchanged")
+    addresses = normalise_recipients(data, cfg)
+    if not addresses and not allow_empty:
+        raise GateError(65, "empty table refused (use --allow-empty)")
+    domains = cfg.domains()
+    primary = domains[0]
+    always = {"postmaster", "abuse", cfg.str("BOUNCE_LOCALPART", "bounces").lower()}
+    users = {a.rpartition("@")[0] for a in addresses} | always
+    lines = []
+    for domain in domains:
+        for local in sorted(users):
+            if domain != primary and local == cfg.str("BOUNCE_LOCALPART", "bounces").lower():
+                continue
+            lines.append(f"{local}@{domain}\tOK")
+    source = ("\n".join(addresses) + "\n").encode() if addresses else b""
+    version = hashlib.sha256(source).hexdigest()
+    write_file(os.path.join(RECIPIENTS, "source.txt"), source)
+    write_file(os.path.join(RECIPIENTS, "postfix-map.txt"), ("\n".join(lines) + "\n").encode())
+    write_file(os.path.join(RECIPIENTS, "version"), (version + "\n").encode())
+    if not wait_for(os.path.join(STATE, "recipients.applied"), version):
+        raise GateError(75, f"stored but not yet applied; check status (version {version})")
+    out(f"ok applied {len(addresses)} {version}")
+    return 0
+
+
+# ================================================================ intake: fuzzy learning
+
+
+def controller_post(path: str, body: bytes, headers: dict[str, str], cfg: Config) -> tuple[int, bytes]:
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", cfg.int("RSPAMD_CONTROLLER_PORT", 11334), timeout=120)
+    try:
+        conn.putrequest("POST", path, skip_accept_encoding=True)
+        conn.putheader("Content-Length", str(len(body)))
+        for key, value in headers.items():
+            conn.putheader(key, value)
+        # The controller listens on loopback only and trusts 127.0.0.1
+        # (secure_ip); see container/templates/common/rspamd/override.d/worker-controller.inc.
+        conn.endheaders()
+        conn.send(body)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    except OSError as exc:
+        raise GateError(75, f"rspamd controller unavailable: {type(exc).__name__}") from None
+    finally:
+        conn.close()
+
+
+def cmd_fuzzy(args: list[str], cfg: Config, add: bool) -> int:
+    if len(args) != 1 or not HEX64.match(args[0]):
+        raise GateError(2, f"usage: {'fuzzy-add' if add else 'fuzzy-del'} <sha256-of-message>")
+    data = read_stdin(cfg.int("MESSAGE_SIZE_LIMIT", 41943040))
+    if hashlib.sha256(data).hexdigest() != args[0]:
+        raise GateError(4, "input digest mismatch")
+    headers = {"Flag": cfg.str("FUZZY_SPAM_FLAG", "11")}
+    if add:
+        headers["Weight"] = cfg.str("FUZZY_SPAM_WEIGHT", "10")
+    status, body = controller_post("/fuzzyadd" if add else "/fuzzydel", data, headers, cfg)
+    if status != 200:
+        raise GateError(75, f"rspamd controller HTTP {status}")
+    out("ok learned" if add else "ok removed")
+    return 0
+
+
+# ================================================================ intake: certificate
+
+
+def openssl(*args: str, data: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, timeout=30, check=False)
+
+
+def split_pem(data: bytes) -> tuple[bytes, list[bytes]]:
+    keys = []
+    certs = []
+    for match in re.finditer(rb"(-----BEGIN ([A-Z ]+)-----\r?\n.*?-----END \2-----)", data, re.S):
+        label = match.group(2)
+        block = match.group(1) + b"\n"
+        if label.endswith(b"PRIVATE KEY"):
+            keys.append(block)
+        elif label == b"CERTIFICATE":
+            certs.append(block)
+        else:
+            raise GateError(65, "unexpected PEM block")
+    if len(keys) != 1 or not certs:
+        raise GateError(65, "bundle must hold exactly one private key and at least one certificate")
+    return keys[0], certs
+
+
+def certificate_facts(leaf: bytes) -> dict:
+    res = openssl("x509", "-noout", "-enddate", "-startdate", "-fingerprint", "-sha256", data=leaf)
+    if res.returncode != 0:
+        raise GateError(65, "certificate does not parse")
+    facts = {}
+    for line in res.stdout.decode().splitlines():
+        key, _, value = line.partition("=")
+        facts[key.strip()] = value.strip()
+    not_after = dt.datetime.strptime(facts["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+    not_before = dt.datetime.strptime(facts["notBefore"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+    fpr = facts.get("sha256 Fingerprint") or facts.get("SHA256 Fingerprint") or ""
+    return {"not_after": not_after, "not_before": not_before, "fingerprint": fpr.replace(":", "").lower()}
+
+
+def validate_bundle(key: bytes, certs: list[bytes], hostname: str) -> dict:
+    leaf = certs[0]
+    facts = certificate_facts(leaf)
+    now = dt.datetime.now(dt.timezone.utc)
+    if not facts["not_before"] <= now < facts["not_after"]:
+        raise GateError(65, "certificate is not currently valid")
+    host = openssl("x509", "-noout", "-checkhost", hostname, data=leaf)
+    if host.returncode != 0 or b"does match certificate" not in host.stdout:
+        raise GateError(65, f"certificate name does not match {hostname}")
+    key_pub = openssl("pkey", "-pubout", "-outform", "DER", data=key)
+    cert_pub = openssl("x509", "-noout", "-pubkey", data=leaf)
+    cert_pub_der = openssl("pkey", "-pubin", "-outform", "DER", data=cert_pub.stdout) if cert_pub.returncode == 0 else None
+    if key_pub.returncode != 0 or cert_pub_der is None or cert_pub_der.returncode != 0 or key_pub.stdout != cert_pub_der.stdout:
+        raise GateError(65, "private key does not match certificate")
+    with tempfile.TemporaryDirectory() as tmp:
+        leaf_path = os.path.join(tmp, "leaf.pem")
+        chain_path = os.path.join(tmp, "chain.pem")
+        with open(leaf_path, "wb") as fh:
+            fh.write(leaf)
+        with open(chain_path, "wb") as fh:
+            fh.write(b"".join(certs[1:]))
+        args = ["verify", "-purpose", "sslserver", "-CAfile", "/etc/ssl/certs/ca-certificates.crt"]
+        if len(certs) > 1:
+            args += ["-untrusted", chain_path]
+        verify = openssl(*args, leaf_path)
+        if verify.returncode != 0:
+            raise GateError(65, "certificate chain does not verify against the system trust store")
+    spki = hashlib.sha256(key_pub.stdout).hexdigest()
+    return {**facts, "spki_sha256": spki}
+
+
+def cmd_put_cert(args: list[str], cfg: Config) -> int:
+    if len(args) != 1 or not HEX64.match(args[0]):
+        raise GateError(2, "usage: put-cert <sha256-of-bundle>")
+    data = read_stdin(256 * 1024)
+    hostname = cfg.str("INTAKE_HOSTNAME").lower()
+    try:
+        if hashlib.sha256(data).hexdigest() != args[0]:
+            raise GateError(4, "bundle digest mismatch; certificate unchanged")
+        key, certs = split_pem(data)
+        facts = validate_bundle(key, certs, hostname)
+    except GateError as err:
+        edge_alerts.raise_alert("intake-cert-rejected", f"put-cert refused: {err.text}; old certificate kept", "critical", base=f"{STATE}/alerts")
+        raise
+    current = os.path.join(TLS, "current")
+    if os.path.islink(current):
+        old = read_json(os.path.join(current, "facts.json"), {})
+        if old.get("fingerprint") == facts["fingerprint"]:
+            edge_alerts.clear_alert("intake-cert-rejected", base=f"{STATE}/alerts")
+            out(f"ok unchanged {facts['fingerprint']}")
+            return 0
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    release = os.path.join(TLS, "releases", stamp)
+    os.makedirs(release, mode=0o750)
+    write_file(os.path.join(release, "privkey.pem"), key, 0o600)
+    write_file(os.path.join(release, "fullchain.pem"), b"".join(certs), 0o644)
+    record = {"fingerprint": facts["fingerprint"], "spki_sha256": facts["spki_sha256"],
+              "not_after": facts["not_after"].isoformat(), "not_before": facts["not_before"].isoformat(), "installed": stamp}
+    write_file(os.path.join(release, "facts.json"), json.dumps(record, sort_keys=True).encode(), 0o644)
+    link_tmp = os.path.join(TLS, f".current.{os.getpid()}")
+    os.symlink(os.path.join("releases", stamp), link_tmp)
+    os.replace(link_tmp, current)
+    releases = sorted(os.listdir(os.path.join(TLS, "releases")))
+    for old_release in releases[:-3]:
+        shutil.rmtree(os.path.join(TLS, "releases", old_release), ignore_errors=True)
+    edge_alerts.clear_alert("intake-cert-rejected", base=f"{STATE}/alerts")
+    if not wait_for(os.path.join(STATE, "tls.applied"), facts["fingerprint"]):
+        raise GateError(75, "certificate stored but Postfix has not reloaded yet; check status")
+    out(f"ok installed {facts['fingerprint']} not_after={record['not_after']}")
+    return 0
+
+
+# ================================================================ sender: submit
+
+
+POOLS = {"l0": "SEND_CAP_L0", "high": "SEND_CAP_HIGH"}
+
+
+def pool_usage(now: float) -> tuple[list, dict]:
+    """The window (entries [time, recipients, pool]) and the use per pool.
+    Entries without a pool (an earlier version) count against level 0."""
+    window = [e for e in read_json(os.path.join(STATE, "send-window.json"), []) if now - e[0] < 86400]
+    used = {pool: {"hour": 0, "day": 0} for pool in POOLS}
+    for entry in window:
+        pool = entry[2] if len(entry) > 2 and entry[2] in POOLS else "l0"
+        used[pool]["day"] += entry[1]
+        if now - entry[0] < 3600:
+            used[pool]["hour"] += entry[1]
+    return window, used
+
+
+def send_window_check(cfg: Config, external: int, pool: str) -> None:
+    """Server-wide budget of out1 in two pools, from out1's own config only.
+
+    Counts external recipients (not at PRIMARY_DOMAIN or ALIAS_DOMAINS).
+    Pool "l0" takes level-0 submissions, pool "high" every higher level;
+    each has its own hourly and daily numbers, so a full level-0 pool never
+    delays higher levels. The main server only chooses the pool: the caps
+    are out1's own config and the window out1's own state file, so it cannot
+    raise or bypass either pool, and both together never exceed the sum.
+    """
+    now = time.time()
+    window, used = pool_usage(now)
+    prefix = POOLS[pool]
+    name = "level-0" if pool == "l0" else "higher-level"
+    for span, key in (("hour", "PER_HOUR"), ("day", "PER_DAY")):
+        cap = cfg.int(f"{prefix}_{key}")
+        if used[pool][span] + external > cap:
+            edge_alerts.raise_alert(
+                f"send-budget-{pool}", f"{name} sending budget of out1 reached per {span} ({used[pool][span]}/{cap} "
+                "external recipients); these submissions are deferred until the window frees", "critical",
+                base=f"{STATE}/alerts")
+            raise GateError(76, f"{name} sending budget reached per {span} ({used[pool][span]}/{cap})")
+    edge_alerts.clear_alert(f"send-budget-{pool}", base=f"{STATE}/alerts")
+    if external:
+        window.append([now, external, pool])
+        write_file(os.path.join(STATE, "send-window.json"), json.dumps(window).encode())
+
+
+def addr_domain(address: str) -> str:
+    return address.rpartition("@")[2].lower()
+
+
+def valid_address(address: str) -> bool:
+    if not address or len(address) > 254 or any(c in address for c in " <>\r\n\t\"\\,;") or address.count("@") != 1:
+        return False
+    local, domain = address.split("@")
+    return bool(local) and bool(re.match(r"^[A-Za-z0-9.-]+$", domain)) and "." in domain
+
+
+SUBMIT_USAGE = "usage: submit --id ID --level N --env-from ADDR --rcpt ADDR [--rcpt ADDR ...]"
+
+
+def parse_submit_args(args: list[str]) -> tuple[str, str, list[str], str]:
+    """Returns (client id, envelope sender, recipients, pool). A missing
+    level means level 0: an unknown claim lands in the smaller pool."""
+    client_id = env_from = None
+    level = "0"
+    rcpts: list[str] = []
+    it = iter(args)
+    for arg in it:
+        value = next(it, None)
+        if value is None:
+            raise GateError(2, SUBMIT_USAGE)
+        if arg == "--id":
+            client_id = value
+        elif arg == "--level":
+            if not re.match(r"^[0-9]$", value):
+                raise GateError(2, SUBMIT_USAGE)
+            level = value
+        elif arg == "--env-from":
+            env_from = value
+        elif arg == "--rcpt":
+            rcpts.append(value)
+        else:
+            raise GateError(2, f"unknown option {arg}")
+    if not client_id or not CLIENT_ID.match(client_id) or env_from is None or not rcpts:
+        raise GateError(2, SUBMIT_USAGE)
+    return client_id, env_from, rcpts, "l0" if level == "0" else "high"
+
+
+def check_header_from(message: bytes, primary: str) -> None:
+    fields = edge_smtp.header_section(message)
+    froms = [v for n, v in fields if n.lower() == "from"]
+    if len(froms) != 1:
+        raise GateError(65, "message must have exactly one From header")
+    addresses = email.utils.getaddresses(froms)
+    if not addresses or any(addr_domain(a) != primary for _, a in addresses):
+        raise GateError(65, f"From header must use {primary}")
+
+
+def scan_allowed(client_id: str) -> bool:
+    """The operator released this message on out1 (mail-edge scan-release)."""
+    try:
+        return time.time() - os.stat(os.path.join(SCAN_ALLOW, client_id)).st_mtime < 7 * 86400
+    except FileNotFoundError:
+        return False
+
+
+def outbound_scan(cfg: Config, client_id: str, env_from: str, rcpts: list[str], message: bytes) -> float:
+    """Score the message with out1's rspamd (same list feeds as intake).
+
+    The message is presented as it will leave: from out1's address and name,
+    so SPF, DMARC and the list checks see what the receivers will see. The
+    sender's `dkim_only` settings match loopback only and do not apply.
+    """
+    import http.client
+    headers = [
+        ("Content-Length", str(len(message))),
+        ("IP", cfg.str("SENDER_IPV4")),
+        ("Helo", cfg.str("SENDER_HOSTNAME")),
+        ("Hostname", cfg.str("SENDER_HOSTNAME")),
+        ("From", env_from),
+        ("Queue-Id", client_id),
+        ("MTA-Name", cfg.str("SENDER_HOSTNAME")),
+    ] + [("Rcpt", r) for r in rcpts]
+    conn = http.client.HTTPConnection("127.0.0.1", cfg.int("RSPAMD_SCAN_PORT", 11333),
+                                      timeout=cfg.int("RSPAMD_TIMEOUT", 120))
+    try:
+        conn.putrequest("POST", "/checkv2", skip_accept_encoding=True)
+        for name, value in headers:
+            conn.putheader(name, value.encode("utf-8"))
+        conn.endheaders()
+        conn.send(message)
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise GateError(75, f"outbound scan unavailable (rspamd HTTP {resp.status})")
+        return float(json.loads(body)["score"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
+        raise GateError(75, f"outbound scan unavailable: {type(exc).__name__}") from None
+    finally:
+        conn.close()
+
+
+def cmd_submit(args: list[str], cfg: Config) -> int:
+    client_id, env_from, rcpts, pool = parse_submit_args(args)
+    primary = cfg.str("PRIMARY_DOMAIN").lower()
+    if not valid_address(env_from) or addr_domain(env_from) != primary:
+        raise GateError(65, f"envelope sender must be an address at {primary}")
+    if len(rcpts) > cfg.int("SUBMIT_MAX_RCPTS") or not all(valid_address(r) for r in rcpts) \
+            or len({r.lower() for r in rcpts}) != len(rcpts):
+        raise GateError(65, "invalid or too many recipients")
+    message = read_stdin(cfg.int("MESSAGE_SIZE_LIMIT", 41943040))
+    message = re.sub(rb"\r?\n", b"\r\n", message)
+    if not message.endswith(b"\r\n"):
+        message += b"\r\n"
+    if len(message) + SUBMIT_SIZE_HEADROOM > cfg.int("MESSAGE_SIZE_LIMIT", 41943040):
+        # Postfix's message_size_limit is the same value and counts the
+        # headers added on the way (Received, DKIM-Signature).
+        raise GateError(65, "message too large")
+    check_header_from(message, primary)
+
+    os.makedirs(os.path.join(SUBMISSIONS, "id"), exist_ok=True)
+    os.makedirs(os.path.join(SUBMISSIONS, "qid"), exist_ok=True)
+    with open(os.path.join(STATE, "send.lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        seen = read_json(os.path.join(SUBMISSIONS, "id", client_id), None)
+        if seen:
+            out(f"ok queued {client_id} {seen['queue_id']} duplicate")
+            return 0
+        if os.path.exists(os.path.join(STATE, "stop-sending")):
+            raise GateError(75, "sending is stopped")
+        if not os.path.exists(os.path.join(STATE, "preflight.ok")):
+            raise GateError(75, "sending is disabled until the preflight passes")
+        if not scan_allowed(client_id):
+            score = outbound_scan(cfg, client_id, env_from, rcpts, message)
+            threshold = cfg.float("OUTBOUND_HOLD_SCORE")
+            if score >= threshold:
+                edge_alerts.raise_alert(
+                    f"scan-{client_id.lower()[:59]}", f"outbound scan held message {client_id} (score {score:.1f}, "
+                    f"threshold {threshold:g}); the account is on hold on the main server. Release: "
+                    f"mail-edge scan-release {client_id}; refuse: mail-edge scan-dismiss {client_id}",
+                    "critical", base=f"{STATE}/alerts")
+                raise GateError(77, f"held by the outbound scan (score {score:.1f})")
+        domains = set(cfg.domains())
+        send_window_check(cfg, sum(1 for r in rcpts if addr_domain(r) not in domains), pool)
+        options = []
+        if any(ord(c) > 127 for c in env_from + "".join(rcpts)):
+            options.append("SMTPUTF8")
+        if any(b > 127 for b in message):
+            options.append("BODY=8BITMIME")
+        def refused(what: str, code: int) -> GateError:
+            # 5xx from our own Postfix is about this message (size, syntax):
+            # permanent, so the main server does not retry it forever.
+            return GateError(65 if 500 <= code < 600 else 75, f"local MTA refused {what} ({code})")
+
+        try:
+            with smtplib.SMTP("127.0.0.1", cfg.int("SENDER_INJECT_PORT", 10587), local_hostname=cfg.str("SENDER_HOSTNAME"), timeout=120) as smtp:
+                smtp.ehlo()
+                code, resp = smtp.mail(env_from, options)
+                if code != 250:
+                    raise refused("the sender", code)
+                for rcpt in rcpts:
+                    code, resp = smtp.rcpt(rcpt)
+                    if code not in (250, 251):
+                        raise refused("a recipient", code)
+                code, resp = smtp.data(message)
+                if code != 250:
+                    raise refused("the message", code)
+        except smtplib.SMTPResponseException as exc:
+            raise refused("the message", exc.smtp_code) from None
+        except (OSError, smtplib.SMTPException) as exc:
+            raise GateError(75, f"local MTA unavailable: {type(exc).__name__}") from None
+        match = re.search(rb"queued as ([0-9A-Za-z]+)", resp)
+        queue_id = match.group(1).decode() if match else "unknown"
+        record = {"client_id": client_id, "queue_id": queue_id, "time": int(time.time()), "rcpts": len(rcpts), "pool": pool,
+                  "external": sum(1 for r in rcpts if addr_domain(r) not in domains)}
+        write_file(os.path.join(SUBMISSIONS, "id", client_id), json.dumps(record).encode())
+        write_file(os.path.join(SUBMISSIONS, "qid", queue_id), client_id.encode())
+    out(f"ok queued {client_id} {queue_id}")
+    return 0
+
+
+def cmd_events(args: list[str], cfg: Config) -> int:
+    since, limit = 0, 1000
+    it = iter(args)
+    for arg in it:
+        value = next(it, "")
+        if arg == "--since" and value.isdigit():
+            since = int(value)
+        elif arg == "--limit" and value.isdigit():
+            limit = max(1, min(int(value), 10000))
+        else:
+            raise GateError(2, "usage: events [--since SEQ] [--limit N]")
+    # The main server asks from the last sequence number it has stored: every
+    # event up to `since` is read. edge-retention deletes a day file only
+    # when all of its events are at or below this mark.
+    write_file(EVENTS_READ, f"{since}\n".encode())
+    lines = []
+    try:
+        names = sorted(n for n in os.listdir(EVENTS) if n.endswith(".jsonl"))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        with open(os.path.join(EVENTS, name), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    seq = json.loads(line)["seq"]
+                except (ValueError, KeyError):
+                    continue
+                if seq > since:
+                    lines.append(line.rstrip("\n"))
+                    if len(lines) >= limit:
+                        break
+        if len(lines) >= limit:
+            break
+    out(f"ok {len(lines)}")
+    for line in lines:
+        out(line)
+    return 0
+
+
+# ================================================================ sender: log drop
+
+
+def cmd_put_log(args: list[str], cfg: Config) -> int:
+    if len(args) != 2 or not LOG_NAME.match(args[0]) or not HEX64.match(args[1]):
+        raise GateError(2, "usage: put-log <name> <sha256>")
+    data = read_stdin(cfg.int("LOGDROP_MAX_BYTES", 64 * 1024 * 1024))
+    if hashlib.sha256(data).hexdigest() != args[1]:
+        raise GateError(4, "input digest mismatch")
+    now = dt.datetime.now(dt.timezone.utc)
+    day_dir = os.path.join(MAIN_LOGS, now.strftime("%Y-%m-%d"))
+    os.makedirs(day_dir, mode=0o750, exist_ok=True)
+    name = f"{args[0]}-{now.strftime('%H%M%S')}-{args[1][:12]}"
+    write_file(os.path.join(day_dir, name), data, 0o640)
+    out(f"ok stored {name}")
+    return 0
+
+
+# ================================================================ status
+
+
+def cmd_status(args: list[str], cfg: Config) -> int:
+    status = read_json(os.path.join(STATE, "status.json"), {})
+    status["alerts"] = edge_alerts.active_alerts(f"{STATE}/alerts")
+    if host_role() == "intake":
+        entries = spool_entries()
+        now = time.time()
+        status["spool"] = {
+            "items": len(entries),
+            "bytes": sum(e[1] for e in entries),
+            "oldest_age_seconds": int(now - min((e[2] for e in entries), default=now)),
+        }
+        status["recipients"] = {
+            "version": _read_text(os.path.join(RECIPIENTS, "version")),
+            "applied": _read_text(os.path.join(STATE, "recipients.applied")),
+        }
+        status["tls"] = read_json(os.path.join(TLS, "current", "facts.json"), None)
+        status["tls_applied"] = _read_text(os.path.join(STATE, "tls.applied"))
+    else:
+        status["stop_sending"] = os.path.exists(os.path.join(STATE, "stop-sending"))
+        status["preflight_ok"] = os.path.exists(os.path.join(STATE, "preflight.ok"))
+        _, used = pool_usage(time.time())
+        status["sending"] = {pool: {"last_hour": used[pool]["hour"], "last_day": used[pool]["day"],
+                                    "cap_per_hour": cfg.int(f"{prefix}_PER_HOUR"), "cap_per_day": cfg.int(f"{prefix}_PER_DAY")}
+                             for pool, prefix in POOLS.items()}
+    out("ok " + json.dumps(status, sort_keys=True, default=str))
+    return 0
+
+
+def host_role() -> str:
+    role = _read_text("/etc/mail-edge/role") or ""
+    if role not in PURPOSES:
+        raise GateError(1, "host role not set; run install.sh")
+    return role
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+HANDLERS = {
+    "list": cmd_list,
+    "get": cmd_get,
+    "ack": cmd_ack,
+    "put-recipients": cmd_put_recipients,
+    "fuzzy-add": lambda a, c: cmd_fuzzy(a, c, True),
+    "fuzzy-del": lambda a, c: cmd_fuzzy(a, c, False),
+    "put-cert": cmd_put_cert,
+    "submit": cmd_submit,
+    "events": cmd_events,
+    "put-log": cmd_put_log,
+    "status": cmd_status,
+}
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        out("error 2 gate misconfigured")
+        return 2
+    purpose = sys.argv[1]
+    try:
+        cfg = Config.from_file()
+        allowed = PURPOSES[host_role()].get(purpose)
+        if allowed is None:
+            raise GateError(2, "purpose not available on this host")
+        try:
+            words = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+        except ValueError:
+            raise GateError(2, "malformed command") from None
+        if not words or words[0] not in allowed:
+            raise GateError(2, f"allowed commands: {' '.join(sorted(allowed))}")
+        write_file(os.path.join(STATE, f"last-contact-{purpose}"), str(int(time.time())).encode(), 0o644)
+        return HANDLERS[words[0]](words[1:], cfg)
+    except GateError as err:
+        out(f"error {err.code} {err.text}")
+        return err.code
+    except Exception as exc:  # noqa: BLE001
+        out(f"error 1 internal error ({type(exc).__name__})")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

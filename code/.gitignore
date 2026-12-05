@@ -18,6 +18,8 @@ Thumbs.db
 .vscode/
 *.local
 *.env*
+# mail-edge: the private abuse and trust limits (main server, out1); never in the repository
+limits.env
 apps/**/dist-electron/**
 apps/**/out/**
 packages/**/dist/**
@@ -338,3 +340,7 @@ apps/extension-chromium/build179/
 apps/extension-chromium/build180/
 apps/extension-chromium/build181/
 apps/extension-chromium/build182/
+
+# Accidental vitest JSON dumps (not source)
+phase2-before-native.json
+*-before-native.json
