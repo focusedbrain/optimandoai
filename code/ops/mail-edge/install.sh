@@ -48,21 +48,18 @@ if [ -f "$ETC/role" ] && [ "$(cat "$ETC/role")" != "$ROLE" ]; then
 fi
 
 install -d -m 0750 -o root -g root "$ETC"
-# out1's sending budget has no values in the repository: it lives in
+# The edges' limits have no values in the repository: they live in
 # limits.env next to the config, read after it and overriding it
 # (RUNBOOK.md, "Private limits"). Never printed or logged here.
-LIMITS_ARGS=()
-if [ "$ROLE" = sender ]; then
-    [ -f "$LIMITS" ] || die "no $LIMITS: create it (root, not readable by others) with the SEND_CAP_* keys that config.example.env marks <REPLACE: ...>, then run this again"
-    # The gate (user mailedge) reads it: 0640 root:mailedge, or 0600 root
-    # until the first install has created the group.
-    if getent group mailedge >/dev/null; then
-        chown root:mailedge "$LIMITS"; chmod 0640 "$LIMITS"
-    else
-        chown root:root "$LIMITS"; chmod 0600 "$LIMITS"
-    fi
-    LIMITS_ARGS=(--limits "$LIMITS")
+[ -f "$LIMITS" ] || die "no $LIMITS: create it (root, not readable by others) with the keys for role $ROLE that config.example.env marks <REPLACE: set your own number>, then run this again"
+# Read by the intake filter (in1) and the gate (out1), both user mailedge:
+# 0640 root:mailedge, or 0600 root until the first install has created the group.
+if getent group mailedge >/dev/null; then
+    chown root:mailedge "$LIMITS"; chmod 0640 "$LIMITS"
+else
+    chown root:root "$LIMITS"; chmod 0600 "$LIMITS"
 fi
+LIMITS_ARGS=(--limits "$LIMITS")
 if [ -n "$NEW_CONFIG" ]; then
     [ -f "$NEW_CONFIG" ] || die "config file $NEW_CONFIG not found"
     "$SRC/bin/edge-config" --file "$NEW_CONFIG" "${LIMITS_ARGS[@]}" check "$ROLE" || die "config check failed"

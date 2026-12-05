@@ -35,6 +35,10 @@ import edge_smtp  # noqa: E402
 import edge_verdict  # noqa: E402
 
 HOST = "in1.example.net"
+
+# TEST VALUE ONLY, unrelated to any deployment: production values live only
+# in the hosts' private limits.env (RUNBOOK.md "Private limits").
+TEST_REJECT_SCORE = 15.0
 CLIENT_IP = "192.0.2.10"
 DATE = "Sat,  5 Dec 2026 10:00:00 +0000 (UTC)"
 
@@ -125,7 +129,7 @@ class IntakeTestBase(unittest.TestCase):
             listen_host="127.0.0.1",
             listen_port=0,
             message_limit=1_000_000,
-            reject_score=15.0,
+            reject_score=TEST_REJECT_SCORE,
             trusted_sealers=["google.com", "microsoft.com"],
             recipient_key_b64=base64.b64encode(pub).decode(),
             recipient_kid="prep-test-1",

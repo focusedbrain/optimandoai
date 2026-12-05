@@ -547,7 +547,7 @@ def cmd_submit(args: list[str], cfg: Config) -> int:
     primary = cfg.str("PRIMARY_DOMAIN").lower()
     if not valid_address(env_from) or addr_domain(env_from) != primary:
         raise GateError(65, f"envelope sender must be an address at {primary}")
-    if len(rcpts) > cfg.int("SUBMIT_MAX_RCPTS", 20) or not all(valid_address(r) for r in rcpts) \
+    if len(rcpts) > cfg.int("SUBMIT_MAX_RCPTS") or not all(valid_address(r) for r in rcpts) \
             or len({r.lower() for r in rcpts}) != len(rcpts):
         raise GateError(65, "invalid or too many recipients")
     message = read_stdin(cfg.int("MESSAGE_SIZE_LIMIT", 41943040))
@@ -574,7 +574,7 @@ def cmd_submit(args: list[str], cfg: Config) -> int:
             raise GateError(75, "sending is disabled until the preflight passes")
         if not scan_allowed(client_id):
             score = outbound_scan(cfg, client_id, env_from, rcpts, message)
-            threshold = cfg.float("OUTBOUND_HOLD_SCORE", 10.0)
+            threshold = cfg.float("OUTBOUND_HOLD_SCORE")
             if score >= threshold:
                 edge_alerts.raise_alert(
                     f"scan-{client_id.lower()[:59]}", f"outbound scan held message {client_id} (score {score:.1f}, "

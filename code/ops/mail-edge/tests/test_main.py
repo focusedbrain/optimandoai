@@ -73,9 +73,13 @@ TEST_LIMITS = {
     "HOLD_SAME_MESSAGE_RCPTS": "25", "HOLD_SAME_MESSAGE_WINDOW_HOURS": "24",
     "COHORT_PREFIX_V4": "24", "COHORT_PREFIX_V6": "48", "COHORT_WINDOW_HOURS": "24",
     "COHORT_BURST_ACCOUNTS": "5", "COHORT_BURST_MINUTES": "60",
-    # out1
+    "MAX_RCPTS_PER_MESSAGE": "20", "INTERNAL_PER_DAY": "500",
+    # in1
+    "REJECT_SCORE": "15",
+    # out1 (SUBMIT_MAX_RCPTS also on the main server)
     "SEND_CAP_L0_PER_HOUR": "500", "SEND_CAP_L0_PER_DAY": "5000",
     "SEND_CAP_HIGH_PER_HOUR": "500", "SEND_CAP_HIGH_PER_DAY": "5000",
+    "SUBMIT_MAX_RCPTS": "20", "OUTBOUND_HOLD_SCORE": "10", "SCAN_MAX_RATE": "20",
 }
 B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
@@ -333,8 +337,7 @@ class LinkTest(unittest.TestCase):
             "INTAKE_IPV4": "198.51.100.20", "SENDER_IPV4": "198.51.100.30", "INTAKE_HOSTNAME": "in1.example.com",
             "SENDER_HOSTNAME": "out1.example.com", "SENDER_SSH_HOSTKEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOut1",
             "KEYCLOAK_URL": f"http://127.0.0.1:{self.kc_port}", "KEYCLOAK_REALM": "test", "KEYCLOAK_ISSUER": ISSUER,
-            "RSPAMD_SCAN_PORT": str(self.rspamd_port),
-            "OUTBOUND_HOLD_SCORE": "10", "INBOUND_MIN_FREE_BYTES": "1",
+            "RSPAMD_SCAN_PORT": str(self.rspamd_port), "INBOUND_MIN_FREE_BYTES": "1",
             **TEST_LIMITS,  # test values only, see TEST_LIMITS
         }
         self.cfg = Config(self.values)
@@ -1238,7 +1241,7 @@ class SenderFeedsAndConfig(unittest.TestCase):
             os.makedirs(f"{base}/local.d")
             with open(f"{base}/local.d/rbl.conf", "w") as fh:
                 fh.write("enabled = false;\n")  # left by an earlier version
-            F.write(Config({"EXTERNAL_CHECKS": "yes"}), "sender", base)
+            F.write(Config({"EXTERNAL_CHECKS": "yes", "OUTBOUND_HOLD_SCORE": TEST_LIMITS["OUTBOUND_HOLD_SCORE"]}), "sender", base)
             with open(f"{base}/override.d/rbl.conf") as fh:
                 rbl = fh.read()
             with open(f"{base}/local.d/groups.conf") as fh:
@@ -1300,10 +1303,10 @@ class SenderFeedsAndConfig(unittest.TestCase):
                 if "=" in line and not line.startswith("#"):
                     key, _, value = line.strip().partition("=")
                     values[key] = value.strip('"')
-        for role in ("main", "sender"):
+        for role in ("main", "intake", "sender"):
             for key in edge_config.LIMIT_KEYS[role]:
                 self.assertTrue(values.get(key, "").startswith("<REPLACE"), key)
-        self.assertEqual(set(TEST_LIMITS), set(edge_config.LIMIT_KEYS["main"]) | set(edge_config.LIMIT_KEYS["sender"]))
+        self.assertEqual(set(TEST_LIMITS), {k for keys in edge_config.LIMIT_KEYS.values() for k in keys})
         # No built-in value: a limit read without limits.env is an error.
         with self.assertRaises(edge_config.ConfigError):
             Config({}).int("TRUST_L0_PER_DAY")
@@ -1329,10 +1332,21 @@ class SenderFeedsAndConfig(unittest.TestCase):
         rc, err = self.check_main(TRUST_L0_NEW_PER_DAY="4711")
         self.assertEqual(rc, 1)
         self.assertNotIn("4711", err)
-        # out1 needs its sending budget; in1 needs no limits.
+        # Each edge needs its own limits, and only those.
         rc, err = self.check_main(role="sender", limits=False)
-        self.assertIn("SEND_CAP_L0_PER_HOUR still has the placeholder", err)
+        for key in ("SEND_CAP_L0_PER_HOUR", "SUBMIT_MAX_RCPTS", "OUTBOUND_HOLD_SCORE", "SCAN_MAX_RATE"):
+            self.assertIn(f"{key} still has the placeholder", err)
         self.assertNotIn("TRUST_", err)
+        self.assertNotIn("REJECT_SCORE", err)
+        rc, err = self.check_main(role="intake", limits=False)
+        self.assertIn("REJECT_SCORE still has the placeholder", err)
+        self.assertNotIn("SEND_CAP", err)
+        self.assertNotIn("OUTBOUND_HOLD_SCORE", err)
+        # A placeholder of another role's limit is not range-checked.
+        rc, err = self.check_main(role="intake", limits={"REJECT_SCORE": "15"})
+        self.assertNotIn("must be an integer", err)
+        self.assertNotIn("SUBMIT_MAX_RCPTS", err)
+        self.assertNotIn("SCAN_MAX_RATE", err)
 
     def test_link_refuses_to_start_without_limits(self):
         import edge_config

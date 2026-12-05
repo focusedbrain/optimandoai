@@ -10,7 +10,8 @@ repository: the code has no built-in value for these keys, and the config
 check refuses a config where one is missing or still has the placeholder
 of config.example.env. It is read after the config file and overrides it.
 It must belong to root and must not be readable by others (main server:
-0600 root; out1: 0640 root:mailedge, the gate user enforces the budget).
+0600 root; in1 and out1: 0640 root:mailedge, because the intake filter and
+the gate run as mailedge).
 """
 
 from __future__ import annotations
@@ -38,8 +39,13 @@ LIMIT_KEYS = {
         "HOLD_SAME_MESSAGE_WINDOW_HOURS",
         "COHORT_PREFIX_V4", "COHORT_PREFIX_V6", "COHORT_WINDOW_HOURS", "COHORT_BURST_ACCOUNTS",
         "COHORT_BURST_MINUTES",
+        "MAX_RCPTS_PER_MESSAGE", "INTERNAL_PER_DAY",
+        # out1's value, for the check that the link never sends more per message.
+        "SUBMIT_MAX_RCPTS",
     ),
-    "sender": ("SEND_CAP_L0_PER_HOUR", "SEND_CAP_L0_PER_DAY", "SEND_CAP_HIGH_PER_HOUR", "SEND_CAP_HIGH_PER_DAY"),
+    "intake": ("REJECT_SCORE",),
+    "sender": ("SEND_CAP_L0_PER_HOUR", "SEND_CAP_L0_PER_DAY", "SEND_CAP_HIGH_PER_HOUR", "SEND_CAP_HIGH_PER_DAY",
+               "SUBMIT_MAX_RCPTS", "OUTBOUND_HOLD_SCORE", "SCAN_MAX_RATE"),
 }
 MAY_BE_EMPTY = {"TRUST_PAID_PLANS"}  # empty: no plan counts as paid
 

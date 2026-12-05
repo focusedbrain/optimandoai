@@ -25,7 +25,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "container", "lib"))
 
-from edge_config import DEFAULT_PATH, LIMIT_KEYS, Config, ConfigError, missing_limits  # noqa: E402
+from edge_config import DEFAULT_PATH, LIMIT_KEYS, PLACEHOLDER, Config, ConfigError, missing_limits  # noqa: E402
 
 HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 SSH_KEY = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+( [^\s\"]{1,80})?$")
@@ -58,7 +58,6 @@ MAIN_RANGES = (
     ("INBOUND_MIN_FREE_BYTES", 2 << 30, 104857600, 1 << 42),
     ("INBOUND_STALL_MINUTES", 60, 5, 10080), ("INBOUND_STUCK_MINUTES", 120, 5, 10080),
     ("SUSPENDED_RETENTION_DAYS", 60, 1, 3650), ("SUSPENDED_ALERT_DAYS", 14, 1, 365),
-    ("MAX_RCPTS_PER_MESSAGE", 20, 1, 1000), ("INTERNAL_PER_DAY", 500, 1, 1000000),
     ("OUTBOUND_WAIT_ALERT_HOURS", 24, 1, 720),
     ("CONTACT_PREFIX_RETENTION_DAYS", 30, 1, 3650),
     ("LOG_KEEP_DAYS", 30, 1, 3650), ("CERT_DNS_PROPAGATION_SECONDS", 30, 10, 600),
@@ -78,6 +77,7 @@ LIMIT_RANGES = (
     ("HOLD_SAME_MESSAGE_RCPTS", 2, 10000000), ("HOLD_SAME_MESSAGE_WINDOW_HOURS", 1, 8760),
     ("COHORT_PREFIX_V4", 8, 32), ("COHORT_PREFIX_V6", 16, 128), ("COHORT_WINDOW_HOURS", 1, 8760),
     ("COHORT_BURST_ACCOUNTS", 2, 10000000), ("COHORT_BURST_MINUTES", 1, 525600),
+    ("MAX_RCPTS_PER_MESSAGE", 1, 1000), ("INTERNAL_PER_DAY", 1, 10000000), ("SUBMIT_MAX_RCPTS", 1, 1000),
 )
 assert ({k for k, _, _ in LIMIT_RANGES} | {"TRUST_LEVEL1_RULES", "TRUST_PAID_PLANS", "HOLD_BOUNCE_RATE"}
         == set(LIMIT_KEYS["main"]))
@@ -152,7 +152,7 @@ def check_main(cfg: Config, errors: list[str]) -> None:
             errors.append("ADDRESS_MAX_ACTIVE_PER_ACCOUNT must not exceed ADDRESS_MAX_TOTAL_PER_ACCOUNT")
         if v["SUSPENDED_ALERT_DAYS"] >= v["SUSPENDED_RETENTION_DAYS"]:
             errors.append("SUSPENDED_ALERT_DAYS must be below SUSPENDED_RETENTION_DAYS")
-        if v["MAX_RCPTS_PER_MESSAGE"] > cfg.int("SUBMIT_MAX_RCPTS", 20):
+        if v["MAX_RCPTS_PER_MESSAGE"] > v["SUBMIT_MAX_RCPTS"]:
             errors.append("MAX_RCPTS_PER_MESSAGE must not exceed SUBMIT_MAX_RCPTS (out1 refuses more)")
         if v["TRUST_L0_NEW_PER_DAY"] > v["TRUST_L0_PER_DAY"]:
             errors.append("TRUST_L0: NEW_PER_DAY must not exceed PER_DAY")
@@ -255,6 +255,11 @@ def check(cfg: Config, role: str) -> list[str]:
         except ConfigError as exc:
             errors.append(str(exc))
 
+    def present(key: str) -> bool:
+        # Set, and not the placeholder of a limit this role does not use.
+        value = cfg.values.get(key, "")
+        return bool(value) and not value.startswith(PLACEHOLDER)
+
     try:
         for key, low, high in (
             ("MESSAGE_SIZE_LIMIT", 1048576, 209715200), ("SPOOL_RETENTION_DAYS", 1, 90),
@@ -263,15 +268,15 @@ def check(cfg: Config, role: str) -> list[str]:
             ("MAIN_SILENCE_MINUTES", 10, 1440), ("SUBMIT_MAX_RCPTS", 1, 1000),
             ("SCAN_MAX_RATE", 1, 500), ("LOG_RETENTION_DAYS", 1, 90), ("EVENTS_RETENTION_DAYS", 1, 90),
         ):
-            if cfg.values.get(key) and not low <= cfg.int(key) <= high:
+            if present(key) and not low <= cfg.int(key) <= high:
                 errors.append(f"{key} must be between {low} and {high}")
         if "EVENT_RETENTION_DAYS" in cfg.values:
             errors.append("EVENT_RETENTION_DAYS is no longer used: EVENTS_RETENTION_DAYS (read event files only)")
-        if cfg.values.get("REJECT_SCORE") and not 6 < cfg.float("REJECT_SCORE") <= 100:
+        if present("REJECT_SCORE") and not 6 < cfg.float("REJECT_SCORE") <= 100:
             # Above 6: the two free blocklists (3.0 each, edge_rspamd_feeds.py)
             # together must never reach a reject.
             errors.append("REJECT_SCORE must be above 6 and at most 100")
-        if cfg.values.get("OUTBOUND_HOLD_SCORE") and not 6 < cfg.float("OUTBOUND_HOLD_SCORE") <= 100:
+        if present("OUTBOUND_HOLD_SCORE") and not 6 < cfg.float("OUTBOUND_HOLD_SCORE") <= 100:
             # Same rule for out1's outbound scan: list hits alone never hold.
             errors.append("OUTBOUND_HOLD_SCORE must be above 6 and at most 100")
         cfg.bool("EXTERNAL_CHECKS", True)

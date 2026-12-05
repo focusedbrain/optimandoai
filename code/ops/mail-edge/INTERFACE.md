@@ -256,14 +256,14 @@ to CRLF. Rules:
 - The envelope sender is an address at the primary domain (use
   `bounces+<token>@b3ap.com` to get bounces back as `kind: bounce`).
 - Exactly one `From:` header, with an address at the primary domain.
-- At most `SUBMIT_MAX_RCPTS` (20) distinct recipients (compared without
+- At most `SUBMIT_MAX_RCPTS` distinct recipients (compared without
   case); size after the CRLF conversion at most `MESSAGE_SIZE_LIMIT` minus
   64 KiB (room for the headers added on out1). Otherwise `error 65`.
 - A permanent refusal (5xx) from out1's own Postfix is `error 65`; the
   main server rejects that message instead of retrying it.
 - Outbound scan: out1 scores the message with its rspamd (the same list
   rules as intake, presented as coming from out1's own address and name).
-  At or above `OUTBOUND_HOLD_SCORE` (10) the message is not queued: alert
+  At or above `OUTBOUND_HOLD_SCORE` the message is not queued: alert
   `scan-<client-id>` on out1 and `error 77 held by the outbound scan
   (score N)`. The operator either runs `mail-edge scan-release <client-id>`
   on out1 (the next submission of that id skips the scan once, within 7
@@ -408,7 +408,7 @@ A sending stage writes two files, the commit marker last:
   token: the envelope sender is `bounces+<id>@<PRIMARY_DOMAIN>`.
 - `from` must be an address of that account (`active` or `suspended`), and
   the message must have exactly one `From:` with exactly that address.
-- 1 to `MAX_RCPTS_PER_MESSAGE` (20) recipients.
+- 1 to `MAX_RCPTS_PER_MESSAGE` recipients.
 - `plan` is optional; a plan in `TRUST_PAID_PLANS` meets the `paid`
   condition of the trust table (RUNBOOK.md "Outgoing mail").
 

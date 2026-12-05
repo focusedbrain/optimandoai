@@ -73,7 +73,7 @@ class Settings:
             listen_host="127.0.0.1",
             listen_port=cfg.int("INTAKE_PROXY_PORT", 10025),
             message_limit=cfg.int("MESSAGE_SIZE_LIMIT", 41943040),
-            reject_score=cfg.float("REJECT_SCORE", 15.0),
+            reject_score=cfg.float("REJECT_SCORE"),
             trusted_sealers=[d.lower() for d in cfg.list("TRUSTED_ARC_SEALERS")],
             recipient_key_b64=cfg.str("PREP_PUBLIC_KEY"),
             recipient_kid=cfg.str("PREP_KEY_ID"),

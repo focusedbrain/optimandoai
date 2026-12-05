@@ -127,8 +127,8 @@ def _recipients(cfg: Config, rcpts_in: list) -> list[str]:
         if addr.lower() not in seen:
             seen.add(addr.lower())
             rcpts.append(addr)
-    if not rcpts or len(rcpts) > cfg.int("MAX_RCPTS_PER_MESSAGE", 20):
-        raise ValueError(f"1 to {cfg.int('MAX_RCPTS_PER_MESSAGE', 20)} recipients per message")
+    if not rcpts or len(rcpts) > cfg.int("MAX_RCPTS_PER_MESSAGE"):
+        raise ValueError(f"1 to {cfg.int('MAX_RCPTS_PER_MESSAGE')} recipients per message")
     return rcpts
 
 
@@ -658,7 +658,7 @@ def _process_one(cfg: Config, conn, id_: str, now: int, stats: dict, full: set |
     hint = LIFT_HINT if level == 0 else ""
     internal = len(rcpts) - len(ext)
     if len(others) > min(caps["per_day"], caps["per_hour"]) or len(new) > caps["new_per_day"] \
-            or len(replies) > reply_cap or internal > cfg.int("INTERNAL_PER_DAY", 500):
+            or len(replies) > reply_cap or internal > cfg.int("INTERNAL_PER_DAY"):
         _set(conn, id_, "rejected", f"more recipients than trust level {level} allows in a day; "
              f"send it in smaller parts.{hint}")
         _remove(id_)
@@ -676,8 +676,8 @@ def _process_one(cfg: Config, conn, id_: str, now: int, stats: dict, full: set |
         reason = f"daily reply budget ({reply_cap} recipients who have written to the account)."
     if reason:
         return _wait(conn, id_, "limit", reason, stats)
-    if used["int_day"] + internal > cfg.int("INTERNAL_PER_DAY", 500):
-        return _wait(conn, id_, "limit", f"daily limit for mail to hosted addresses ({cfg.int('INTERNAL_PER_DAY', 500)}).",
+    if used["int_day"] + internal > cfg.int("INTERNAL_PER_DAY"):
+        return _wait(conn, id_, "limit", f"daily limit for mail to hosted addresses ({cfg.int('INTERNAL_PER_DAY')}).",
                      stats)
     if level == 0:
         waiting_for = _followup_block(cfg, conn, iss, sub, rcpts, [r for r in others if r not in new], hashes)

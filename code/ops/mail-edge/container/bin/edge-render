@@ -31,7 +31,6 @@ def derived(cfg: Config, role: str) -> dict[str, str]:
     values.setdefault("INTAKE_SMTPD_PROCESSES", "10")
     values.setdefault("SENDER_INJECT_PORT", "10587")
     values.setdefault("SENDER_QUEUE_LIFETIME", "5d")
-    values.setdefault("REJECT_SCORE", "15")
     values.setdefault("RSPAMD_TIMEOUT", "120")
     values.setdefault("RSPAMD_SCAN_PORT", "11333")
     values.setdefault("RSPAMD_CONTROLLER_PORT", "11334")
@@ -39,6 +38,11 @@ def derived(cfg: Config, role: str) -> dict[str, str]:
     values.setdefault("REDIS_PORT", "6379")
     values.setdefault("REDIS_MAXMEMORY", "256mb")
     values.setdefault("FUZZY_EXPIRE", "180d")
+    # rspamd's reject action (limits.env, no built-in value). in1: the
+    # capture proxy's reject score. out1's rspamd only signs DKIM (milter
+    # settings "dkim_only"); the gate holds at OUTBOUND_HOLD_SCORE, so the
+    # same number is used there.
+    values["REJECT_SCORE"] = repr(cfg.float("REJECT_SCORE" if role == "intake" else "OUTBOUND_HOLD_SCORE"))
     values["PRIMARY_DOMAIN"] = domains[0]
     values["DOMAIN_LIST"] = ", ".join(domains)
     values["PROXY_TIMEOUT"] = str(int(cfg.float("RSPAMD_TIMEOUT", 120.0)) + 60)

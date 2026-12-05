@@ -105,7 +105,7 @@ baseline_config_permissions() {
     chown root:mailedge "$ETC" "$CONFIG"
     chmod 0750 "$ETC"
     chmod 0640 "$CONFIG"
-    # The gate (user mailedge) reads out1's sending budget.
+    # The intake filter (in1) and the gate (out1) read it as user mailedge.
     if [ -f "$LIMITS" ]; then
         chown root:mailedge "$LIMITS"
         chmod 0640 "$LIMITS"

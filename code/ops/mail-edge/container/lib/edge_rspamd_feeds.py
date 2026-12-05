@@ -136,9 +136,9 @@ def write(cfg: Config, role: str, base: str) -> None:
     local = os.path.join(base, "local.d")
     os.makedirs(override, exist_ok=True)
     os.makedirs(local, exist_ok=True)
-    if role == "intake" and cfg.float("REJECT_SCORE", 15.0) <= FEED_WEIGHT_TOTAL:
+    if role == "intake" and cfg.float("REJECT_SCORE") <= FEED_WEIGHT_TOTAL:
         raise SystemExit(f"REJECT_SCORE must be above {FEED_WEIGHT_TOTAL:g}, the combined weight of the free blocklists")
-    if role == "sender" and cfg.float("OUTBOUND_HOLD_SCORE", 10.0) <= FEED_WEIGHT_TOTAL:
+    if role == "sender" and cfg.float("OUTBOUND_HOLD_SCORE") <= FEED_WEIGHT_TOTAL:
         raise SystemExit(f"OUTBOUND_HOLD_SCORE must be above {FEED_WEIGHT_TOTAL:g}, the combined weight of the free blocklists")
     # Both roles use the same list rules: intake for incoming mail, the
     # sender for the outbound scan of every submitted message (edge-gate).

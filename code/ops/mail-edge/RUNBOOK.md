@@ -89,8 +89,8 @@ sends before out1's preflight passes.
 2. **Keycloak client** (see [Keycloak](#keycloak)): create `mail-edge-main`,
    then store its secret on the main server: `mail-edge-main set-keycloak-secret`.
 3. **out1**: copy this tree and the config to out1, write out1's
-   `/etc/mail-edge/limits.env` (the `SEND_CAP_*` keys, see
-   [Private limits](#private-limits)), and install from a root
+   `/etc/mail-edge/limits.env` (see [Private limits](#private-limits)),
+   and install from a root
    session that comes **through the main server** (or the provider console):
    ```
    ssh -J root@<main> root@85.215.199.236
@@ -99,7 +99,7 @@ sends before out1's preflight passes.
    The lockout guard refuses to run from any other SSH source, and refuses a
    session whose key is not an admin key. At the end the install runs the
    self-test and prints its SSH host key line.
-4. **in1**, the same way:
+4. **in1**, the same way (with in1's own `/etc/mail-edge/limits.env`):
    ```
    ssh -J root@<main> root@87.106.187.35
    ./install.sh --role intake --config /root/mail-edge.env
@@ -299,7 +299,7 @@ step-up, the app did not request `max_age=0`.
 The link takes messages from the outbox (INTERFACE.md "Main server:
 hand-over"). Every cap is counted per account, never per address, in
 rolling windows. Mail to hosted addresses counts only against
-`INTERNAL_PER_DAY` (500); only external recipients use the budgets below.
+`INTERNAL_PER_DAY`; only external recipients use the budgets below.
 
 **Trust levels** are a lookup table of explicit conditions,
 `TRUST_LEVEL1_RULES` (private, see [Private limits](#private-limits)):
@@ -321,7 +321,7 @@ pins or frees the level; `account show ADDRESS` lists the facts.
 | 0 | – | `TRUST_L0_PER_DAY` | `TRUST_L0_NEW_PER_DAY` |
 | 1 | `TRUST_L1_PER_HOUR` | `TRUST_L1_PER_DAY` | `TRUST_L1_NEW_PER_DAY` |
 
-At most `MAX_RCPTS_PER_MESSAGE` (20) recipients per message; there is no
+At most `MAX_RCPTS_PER_MESSAGE` recipients per message; there is no
 separate signup brake. A first contact is an external address the account
 has neither written to nor received mail from.
 
@@ -390,7 +390,7 @@ mail-edge-main cohort release NUMBER
 the burst count starts again.
 
 **out1's own limits**, independent of the main server and from out1's own
-config and its own `limits.env`: the outbound scan (`OUTBOUND_HOLD_SCORE`, 10) and the server-wide
+config and its own `limits.env`: the outbound scan (`OUTBOUND_HOLD_SCORE`) and the server-wide
 budget in two pools of external recipients, level 0
 (`SEND_CAP_L0_PER_HOUR`, `SEND_CAP_L0_PER_DAY`) and all higher levels
 (`SEND_CAP_HIGH_PER_HOUR`, `SEND_CAP_HIGH_PER_DAY`). The main server names
@@ -803,9 +803,9 @@ start, so a re-run applies everything. Running the installer with an
 unchanged config changes nothing. On the main server the link reads most
 values at each job run; `main/install.sh` restarts the container when the
 config or the image changed (job intervals apply only after that restart).
-Values that limit out1 (`SUBMIT_MAX_RCPTS`, `OUTBOUND_HOLD_SCORE`) take
-effect only through out1's own installer. The private limits are edited in
-`limits.env` on the host itself (see [Private limits](#private-limits)). The
+The private limits are edited in `limits.env` on each host itself, never
+in the shared config (see [Private limits](#private-limits)); values that
+limit out1 take effect only through out1's own file and installer. The
 two budget pools replace the former `SEND_CAP_PER_HOUR` and
 `SEND_CAP_PER_DAY`; the config check refuses the old keys, so an out1
 installed before the change is re-installed with the four new ones.
@@ -816,7 +816,9 @@ The abuse and trust limits are not in the repository and have no built-in
 values in the code: every `TRUST_*`, `HOLD_*`, `COHORT_*`, `FOLLOWUP_*` and
 `REPLY_RCPTS_*` key, the address caps (`ADDRESS_MAX_ACTIVE_PER_ACCOUNT`,
 `ADDRESS_MAX_TOTAL_PER_ACCOUNT`, `ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY`,
-`ADDRESS_MAX_NEW_PER_DAY`) and out1's `SEND_CAP_*` budget.
+`ADDRESS_MAX_NEW_PER_DAY`), `MAX_RCPTS_PER_MESSAGE`, `INTERNAL_PER_DAY`,
+in1's `REJECT_SCORE`, and out1's `SEND_CAP_*` budget, `SUBMIT_MAX_RCPTS`,
+`OUTBOUND_HOLD_SCORE` and `SCAN_MAX_RATE`.
 `config.example.env` names each one with the value
 `<REPLACE: set your own number>`.
 
@@ -825,26 +827,29 @@ read after the config file and overrides it. Same format (`KEY=value`).
 
 | Host | File | Mode | Keys |
 |---|---|---|---|
-| main | `/etc/mail-edge-main/limits.env` | 0600 root | `ADDRESS_MAX_*` caps, `TRUST_*`, `FOLLOWUP_*`, `REPLY_RCPTS_*`, `HOLD_*`, `COHORT_*` |
-| out1 | `/etc/mail-edge/limits.env` | 0640 root:mailedge | `SEND_CAP_*` |
-| in1 | none | – | – |
+| main | `/etc/mail-edge-main/limits.env` | 0600 root | `ADDRESS_MAX_*` caps, `TRUST_*`, `FOLLOWUP_*`, `REPLY_RCPTS_*`, `HOLD_*`, `COHORT_*`, `MAX_RCPTS_PER_MESSAGE`, `INTERNAL_PER_DAY`, `SUBMIT_MAX_RCPTS` (the same value as out1's, for the check that the link never sends more per message) |
+| in1 | `/etc/mail-edge/limits.env` | 0640 root:mailedge | `REJECT_SCORE` |
+| out1 | `/etc/mail-edge/limits.env` | 0640 root:mailedge | `SEND_CAP_*`, `SUBMIT_MAX_RCPTS`, `OUTBOUND_HOLD_SCORE`, `SCAN_MAX_RATE` |
 
-out1's file is readable by the group `mailedge` because the gate, which
-enforces the budget, runs as that user; the installer sets the mode on
-every run. The file is never in the repository (`.gitignore` lists
+The edges' files are readable by the group `mailedge` because the intake
+filter (in1, in the container) and the gate (out1) run as that user; the
+installer sets the mode on every run. out1's rspamd only signs DKIM, so
+its rendered reject action uses `OUTBOUND_HOLD_SCORE`; out1 needs no
+`REJECT_SCORE`. The file is never in the repository (`.gitignore` lists
 `limits.env`), never copied between hosts by any tool here, and never
 printed or logged: error messages name the key, never its value.
 
 - `edge-config check` reports every limit that is missing, empty or still
   the placeholder (`TRUST_PAID_PLANS` may be empty), and the installers
-  on the main server and on out1 refuse to run without the file or with
+  on the main server, in1 and out1 refuse to run without the file or with
   such a key. The main link refuses to start in the same case. The code
   checks only loose sanity bounds and the relations between limits (for
   example `HOLD_OUTBOX_RCPTS_PER_DAY` at least `TRUST_L1_PER_DAY` +
   `REPLY_RCPTS_PER_DAY`, a daily cap at least its hourly cap).
 - To change a limit: edit `limits.env` on the host, then run the host's
-  installer again; it checks the file and sets its mode. The main link and
-  out1's gate read the file at each job run or submission.
+  installer again; it checks the file, sets its mode and restarts the
+  edge container (in1's reject score is read at container start). The main
+  link and out1's gate read the file at each job run or submission.
 - Keep a copy of each `limits.env` with the other root-only material of
   the host ([Secrets](#secrets)); a rebuilt host needs it before the
   installer runs.
@@ -943,7 +948,8 @@ From a fresh Ubuntu 24.04 with the same address: copy the tree and the
 config, and run the installer (from the provider console or ProxyJump).
 Nothing else is needed, with these consequences:
 
-- **in1**: unpulled items on the lost disk are gone; the main server's
+- **in1**: restore `/etc/mail-edge/limits.env` from the operator's copy
+  first (the installer refuses to run without it). Unpulled items on the lost disk are gone; the main server's
   pull normally keeps that to minutes. The new host key must be pinned on
   the main server (`INTAKE_SSH_HOSTKEY`, `main/install.sh --config ...`).
   Then `mail-edge-main cert-push`; the link pushes the recipient table by

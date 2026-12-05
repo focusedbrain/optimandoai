@@ -78,7 +78,7 @@ def main() -> int:
     cfg = H.config()
     if H.role() != "sender":
         return 0
-    rate = cfg.int("SCAN_MAX_RATE", 20)
+    rate = cfg.int("SCAN_MAX_RATE")
     targets = {
         "main": (cfg.str("MAIN_IPV4"), ports(cfg, "EXPECT_OPEN_MAIN")),
         "intake": (cfg.str("INTAKE_IPV4"), ports(cfg, "EXPECT_OPEN_INTAKE") or {25}),
