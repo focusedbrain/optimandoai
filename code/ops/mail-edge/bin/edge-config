@@ -1,11 +1,14 @@
 #!/usr/bin/python3
 """Read and validate the mail-edge config for shell scripts.
 
-    edge-config [--file PATH] get KEY [DEFAULT]   print one value
-    edge-config [--file PATH] list KEY            one list item per line
-    edge-config [--file PATH] check ROLE          validate for intake|sender|main
+    edge-config [--file PATH] [--limits PATH] get KEY [DEFAULT]   print one value
+    edge-config [--file PATH] [--limits PATH] list KEY            one list item per line
+    edge-config [--file PATH] [--limits PATH] check ROLE          validate for intake|sender|main
 
 The shell installer never sources the config file; it asks this tool.
+The private limits file (limits.env, default: next to the config file) is
+read after the config file and overrides it. The abuse and trust limits
+have no built-in values: check refuses to pass while one is missing.
 Exit 0 on success, 1 with a message on stderr otherwise.
 """
 
@@ -22,7 +25,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "container", "lib"))
 
-from edge_config import DEFAULT_PATH, Config, ConfigError  # noqa: E402
+from edge_config import DEFAULT_PATH, LIMIT_KEYS, Config, ConfigError, missing_limits  # noqa: E402
 
 HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 SSH_KEY = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+( [^\s\"]{1,80})?$")
@@ -37,8 +40,7 @@ COMMON = ["PRIMARY_DOMAIN", "MAIN_IPV4", "INTAKE_HOSTNAME", "INTAKE_IPV4",
 ROLE_KEYS = {
     "intake": ["PULL_SSH_KEY", "RECIPIENTS_SSH_KEY", "LEARN_SSH_KEY", "CERT_SSH_KEY",
                "PREP_PUBLIC_KEY", "PREP_KEY_ID"],
-    "sender": ["SUBMIT_SSH_KEY", "LOGDROP_SSH_KEY", "DKIM_SELECTOR",
-               "SEND_CAP_L0_PER_HOUR", "SEND_CAP_L0_PER_DAY", "SEND_CAP_HIGH_PER_HOUR", "SEND_CAP_HIGH_PER_DAY"],
+    "sender": ["SUBMIT_SSH_KEY", "LOGDROP_SSH_KEY", "DKIM_SELECTOR"],
     "main": ["INTAKE_SSH_HOSTKEY", "SENDER_SSH_HOSTKEY", "ACME_EMAIL",
              "PREP_PUBLIC_KEY", "PREP_KEY_ID",
              "KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_ISSUER"],
@@ -49,8 +51,6 @@ JWS_ALGS = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES38
 # Integer settings of the main server's link: (key, default, low, high).
 MAIN_RANGES = (
     ("ADDRESS_MIN_LENGTH", 3, 1, 64), ("ADDRESS_MAX_LENGTH", 32, 1, 64),
-    ("ADDRESS_MAX_ACTIVE_PER_ACCOUNT", 5, 1, 100), ("ADDRESS_MAX_TOTAL_PER_ACCOUNT", 10, 1, 1000),
-    ("ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY", 1, 1, 100), ("ADDRESS_MAX_NEW_PER_DAY", 100, 1, 100000),
     ("STEPUP_MAX_AGE_SECONDS", 300, 30, 300),
     ("KEYCLOAK_SYNC_MINUTES", 15, 1, 1440), ("KEYCLOAK_DELETE_CONFIRM_SECONDS", 3600, 0, 7 * 86400),
     ("RECIPIENTS_MAX_DROP", 20, 1, 100000),
@@ -59,19 +59,28 @@ MAIN_RANGES = (
     ("INBOUND_STALL_MINUTES", 60, 5, 10080), ("INBOUND_STUCK_MINUTES", 120, 5, 10080),
     ("SUSPENDED_RETENTION_DAYS", 60, 1, 3650), ("SUSPENDED_ALERT_DAYS", 14, 1, 365),
     ("MAX_RCPTS_PER_MESSAGE", 20, 1, 1000), ("INTERNAL_PER_DAY", 500, 1, 1000000),
-    ("HOLD_SAME_MESSAGE_RCPTS", 25, 2, 100000), ("HOLD_SAME_MESSAGE_WINDOW_HOURS", 24, 1, 720),
-    ("HOLD_BOUNCE_WINDOW_DAYS", 7, 1, 90), ("HOLD_BOUNCE_MIN_RCPTS", 10, 1, 100000),
     ("OUTBOUND_WAIT_ALERT_HOURS", 24, 1, 720),
-    ("TRUST_L0_PER_DAY", 10, 1, 1000000), ("TRUST_L0_NEW_PER_DAY", 3, 0, 100000),
-    ("TRUST_L1_PER_HOUR", 50, 1, 100000), ("TRUST_L1_PER_DAY", 200, 1, 1000000), ("TRUST_L1_NEW_PER_DAY", 20, 0, 100000),
-    ("FOLLOWUP_WITHOUT_REPLY", 1, 1, 100), ("REPLY_RCPTS_PER_DAY", 100, 1, 1000000),
-    ("HOLD_COMPLAINTS", 1, 1, 1000), ("HOLD_COMPLAINT_WINDOW_DAYS", 30, 1, 365),
-    ("HOLD_OUTBOX_RCPTS_PER_DAY", 300, 1, 1000000),
-    ("COHORT_PREFIX_V4", 24, 8, 32), ("COHORT_PREFIX_V6", 48, 16, 128), ("COHORT_WINDOW_HOURS", 24, 1, 720),
-    ("COHORT_BURST_ACCOUNTS", 5, 2, 100000), ("COHORT_BURST_MINUTES", 60, 1, 10080),
     ("CONTACT_PREFIX_RETENTION_DAYS", 30, 1, 3650),
     ("LOG_KEEP_DAYS", 30, 1, 3650), ("CERT_DNS_PROPAGATION_SECONDS", 30, 10, 600),
 )
+
+# The private abuse and trust limits (limits.env): no default, only loose
+# sanity bounds that say nothing about the values in use: (key, low, high).
+LIMIT_RANGES = (
+    ("ADDRESS_MAX_ACTIVE_PER_ACCOUNT", 1, 1000), ("ADDRESS_MAX_TOTAL_PER_ACCOUNT", 1, 100000),
+    ("ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY", 1, 1000), ("ADDRESS_MAX_NEW_PER_DAY", 1, 10000000),
+    ("TRUST_L0_PER_DAY", 1, 10000000), ("TRUST_L0_NEW_PER_DAY", 0, 10000000),
+    ("TRUST_L1_PER_HOUR", 1, 10000000), ("TRUST_L1_PER_DAY", 1, 10000000), ("TRUST_L1_NEW_PER_DAY", 0, 10000000),
+    ("FOLLOWUP_WITHOUT_REPLY", 1, 1000), ("REPLY_RCPTS_PER_DAY", 1, 10000000),
+    ("HOLD_BOUNCE_WINDOW_DAYS", 1, 365), ("HOLD_BOUNCE_MIN_RCPTS", 1, 10000000),
+    ("HOLD_COMPLAINTS", 1, 100000), ("HOLD_COMPLAINT_WINDOW_DAYS", 1, 3650),
+    ("HOLD_OUTBOX_RCPTS_PER_DAY", 1, 10000000),
+    ("HOLD_SAME_MESSAGE_RCPTS", 2, 10000000), ("HOLD_SAME_MESSAGE_WINDOW_HOURS", 1, 8760),
+    ("COHORT_PREFIX_V4", 8, 32), ("COHORT_PREFIX_V6", 16, 128), ("COHORT_WINDOW_HOURS", 1, 8760),
+    ("COHORT_BURST_ACCOUNTS", 2, 10000000), ("COHORT_BURST_MINUTES", 1, 525600),
+)
+assert ({k for k, _, _ in LIMIT_RANGES} | {"TRUST_LEVEL1_RULES", "TRUST_PAID_PLANS", "HOLD_BOUNCE_RATE"}
+        == set(LIMIT_KEYS["main"]))
 
 
 def check_prep(cfg: Config, errors: list[str]) -> None:
@@ -133,7 +142,8 @@ def check_main(cfg: Config, errors: list[str]) -> None:
                 errors.append(f"{key}: {item!r} may use letters, digits, '.', '_' and '-' only")
     try:
         v = {key: cfg.int(key, default) for key, default, _, _ in MAIN_RANGES}
-        for key, _, low, high in MAIN_RANGES:
+        v.update({key: cfg.int(key) for key, _, _ in LIMIT_RANGES})
+        for key, *_, low, high in MAIN_RANGES + LIMIT_RANGES:
             if not low <= v[key] <= high:
                 errors.append(f"{key} must be between {low} and {high}")
         if v["ADDRESS_MIN_LENGTH"] > v["ADDRESS_MAX_LENGTH"]:
@@ -158,14 +168,14 @@ def check_main(cfg: Config, errors: list[str]) -> None:
             if key in cfg.values:
                 errors.append(f"{key} is no longer used: levels come from TRUST_LEVEL1_RULES (account age never "
                               "raises a level)")
-        rules = cfg.list("TRUST_LEVEL1_RULES") if "TRUST_LEVEL1_RULES" in cfg.values else ["paid"]
+        rules = cfg.list("TRUST_LEVEL1_RULES")
         if not rules:
             errors.append("TRUST_LEVEL1_RULES is empty (no account could ever reach level 1)")
         for rule in rules:
             for cond in rule.split("+"):
                 if not re.match(r"^(paid|attested|delivered=[1-9][0-9]{0,6}|replies=[1-9][0-9]{0,6})$", cond):
                     errors.append(f"TRUST_LEVEL1_RULES: {cond!r} is not paid, attested, delivered=N or replies=N")
-        rate = cfg.float("HOLD_BOUNCE_RATE", 0.10)
+        rate = cfg.float("HOLD_BOUNCE_RATE")
         if not 0 < rate <= 1:
             errors.append("HOLD_BOUNCE_RATE must be above 0 and at most 1")
     except ConfigError as exc:
@@ -183,6 +193,8 @@ def check(cfg: Config, role: str) -> list[str]:
 
     for key in COMMON + ROLE_KEYS[role]:
         need(key)
+    if role in LIMIT_KEYS:
+        errors += missing_limits(cfg.values, role)
     if errors:
         return errors
 
@@ -302,11 +314,13 @@ def local_addresses() -> set[str]:
 
 def main() -> int:
     args = sys.argv[1:]
-    path = DEFAULT_PATH
+    path, limits = DEFAULT_PATH, None
     if len(args) >= 2 and args[0] == "--file":
         path, args = args[1], args[2:]
+    if len(args) >= 2 and args[0] == "--limits":
+        limits, args = args[1], args[2:]
     try:
-        cfg = Config.from_file(path)
+        cfg = Config.from_file(path, limits=limits)
         if len(args) in (2, 3) and args[0] == "get":
             print(cfg.str(args[1], args[2] if len(args) == 3 else None))
             return 0

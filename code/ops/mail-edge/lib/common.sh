@@ -4,6 +4,7 @@
 PREFIX=/usr/local/lib/mail-edge
 ETC=/etc/mail-edge
 CONFIG="$ETC/mail-edge.env"
+LIMITS="$ETC/limits.env"   # out1: the private sending budget (never in the repository)
 SECRETS="$ETC/secrets"
 DATA=/var/lib/mail-edge
 PF_SPOOL=/var/lib/mail-edge-postfix

@@ -72,7 +72,6 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,55}$")
 RCPT_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})+$")
 MAIL_IN_TEXT_RE = re.compile(r"[^\s<>()\[\],;:\"']+@[A-Za-z0-9.-]+")
 CONDITION_RE = re.compile(r"^(paid|attested|delivered=[0-9]{1,7}|replies=[0-9]{1,7})$")
-DEFAULT_LEVEL1_RULES = "paid attested delivered=20+replies=3"
 HOUR, DAY = 3600, 86400
 SUBMIT_SIZE_HEADROOM = 65536  # out1 refuses messages within 64 KiB of MESSAGE_SIZE_LIMIT (edge-gate)
 EX_BUDGET = 76  # edge-gate: the sending budget of this level's pool on out1 is full
@@ -145,7 +144,10 @@ def level1_rules(cfg: Config) -> list[list[tuple[str, int]]]:
     """TRUST_LEVEL1_RULES: rules separated by spaces, conditions of one rule
     joined by '+'. Any one rule whose conditions all hold gives level 1."""
     rules = []
-    for rule in cfg.list("TRUST_LEVEL1_RULES") if "TRUST_LEVEL1_RULES" in cfg.values else DEFAULT_LEVEL1_RULES.split():
+    table = cfg.list("TRUST_LEVEL1_RULES")
+    if not table:
+        raise ValueError("TRUST_LEVEL1_RULES is not set (limits.env)")
+    for rule in table:
         conditions = []
         for cond in rule.split("+"):
             if not CONDITION_RE.match(cond):
@@ -185,10 +187,10 @@ def level_of(cfg: Config, conn, acct) -> int:
 
 def caps_of(cfg: Config, level: int) -> dict:
     if level == 0:
-        per_day = cfg.int("TRUST_L0_PER_DAY", 10)
-        return {"per_hour": per_day, "per_day": per_day, "new_per_day": cfg.int("TRUST_L0_NEW_PER_DAY", 3)}
-    return {"per_hour": cfg.int("TRUST_L1_PER_HOUR", 50), "per_day": cfg.int("TRUST_L1_PER_DAY", 200),
-            "new_per_day": cfg.int("TRUST_L1_NEW_PER_DAY", 20)}
+        per_day = cfg.int("TRUST_L0_PER_DAY")
+        return {"per_hour": per_day, "per_day": per_day, "new_per_day": cfg.int("TRUST_L0_NEW_PER_DAY")}
+    return {"per_hour": cfg.int("TRUST_L1_PER_HOUR"), "per_day": cfg.int("TRUST_L1_PER_DAY"),
+            "new_per_day": cfg.int("TRUST_L1_NEW_PER_DAY")}
 
 
 def record_attestation(conn, iss: str, sub: str, device: str) -> bool:
@@ -259,8 +261,8 @@ def _cohort_check(cfg: Config, conn, acct, now: int) -> str:
         return waiting
     if acct["first_sent_at"] is not None:
         return ""
-    needed = cfg.int("COHORT_BURST_ACCOUNTS", 5)
-    minutes = cfg.int("COHORT_BURST_MINUTES", 60)
+    needed = cfg.int("COHORT_BURST_ACCOUNTS")
+    minutes = cfg.int("COHORT_BURST_MINUTES")
     since = max(now - minutes * 60, (hold_row["released_at"] if hold_row else 0) or 0)
     started = _cohort_members_started(conn, cfg, cohort, since, acct["iss"], acct["sub"]) + 1
     if started < needed:
@@ -570,7 +572,7 @@ def _check_outbox_volume(cfg: Config, conn, iss: str, sub: str, now: int) -> Non
     acct = conn.execute("SELECT send_state, send_changed_at FROM accounts WHERE iss = ? AND sub = ?", (iss, sub)).fetchone()
     if acct is None or acct["send_state"] != "ok":
         return
-    limit = cfg.int("HOLD_OUTBOX_RCPTS_PER_DAY", 300)
+    limit = cfg.int("HOLD_OUTBOX_RCPTS_PER_DAY")
     since = max(now - DAY, acct["send_changed_at"] or 0)
     total = conn.execute("SELECT COALESCE(SUM(ext_count), 0) FROM outbound_messages WHERE iss = ? AND sub = ? "
                          "AND created_at > ?", (iss, sub, since)).fetchone()[0]
@@ -652,7 +654,7 @@ def _process_one(cfg: Config, conn, id_: str, now: int, stats: dict, full: set |
     new = [r for r in others if hashes[r] not in known]
     level = level_of(cfg, conn, acct)
     caps = caps_of(cfg, level)
-    reply_cap = cfg.int("REPLY_RCPTS_PER_DAY", 100)
+    reply_cap = cfg.int("REPLY_RCPTS_PER_DAY")
     hint = LIFT_HINT if level == 0 else ""
     internal = len(rcpts) - len(ext)
     if len(others) > min(caps["per_day"], caps["per_hour"]) or len(new) > caps["new_per_day"] \
@@ -681,12 +683,12 @@ def _process_one(cfg: Config, conn, id_: str, now: int, stats: dict, full: set |
         waiting_for = _followup_block(cfg, conn, iss, sub, rcpts, [r for r in others if r not in new], hashes)
         if waiting_for:
             return _wait(conn, id_, "followup", f"no reply yet from {waiting_for}: a level-0 account sends "
-                         f"{cfg.int('FOLLOWUP_WITHOUT_REPLY', 1)} message(s) to an address that has not written to it; "
+                         f"{cfg.int('FOLLOWUP_WITHOUT_REPLY')} message(s) to an address that has not written to it; "
                          f"this one waits until it replies.{LIFT_HINT}", stats)
     same = _same_message_rcpts(conn, acct, msg["fingerprint"], [hashes[r] for r in ext], now, cfg)
-    if same > cfg.int("HOLD_SAME_MESSAGE_RCPTS", 25):
+    if same > cfg.int("HOLD_SAME_MESSAGE_RCPTS"):
         hold(conn, iss, sub, f"the same message to {same} external recipients within "
-             f"{cfg.int('HOLD_SAME_MESSAGE_WINDOW_HOURS', 24)} h")
+             f"{cfg.int('HOLD_SAME_MESSAGE_WINDOW_HOURS')} h")
         return _wait(conn, id_, "hold", "account on hold: same message to many recipients", stats)
     pool = "l0" if level == 0 else "high"
     if pool in full:
@@ -760,7 +762,7 @@ def _followup_block(cfg: Config, conn, iss: str, sub: str, rcpts: list[str], sil
     already got FOLLOWUP_WITHOUT_REPLY messages from this account and has
     never written to it; '' if none. silent: the known recipients that have
     not written (a first contact has had no message yet)."""
-    limit = cfg.int("FOLLOWUP_WITHOUT_REPLY", 1)
+    limit = cfg.int("FOLLOWUP_WITHOUT_REPLY")
     for rcpt in silent:
         sent = conn.execute("SELECT COUNT(DISTINCT m.id) FROM outbound_messages m JOIN outbound_recipients r "
                             "ON r.message_id = m.id WHERE m.iss = ? AND m.sub = ? AND m.state = 'submitted' "
@@ -787,7 +789,7 @@ def _same_message_rcpts(conn, acct, fingerprint: str | None, ext_hashes: list[st
     copies no longer count (as for the bounce rate)."""
     if not fingerprint or not ext_hashes:
         return 0
-    since = max(now - cfg.int("HOLD_SAME_MESSAGE_WINDOW_HOURS", 24) * HOUR, acct["send_changed_at"] or 0)
+    since = max(now - cfg.int("HOLD_SAME_MESSAGE_WINDOW_HOURS") * HOUR, acct["send_changed_at"] or 0)
     rows = conn.execute("SELECT DISTINCT r.rcpt_hash FROM outbound_recipients r JOIN outbound_messages m ON m.id = r.message_id "
                         "WHERE m.iss = ? AND m.sub = ? AND m.fingerprint = ? AND m.state = 'submitted' AND m.submitted_at > ? "
                         "AND r.external = 1", (acct["iss"], acct["sub"], fingerprint, since)).fetchall()
@@ -956,8 +958,8 @@ def _check_complaints(cfg: Config, conn, iss: str, sub: str, message_id: str, so
     acct = conn.execute("SELECT send_state, send_changed_at FROM accounts WHERE iss = ? AND sub = ?", (iss, sub)).fetchone()
     if acct is None or acct["send_state"] != "ok":
         return
-    limit = cfg.int("HOLD_COMPLAINTS", 1)
-    since = max(C.now() - cfg.int("HOLD_COMPLAINT_WINDOW_DAYS", 30) * DAY, acct["send_changed_at"] or 0)
+    limit = cfg.int("HOLD_COMPLAINTS")
+    since = max(C.now() - cfg.int("HOLD_COMPLAINT_WINDOW_DAYS") * DAY, acct["send_changed_at"] or 0)
     count = conn.execute("SELECT COUNT(*) FROM reports WHERE iss = ? AND sub = ? AND type = 'complaint' AND received_at >= ?",
                          (iss, sub, since)).fetchone()[0]
     if count >= limit:
@@ -978,9 +980,9 @@ def _discard_report(path: str, name: str) -> None:
 
 def check_bounce_rates(cfg: Config, conn) -> None:
     now = C.now()
-    window = cfg.int("HOLD_BOUNCE_WINDOW_DAYS", 7) * DAY
-    minimum = cfg.int("HOLD_BOUNCE_MIN_RCPTS", 10)
-    rate = cfg.float("HOLD_BOUNCE_RATE", 0.10)
+    window = cfg.int("HOLD_BOUNCE_WINDOW_DAYS") * DAY
+    minimum = cfg.int("HOLD_BOUNCE_MIN_RCPTS")
+    rate = cfg.float("HOLD_BOUNCE_RATE")
     for acct in conn.execute("SELECT * FROM accounts WHERE send_state = 'ok'").fetchall():
         since = max(now - window, acct["send_changed_at"] or 0)
         ext = conn.execute("SELECT r.status FROM outbound_recipients r JOIN outbound_messages m ON m.id = r.message_id "
@@ -989,4 +991,4 @@ def check_bounce_rates(cfg: Config, conn) -> None:
         bounced = sum(1 for r in ext if r["status"] == "bounced")
         if len(ext) >= minimum and bounced / len(ext) >= rate:
             hold(conn, acct["iss"], acct["sub"], f"bounce rate {bounced}/{len(ext)} external recipients "
-                 f"in {cfg.int('HOLD_BOUNCE_WINDOW_DAYS', 7)} days (HOLD_BOUNCE_RATE={rate})")
+                 f"in {cfg.int('HOLD_BOUNCE_WINDOW_DAYS')} days (HOLD_BOUNCE_RATE={rate})")

@@ -271,7 +271,8 @@ to CRLF. Rules:
 - Server-wide budget in two pools, counted in external recipients (not at
   `PRIMARY_DOMAIN` or `ALIAS_DOMAINS`): level 0 (`SEND_CAP_L0_PER_HOUR`,
   `SEND_CAP_L0_PER_DAY`) and higher levels (`SEND_CAP_HIGH_PER_HOUR`,
-  `SEND_CAP_HIGH_PER_DAY`), read from out1's own config and counted in
+  `SEND_CAP_HIGH_PER_DAY`), read from out1's own private `limits.env`
+  (RUNBOOK.md "Private limits") and counted in
   out1's own state; the main server only names the level, it cannot change
   a pool. When a pool is full: `error 76 <level-0|higher-level> sending
   budget reached per <hour|day> (used/cap)` and the critical alert

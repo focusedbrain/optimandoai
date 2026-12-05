@@ -29,6 +29,7 @@ from edge_config import Config
 
 ETC = "/etc/mail-edge-main"
 CONFIG = f"{ETC}/mail-edge.env"
+LIMITS = f"{ETC}/limits.env"  # private abuse and trust limits, read after CONFIG
 KEYS = f"{ETC}/keys"
 KNOWN_HOSTS = f"{ETC}/known_hosts"
 SECRETS = f"{ETC}/secrets"

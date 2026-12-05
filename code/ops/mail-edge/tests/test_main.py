@@ -54,6 +54,29 @@ ISSUER = "https://auth.example.com/realms/test"
 AUDIENCE = "wrdesk-orchestrator"
 PRIMARY = "example.com"
 CLIENT_SECRET = os.urandom(16).hex()  # generated per run; no secret in the repository
+
+# ======================================================================
+# TEST VALUES ONLY. The abuse and trust limits below exist for these tests
+# and are unrelated to any deployment: production values live only in the
+# hosts' private limits.env (RUNBOOK.md "Private limits") and must differ.
+# ======================================================================
+TEST_LIMITS = {
+    # main server
+    "ADDRESS_MAX_ACTIVE_PER_ACCOUNT": "5", "ADDRESS_MAX_TOTAL_PER_ACCOUNT": "10",
+    "ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY": "1", "ADDRESS_MAX_NEW_PER_DAY": "100",
+    "TRUST_LEVEL1_RULES": "paid attested delivered=20+replies=3", "TRUST_PAID_PLANS": "",
+    "TRUST_L0_PER_DAY": "10", "TRUST_L0_NEW_PER_DAY": "3",
+    "TRUST_L1_PER_HOUR": "50", "TRUST_L1_PER_DAY": "200", "TRUST_L1_NEW_PER_DAY": "20",
+    "FOLLOWUP_WITHOUT_REPLY": "1", "REPLY_RCPTS_PER_DAY": "100",
+    "HOLD_BOUNCE_WINDOW_DAYS": "7", "HOLD_BOUNCE_MIN_RCPTS": "10", "HOLD_BOUNCE_RATE": "0.10",
+    "HOLD_COMPLAINTS": "1", "HOLD_COMPLAINT_WINDOW_DAYS": "30", "HOLD_OUTBOX_RCPTS_PER_DAY": "300",
+    "HOLD_SAME_MESSAGE_RCPTS": "25", "HOLD_SAME_MESSAGE_WINDOW_HOURS": "24",
+    "COHORT_PREFIX_V4": "24", "COHORT_PREFIX_V6": "48", "COHORT_WINDOW_HOURS": "24",
+    "COHORT_BURST_ACCOUNTS": "5", "COHORT_BURST_MINUTES": "60",
+    # out1
+    "SEND_CAP_L0_PER_HOUR": "500", "SEND_CAP_L0_PER_DAY": "5000",
+    "SEND_CAP_HIGH_PER_HOUR": "500", "SEND_CAP_HIGH_PER_DAY": "5000",
+}
 B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
@@ -310,9 +333,9 @@ class LinkTest(unittest.TestCase):
             "INTAKE_IPV4": "198.51.100.20", "SENDER_IPV4": "198.51.100.30", "INTAKE_HOSTNAME": "in1.example.com",
             "SENDER_HOSTNAME": "out1.example.com", "SENDER_SSH_HOSTKEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOut1",
             "KEYCLOAK_URL": f"http://127.0.0.1:{self.kc_port}", "KEYCLOAK_REALM": "test", "KEYCLOAK_ISSUER": ISSUER,
-            "RSPAMD_SCAN_PORT": str(self.rspamd_port), "SEND_CAP_L0_PER_HOUR": "500", "SEND_CAP_L0_PER_DAY": "5000",
-            "SEND_CAP_HIGH_PER_HOUR": "500", "SEND_CAP_HIGH_PER_DAY": "5000",
+            "RSPAMD_SCAN_PORT": str(self.rspamd_port),
             "OUTBOUND_HOLD_SCORE": "10", "INBOUND_MIN_FREE_BYTES": "1",
+            **TEST_LIMITS,  # test values only, see TEST_LIMITS
         }
         self.cfg = Config(self.values)
         self.edges = Edges(self.cfg)
@@ -1230,7 +1253,10 @@ class SenderFeedsAndConfig(unittest.TestCase):
         finally:
             shutil.rmtree(base)
 
-    def check_main(self, **changes) -> tuple[int, str]:
+    def check_main(self, role="main", limits=None, limits_mode=0o600, **changes) -> tuple[int, str]:
+        """edge-config check on config.example.env (limits still the
+        placeholders) plus a private limits.env next to it holding
+        TEST_LIMITS (test values only) and any limit in changes."""
         import subprocess
         values = {}
         with open(os.path.join(ROOT, "config.example.env"), encoding="utf-8") as fh:
@@ -1246,16 +1272,73 @@ class SenderFeedsAndConfig(unittest.TestCase):
             "PREP_PUBLIC_KEY": base64.b64encode(prep).decode(), "KEYCLOAK_URL": "http://127.0.0.1:8080",
             "MAIN_IPV4": "203.0.114.10",
         })
-        values.update(changes)
-        fd, path = tempfile.mkstemp()
-        with os.fdopen(fd, "w") as fh:
+        if limits is None:
+            limits = dict(TEST_LIMITS)
+        for key, value in changes.items():
+            (limits if key in TEST_LIMITS else values)[key] = value
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "mail-edge.env")
+        with open(path, "w") as fh:
             fh.write("".join(f'{k}="{v}"\n' for k, v in values.items()))
+        if limits is not False:
+            lpath = os.path.join(tmp, "limits.env")
+            with open(lpath, "w") as fh:
+                fh.write("".join(f'{k}="{v}"\n' for k, v in limits.items()))
+            os.chmod(lpath, limits_mode)
         try:
-            res = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "edge-config"), "--file", path, "check", "main"],
+            res = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "edge-config"), "--file", path, "check", role],
                                  capture_output=True, text=True, check=False)
         finally:
-            os.unlink(path)
+            shutil.rmtree(tmp)
         return res.returncode, res.stderr
+
+    def test_limits_have_no_values_in_the_repository(self):
+        import edge_config
+        values = {}
+        with open(os.path.join(ROOT, "config.example.env"), encoding="utf-8") as fh:
+            for line in fh:
+                if "=" in line and not line.startswith("#"):
+                    key, _, value = line.strip().partition("=")
+                    values[key] = value.strip('"')
+        for role in ("main", "sender"):
+            for key in edge_config.LIMIT_KEYS[role]:
+                self.assertTrue(values.get(key, "").startswith("<REPLACE"), key)
+        self.assertEqual(set(TEST_LIMITS), set(edge_config.LIMIT_KEYS["main"]) | set(edge_config.LIMIT_KEYS["sender"]))
+        # No built-in value: a limit read without limits.env is an error.
+        with self.assertRaises(edge_config.ConfigError):
+            Config({}).int("TRUST_L0_PER_DAY")
+        with self.assertRaises(ValueError):
+            OUT.level1_rules(Config({}))
+
+    def test_config_check_refuses_missing_limits(self):
+        rc, err = self.check_main(limits=False)  # no limits.env: the example's placeholders stay
+        self.assertEqual(rc, 1)
+        self.assertIn("TRUST_L0_PER_DAY still has the placeholder: set it in limits.env", err)
+        self.assertIn("COHORT_BURST_ACCOUNTS still has the placeholder", err)
+        self.assertNotIn("<REPLACE", err)
+        partial = {k: v for k, v in TEST_LIMITS.items() if k != "HOLD_COMPLAINTS"}
+        rc, err = self.check_main(limits=partial)
+        self.assertEqual(rc, 1)
+        self.assertIn("HOLD_COMPLAINTS still has the placeholder", err)
+        rc, err = self.check_main(limits={**TEST_LIMITS, "REPLY_RCPTS_PER_DAY": ""})
+        self.assertIn("REPLY_RCPTS_PER_DAY is empty", err)
+        rc, err = self.check_main(limits_mode=0o604)
+        self.assertEqual(rc, 1)
+        self.assertIn("must not be readable by others", err)
+        # The values in limits.env are never echoed.
+        rc, err = self.check_main(TRUST_L0_NEW_PER_DAY="4711")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("4711", err)
+        # out1 needs its sending budget; in1 needs no limits.
+        rc, err = self.check_main(role="sender", limits=False)
+        self.assertIn("SEND_CAP_L0_PER_HOUR still has the placeholder", err)
+        self.assertNotIn("TRUST_", err)
+
+    def test_link_refuses_to_start_without_limits(self):
+        import edge_config
+        self.assertEqual(edge_config.missing_limits(TEST_LIMITS, "main"), [])
+        missing = edge_config.missing_limits({k: v for k, v in TEST_LIMITS.items() if k != "COHORT_PREFIX_V6"}, "main")
+        self.assertEqual(missing, ["COHORT_PREFIX_V6 is missing: set it in limits.env"])
 
     def test_config_check_main(self):
         rc, err = self.check_main()

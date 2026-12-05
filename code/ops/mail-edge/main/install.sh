@@ -17,6 +17,10 @@
 #   /etc/mail-edge-main/         0700 root  config, purpose keys, pinned edge
 #                                           host keys, secrets, preparation
 #                                           PUBLIC keys, reserved names
+#   /etc/mail-edge-main/limits.env  0600 root  the private abuse and trust
+#                                           limits; written by the operator,
+#                                           never in the repository; this
+#                                           script refuses to run without it
 #   /etc/mail-edge-prep/         0700 root  preparation PRIVATE keys; never
 #                                           mounted into this container
 #   /var/lib/mail-edge-main/     0700 root  database, queues, logs, audit log
@@ -123,7 +127,13 @@ fi
 
 # ------------------------------------------------------------------ config
 CONF="$ETC/mail-edge.env"
-check_config() { "$SRC/bin/edge-config" --file "$1" check main; }
+# The abuse and trust limits have no values in the repository: they live in
+# limits.env, read after the config file and overriding it (RUNBOOK.md,
+# "Private limits"). Never printed or logged here.
+LIMITS="$ETC/limits.env"
+[ -f "$LIMITS" ] || die "no $LIMITS: create it (0600 root) with every key that config.example.env marks <REPLACE: ...>, then run this again"
+chown root:root "$LIMITS"; chmod 0600 "$LIMITS"
+check_config() { "$SRC/bin/edge-config" --file "$1" --limits "$LIMITS" check main; }
 cfg() { "$SRC/bin/edge-config" --file "$CONF" get "$@"; }
 
 OLD_CONF_SUM="$(sha256sum "$CONF" 2>/dev/null | cut -c1-64 || true)"

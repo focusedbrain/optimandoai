@@ -53,6 +53,7 @@ import uuid
 sys.path.insert(0, "/opt/mail-edge-main/lib")
 
 import link_addresses as A  # noqa: E402
+from edge_config import missing_limits  # noqa: E402
 import link_cert as CERT  # noqa: E402
 import link_common as C  # noqa: E402
 import link_inbound as IN  # noqa: E402
@@ -192,6 +193,12 @@ def cmd_run(args):
     S.init(conn)
     conn.close()
     cfg = C.config()
+    missing = missing_limits(cfg.values, "main")
+    if missing:
+        # The abuse and trust limits have no built-in values (limits.env).
+        for err in missing:
+            C.log(f"refusing to start: {err}")
+        return 1
     try:
         os.unlink(HEARTBEAT)  # a heartbeat of an earlier run must not count
     except FileNotFoundError:
@@ -346,7 +353,7 @@ def cmd_account(args):
             now = C.now()
             level = OUT.level_of(cfg, conn, acct)
             info = {**dict(acct), "level": level, "facts": OUT.account_facts(cfg, conn, acct),
-                    "caps": {**OUT.caps_of(cfg, level), "reply_per_day": cfg.int("REPLY_RCPTS_PER_DAY", 100)},
+                    "caps": {**OUT.caps_of(cfg, level), "reply_per_day": cfg.int("REPLY_RCPTS_PER_DAY")},
                     "usage": OUT._usage(conn, iss, sub, now), "cohort_exempt": OUT.cohort_exempt(cfg, conn, acct),
                     "addresses": [dict(r) for r in conn.execute(
                         "SELECT address, status FROM addresses WHERE iss = ? AND sub = ?", (iss, sub))]}

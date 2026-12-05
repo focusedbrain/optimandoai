@@ -88,7 +88,9 @@ sends before out1's preflight passes.
    into the config. Nothing else on the host changes yet.
 2. **Keycloak client** (see [Keycloak](#keycloak)): create `mail-edge-main`,
    then store its secret on the main server: `mail-edge-main set-keycloak-secret`.
-3. **out1**: copy this tree and the config to out1 and install from a root
+3. **out1**: copy this tree and the config to out1, write out1's
+   `/etc/mail-edge/limits.env` (the `SEND_CAP_*` keys, see
+   [Private limits](#private-limits)), and install from a root
    session that comes **through the main server** (or the provider console):
    ```
    ssh -J root@<main> root@85.215.199.236
@@ -105,7 +107,8 @@ sends before out1's preflight passes.
 5. **The main server's link**. Put the two printed host key lines into the
    config (`SENDER_SSH_HOSTKEY`, `INTAKE_SSH_HOSTKEY`), copy the final config
    to both edges and re-run their installers (all hosts keep the same file),
-   then on the main server:
+   write the main server's `/etc/mail-edge-main/limits.env` (0600 root; see
+   [Private limits](#private-limits)), then on the main server:
    ```
    code/ops/mail-edge/main/install.sh --config /root/mail-edge.env
    mail-edge-main keycloak-check
@@ -137,7 +140,7 @@ healthy.
 
 | Item | Detail |
 |---|---|
-| `/etc/mail-edge-main/` (root 0700) | `mail-edge.env` (0600), `keys/` (purpose keys, 0600), `known_hosts` (pinned edge host keys), `secrets/` (Cloudflare token, Keycloak client secret, contact hash key, 0600), `prep/` (preparation **public** keys), `reserved-localparts.txt`. Mounted read-only into the container. |
+| `/etc/mail-edge-main/` (root 0700) | `mail-edge.env` (0600), `limits.env` (0600, written by the operator, see [Private limits](#private-limits)), `keys/` (purpose keys, 0600), `known_hosts` (pinned edge host keys), `secrets/` (Cloudflare token, Keycloak client secret, contact hash key, 0600), `prep/` (preparation **public** keys), `reserved-localparts.txt`. Mounted read-only into the container. |
 | `/etc/mail-edge-prep/` (root 0700) | preparation **private** keys (`<kid>.pem`, 0600). Not mounted into the container; read only by the conversion stage. |
 | `/var/lib/mail-edge-main/` (root 0700) | `link.db`, `inbound/`, `outbound/`, `reports/`, `state/`, `log/`, `audit/` (append-only: `chattr +a`), `letsencrypt/`. Mounted read-write. |
 | `/usr/local/sbin/mail-edge-main` | operator command (host-only key commands; everything else runs in the container) |
@@ -253,7 +256,7 @@ step-up, the app did not request `max_age=0`.
   user's step-up token on stdin:
   `mail-edge-main address assign LOCAL-PART [--client-ip IP] < token.txt`.
   The API passes the client's IP address. Its network prefix
-  (`COHORT_PREFIX_V4` /24, `COHORT_PREFIX_V6` /48) and the
+  (`COHORT_PREFIX_V4`, `COHORT_PREFIX_V6`) and the
   `COHORT_WINDOW_HOURS` window select a cohort, and the account gets that
   cohort's opaque number at this moment, for good (until the account is
   closed; a later address does not change it). The prefix is kept only as a
@@ -268,10 +271,10 @@ step-up, the app did not request `max_age=0`.
   installer.
 - At assignment the account must exist, be enabled, have a verified e-mail
   and a second factor on file.
-- Limits per account: `ADDRESS_MAX_ACTIVE_PER_ACCOUNT` (5) not retired,
-  `ADDRESS_MAX_TOTAL_PER_ACCOUNT` (10) ever created,
-  `ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY` (1). Over all accounts:
-  `ADDRESS_MAX_NEW_PER_DAY` (100); reaching it pauses all assignments with
+- Limits per account: `ADDRESS_MAX_ACTIVE_PER_ACCOUNT` not retired,
+  `ADDRESS_MAX_TOTAL_PER_ACCOUNT` ever created,
+  `ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY` per day. Over all accounts:
+  `ADDRESS_MAX_NEW_PER_DAY`; reaching it pauses all assignments with
   the critical alert `address-assignments-paused` until
   `mail-edge-main address unpause`.
 - A user can retire an address (step-up token). Retired addresses leave the
@@ -299,7 +302,7 @@ rolling windows. Mail to hosted addresses counts only against
 `INTERNAL_PER_DAY` (500); only external recipients use the budgets below.
 
 **Trust levels** are a lookup table of explicit conditions,
-`TRUST_LEVEL1_RULES` (default `paid attested delivered=20+replies=3`):
+`TRUST_LEVEL1_RULES` (private, see [Private limits](#private-limits)):
 rules separated by spaces, the conditions of one rule joined by `+`, and
 any one rule that holds gives level 1:
 - `paid`: the plan the app passes is in `TRUST_PAID_PLANS`;
@@ -315,8 +318,8 @@ pins or frees the level; `account show ADDRESS` lists the facts.
 
 | Level | External recipients / hour | / day | First contacts / day |
 |---|---|---|---|
-| 0 | – | `TRUST_L0_PER_DAY` (10) | `TRUST_L0_NEW_PER_DAY` (3) |
-| 1 | `TRUST_L1_PER_HOUR` (50) | `TRUST_L1_PER_DAY` (200) | `TRUST_L1_NEW_PER_DAY` (20) |
+| 0 | – | `TRUST_L0_PER_DAY` | `TRUST_L0_NEW_PER_DAY` |
+| 1 | `TRUST_L1_PER_HOUR` | `TRUST_L1_PER_DAY` | `TRUST_L1_NEW_PER_DAY` |
 
 At most `MAX_RCPTS_PER_MESSAGE` (20) recipients per message; there is no
 separate signup brake. A first contact is an external address the account
@@ -324,10 +327,10 @@ has neither written to nor received mail from.
 
 **Replies** do not use the level's limits. A recipient that has written to
 the account before (inbound report with DMARC pass) counts against the
-account's own reply budget, `REPLY_RCPTS_PER_DAY` (100) per rolling day, at
+account's own reply budget, `REPLY_RCPTS_PER_DAY` per rolling day, at
 every level, and not against the external recipients per hour or day of the
-table above; it is never a first contact. **No follow-up without a reply:** a level-0 account sends
-`FOLLOWUP_WITHOUT_REPLY` (1) message to an external address that has never
+table above; it is never a first contact. **No follow-up without a reply:** a level-0 account sends at
+most `FOLLOWUP_WITHOUT_REPLY` messages to an external address that has never
 written to it; further messages to that address wait until it replies.
 
 Over a cap the message waits and is sent when the window frees; no
@@ -340,18 +343,18 @@ device.
 **Holds** use fixed thresholds only, a plain counter per account against a
 config number; counters start again at the account's last release. A hold
 raises the critical alert `account-hold-<id>`:
-- bounce rate at or above `HOLD_BOUNCE_RATE` (10 %) of at least
-  `HOLD_BOUNCE_MIN_RCPTS` (10) external recipients in
-  `HOLD_BOUNCE_WINDOW_DAYS` (7);
-- `HOLD_COMPLAINTS` (1) complaints in `HOLD_COMPLAINT_WINDOW_DAYS` (30)
+- bounce rate at or above `HOLD_BOUNCE_RATE` of at least
+  `HOLD_BOUNCE_MIN_RCPTS` external recipients in
+  `HOLD_BOUNCE_WINDOW_DAYS`;
+- `HOLD_COMPLAINTS` complaints in `HOLD_COMPLAINT_WINDOW_DAYS`
   (abuse@ mail or a feedback report arriving at in1, matched to the
   sending account by the bounce token);
-- more than `HOLD_OUTBOX_RCPTS_PER_DAY` (300) external recipients put into
+- more than `HOLD_OUTBOX_RCPTS_PER_DAY` external recipients put into
   the outbox within 24 h, sent or waiting (the config check requires at
   least `TRUST_L1_PER_DAY` + `REPLY_RCPTS_PER_DAY`, so an account within its
   limits is never held for volume);
-- the same message to more than `HOLD_SAME_MESSAGE_RCPTS` (25) external
-  recipients in `HOLD_SAME_MESSAGE_WINDOW_HOURS` (24);
+- the same message to more than `HOLD_SAME_MESSAGE_RCPTS` external
+  recipients in `HOLD_SAME_MESSAGE_WINDOW_HOURS`;
 - out1's outbound scan held a message.
 
 No learned profile, no comparison with the account's own history, no score.
@@ -362,10 +365,10 @@ operator decides: `mail-edge-main account release ADDRESS`, or
 is rejected), or `account close` (see [Addresses](#addresses)).
 
 **Cohorts and bursts.** A cohort is the accounts whose addresses were
-created in the same `COHORT_WINDOW_HOURS` (24) window from the same network
+created in the same `COHORT_WINDOW_HOURS` window from the same network
 prefix. The rule applies to level-0 accounts only: when
-`COHORT_BURST_ACCOUNTS` (5) level-0 accounts of one cohort send for the
-first time within `COHORT_BURST_MINUTES` (60), sending is held for the
+`COHORT_BURST_ACCOUNTS` level-0 accounts of one cohort send for the
+first time within `COHORT_BURST_MINUTES`, sending is held for the
 cohort's level-0 accounts and the critical alert `cohort-<number>` is
 raised. An account at level 1, or with the `paid` or the `attested`
 condition, is never counted for a burst and never held by a cohort hold. No
@@ -387,7 +390,7 @@ mail-edge-main cohort release NUMBER
 the burst count starts again.
 
 **out1's own limits**, independent of the main server and from out1's own
-config: the outbound scan (`OUTBOUND_HOLD_SCORE`, 10) and the server-wide
+config and its own `limits.env`: the outbound scan (`OUTBOUND_HOLD_SCORE`, 10) and the server-wide
 budget in two pools of external recipients, level 0
 (`SEND_CAP_L0_PER_HOUR`, `SEND_CAP_L0_PER_DAY`) and all higher levels
 (`SEND_CAP_HIGH_PER_HOUR`, `SEND_CAP_HIGH_PER_DAY`). The main server names
@@ -800,11 +803,54 @@ start, so a re-run applies everything. Running the installer with an
 unchanged config changes nothing. On the main server the link reads most
 values at each job run; `main/install.sh` restarts the container when the
 config or the image changed (job intervals apply only after that restart).
-Values that limit out1 (`SEND_CAP_*`, `SUBMIT_MAX_RCPTS`,
-`OUTBOUND_HOLD_SCORE`) take effect only through out1's own installer. The
+Values that limit out1 (`SUBMIT_MAX_RCPTS`, `OUTBOUND_HOLD_SCORE`) take
+effect only through out1's own installer. The private limits are edited in
+`limits.env` on the host itself (see [Private limits](#private-limits)). The
 two budget pools replace the former `SEND_CAP_PER_HOUR` and
 `SEND_CAP_PER_DAY`; the config check refuses the old keys, so an out1
 installed before the change is re-installed with the four new ones.
+
+## Private limits
+
+The abuse and trust limits are not in the repository and have no built-in
+values in the code: every `TRUST_*`, `HOLD_*`, `COHORT_*`, `FOLLOWUP_*` and
+`REPLY_RCPTS_*` key, the address caps (`ADDRESS_MAX_ACTIVE_PER_ACCOUNT`,
+`ADDRESS_MAX_TOTAL_PER_ACCOUNT`, `ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY`,
+`ADDRESS_MAX_NEW_PER_DAY`) and out1's `SEND_CAP_*` budget.
+`config.example.env` names each one with the value
+`<REPLACE: set your own number>`.
+
+They live in a second file, `limits.env`, next to the config file. It is
+read after the config file and overrides it. Same format (`KEY=value`).
+
+| Host | File | Mode | Keys |
+|---|---|---|---|
+| main | `/etc/mail-edge-main/limits.env` | 0600 root | `ADDRESS_MAX_*` caps, `TRUST_*`, `FOLLOWUP_*`, `REPLY_RCPTS_*`, `HOLD_*`, `COHORT_*` |
+| out1 | `/etc/mail-edge/limits.env` | 0640 root:mailedge | `SEND_CAP_*` |
+| in1 | none | – | – |
+
+out1's file is readable by the group `mailedge` because the gate, which
+enforces the budget, runs as that user; the installer sets the mode on
+every run. The file is never in the repository (`.gitignore` lists
+`limits.env`), never copied between hosts by any tool here, and never
+printed or logged: error messages name the key, never its value.
+
+- `edge-config check` reports every limit that is missing, empty or still
+  the placeholder (`TRUST_PAID_PLANS` may be empty), and the installers
+  on the main server and on out1 refuse to run without the file or with
+  such a key. The main link refuses to start in the same case. The code
+  checks only loose sanity bounds and the relations between limits (for
+  example `HOLD_OUTBOX_RCPTS_PER_DAY` at least `TRUST_L1_PER_DAY` +
+  `REPLY_RCPTS_PER_DAY`, a daily cap at least its hourly cap).
+- To change a limit: edit `limits.env` on the host, then run the host's
+  installer again; it checks the file and sets its mode. The main link and
+  out1's gate read the file at each job run or submission.
+- Keep a copy of each `limits.env` with the other root-only material of
+  the host ([Secrets](#secrets)); a rebuilt host needs it before the
+  installer runs.
+- The git history of this repository still contains the example numbers
+  of the earlier versions (it was not rewritten). Choose production values
+  that differ from them, and from the test values in `tests/`.
 
 ## Updates
 
@@ -902,8 +948,9 @@ Nothing else is needed, with these consequences:
   the main server (`INTAKE_SSH_HOSTKEY`, `main/install.sh --config ...`).
   Then `mail-edge-main cert-push`; the link pushes the recipient table by
   itself within a minute (in1's version no longer matches).
-- **out1**: the DKIM key does not leave its host, so a rebuilt out1 has a
-  new one. Set a new `DKIM_SELECTOR` before installing, publish the record
+- **out1**: restore `/etc/mail-edge/limits.env` from the operator's copy
+  first (the installer refuses to run without it). The DKIM key does not
+  leave its host, so a rebuilt out1 has a new one. Set a new `DKIM_SELECTOR` before installing, publish the record
   printed at the end, and wait for the preflight. Queued outbound mail on
   the lost disk is gone; the link shows those messages as `submitted`
   without delivery events (`mail-edge-main outbox`). Pin the new host key on

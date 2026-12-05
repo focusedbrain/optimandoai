@@ -105,6 +105,11 @@ baseline_config_permissions() {
     chown root:mailedge "$ETC" "$CONFIG"
     chmod 0750 "$ETC"
     chmod 0640 "$CONFIG"
+    # The gate (user mailedge) reads out1's sending budget.
+    if [ -f "$LIMITS" ]; then
+        chown root:mailedge "$LIMITS"
+        chmod 0640 "$LIMITS"
+    fi
     install -d -m 0700 -o root -g root "$SECRETS"
     install -d -m 0755 -o root -g root "$GENERATED"
 }

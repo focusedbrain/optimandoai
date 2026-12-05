@@ -174,7 +174,7 @@ def account_key(iss: str, sub: str) -> str:
 def cohort_number(conn: sqlite3.Connection, cfg: Config, prefix_hash: str, now: int) -> int:
     """The cohort of this prefix hash in the current COHORT_WINDOW_HOURS
     window, created on first use (inside the caller's transaction)."""
-    width = cfg.int("COHORT_WINDOW_HOURS", 24) * 3600
+    width = cfg.int("COHORT_WINDOW_HOURS") * 3600
     start = now - now % width
     conn.execute("INSERT OR IGNORE INTO cohorts (prefix_hash, window_start, created_at) VALUES (?, ?, ?)",
                  (prefix_hash, start, now))
@@ -193,7 +193,7 @@ def network_prefix(cfg: Config, client_ip: str | None) -> str | None:
         raise Refused("client-ip", "the client address is not an IP address") from None
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    bits = cfg.int("COHORT_PREFIX_V4", 24) if ip.version == 4 else cfg.int("COHORT_PREFIX_V6", 48)
+    bits = cfg.int("COHORT_PREFIX_V4") if ip.version == 4 else cfg.int("COHORT_PREFIX_V6")
     return C.prefix_hash(str(ipaddress.ip_network(f"{ip}/{bits}", strict=False)))
 
 
@@ -232,12 +232,12 @@ def _limits(conn: sqlite3.Connection, cfg: Config, iss: str, sub: str, local: st
     if taken:
         raise Refused("name-taken", "this name is not available")
     rows = conn.execute("SELECT status, created_at FROM addresses WHERE iss = ? AND sub = ?", (iss, sub)).fetchall()
-    if sum(1 for r in rows if r["status"] != "retired") >= cfg.int("ADDRESS_MAX_ACTIVE_PER_ACCOUNT", 5):
+    if sum(1 for r in rows if r["status"] != "retired") >= cfg.int("ADDRESS_MAX_ACTIVE_PER_ACCOUNT"):
         raise Refused("limit-active", "the account has the maximum number of addresses; retire one first")
-    if len(rows) >= cfg.int("ADDRESS_MAX_TOTAL_PER_ACCOUNT", 10):
+    if len(rows) >= cfg.int("ADDRESS_MAX_TOTAL_PER_ACCOUNT"):
         raise Refused("limit-total", "the account has created the maximum number of addresses")
-    if sum(1 for r in rows if r["created_at"] > now - DAY) >= cfg.int("ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY", 1):
-        raise Refused("limit-daily", "one new address per day; try again tomorrow")
+    if sum(1 for r in rows if r["created_at"] > now - DAY) >= cfg.int("ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY"):
+        raise Refused("limit-daily", "the daily limit for new addresses is reached; try again tomorrow")
 
 
 class _CapReached(Exception):
@@ -247,7 +247,7 @@ class _CapReached(Exception):
 
 
 def _global_cap(conn: sqlite3.Connection, cfg: Config, now: int) -> None:
-    cap = cfg.int("ADDRESS_MAX_NEW_PER_DAY", 100)
+    cap = cfg.int("ADDRESS_MAX_NEW_PER_DAY")
     count = conn.execute("SELECT COUNT(*) FROM addresses WHERE created_at > ?", (now - DAY,)).fetchone()[0]
     if count >= cap:
         raise _CapReached(count, cap)
