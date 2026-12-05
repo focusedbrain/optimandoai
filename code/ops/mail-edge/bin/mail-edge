@@ -10,6 +10,10 @@
     mail-edge dkim-new SELECTOR                sender: key for a DKIM rotation (no switch)
     mail-edge tlsa-record                      intake: DANE TLSA record (DNS)
     mail-edge alert-mail                       sender: mail active alerts (timer)
+    mail-edge scan-release ID                  sender: let a message the outbound scan
+                                               held pass the scan once (7 days)
+    mail-edge scan-dismiss ID                  sender: clear the alert; the message
+                                               stays held (drop it on the main server)
 """
 
 from __future__ import annotations
@@ -85,7 +89,8 @@ def cmd_status(args: list[str]) -> int:
         status["stop_sending"] = H.read_json(f"{H.STATE}/stop-sending", None) if os.path.exists(f"{H.STATE}/stop-sending") else None
         status["preflight"] = H.read_json(f"{H.STATE}/preflight.json", {})
         status["queue"] = queue_summary()
-        status["caps"] = {"per_hour": cfg.int("SEND_CAP_PER_HOUR"), "per_day": cfg.int("SEND_CAP_PER_DAY")}
+        status["caps"] = {pool: {"per_hour": cfg.int(f"SEND_CAP_{pool}_PER_HOUR"), "per_day": cfg.int(f"SEND_CAP_{pool}_PER_DAY")}
+                          for pool in ("L0", "HIGH")}
     if "--json" in args:
         print(json.dumps(status, indent=1, sort_keys=True, default=str))
         return 0
@@ -489,7 +494,43 @@ def cmd_alert_mail(args: list[str]) -> int:
     return 0
 
 
+# ================================================================ outbound scan holds
+
+SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")  # same as edge-gate CLIENT_ID
+
+
+def cmd_scan_release(args: list[str]) -> int:
+    need_role("sender")
+    if len(args) != 1 or not SCAN_ID.match(args[0]):
+        return fail("usage: mail-edge scan-release MESSAGE-ID")
+    allow_dir = f"{H.STATE}/scan-allow"
+    os.makedirs(allow_dir, mode=0o755, exist_ok=True)
+    now = time.time()
+    for name in os.listdir(allow_dir):  # releases are valid for 7 days
+        path = os.path.join(allow_dir, name)
+        if now - os.stat(path).st_mtime > 7 * 86400:
+            os.unlink(path)
+    with open(os.path.join(allow_dir, args[0]), "w", encoding="utf-8") as fh:
+        fh.write(f"{int(now)}\n")
+    os.chmod(os.path.join(allow_dir, args[0]), 0o644)
+    edge_alerts.clear_alert(f"scan-{args[0].lower()[:59]}")
+    print(f"{args[0]} will pass the outbound scan once within 7 days. On the main server: "
+          f"mail-edge-main outbox release {args[0]}, then account release ADDRESS")
+    return 0
+
+
+def cmd_scan_dismiss(args: list[str]) -> int:
+    need_role("sender")
+    if len(args) != 1 or not SCAN_ID.match(args[0]):
+        return fail("usage: mail-edge scan-dismiss MESSAGE-ID")
+    edge_alerts.clear_alert(f"scan-{args[0].lower()[:59]}")
+    print(f"alert cleared; drop the message on the main server: mail-edge-main outbox drop {args[0]}")
+    return 0
+
+
 COMMANDS = {
+    "scan-release": cmd_scan_release,
+    "scan-dismiss": cmd_scan_dismiss,
     "status": cmd_status,
     "stop-sending": cmd_stop_sending,
     "resume-sending": cmd_resume_sending,

@@ -98,14 +98,15 @@ def _rbl_conf(cfg: Config) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _groups_conf(cfg: Config) -> str:
+def _groups_conf(cfg: Config, fuzzy: bool = True) -> str:
     lines = ['group "edge_feeds" {', "  symbols {"]
     if cfg.bool("EXTERNAL_CHECKS", True):
         for feed in FREE_FEEDS.values():
             lines.append(f'    "{feed["symbol"]}" {{ weight = {feed["weight"]}; description = "{feed["description"]}"; }}')
-    weight = cfg.float("FUZZY_SPAM_SCORE", 12.0)
-    lines.append('    "LOCAL_FUZZY_UNKNOWN" { weight = 0.0; description = "Local fuzzy hash match with an unknown flag"; }')
-    lines.append(f'    "LOCAL_FUZZY_DENIED" {{ weight = {weight}; description = "Matches spam confirmed by the operator"; }}')
+    if fuzzy:
+        weight = cfg.float("FUZZY_SPAM_SCORE", 12.0)
+        lines.append('    "LOCAL_FUZZY_UNKNOWN" { weight = 0.0; description = "Local fuzzy hash match with an unknown flag"; }')
+        lines.append(f'    "LOCAL_FUZZY_DENIED" {{ weight = {weight}; description = "Matches spam confirmed by the operator"; }}')
     lines += ["  }", "}"]
     return "\n".join(lines) + "\n"
 
@@ -137,16 +138,22 @@ def write(cfg: Config, role: str, base: str) -> None:
     os.makedirs(local, exist_ok=True)
     if role == "intake" and cfg.float("REJECT_SCORE", 15.0) <= FEED_WEIGHT_TOTAL:
         raise SystemExit(f"REJECT_SCORE must be above {FEED_WEIGHT_TOTAL:g}, the combined weight of the free blocklists")
-    files = {}
+    if role == "sender" and cfg.float("OUTBOUND_HOLD_SCORE", 10.0) <= FEED_WEIGHT_TOTAL:
+        raise SystemExit(f"OUTBOUND_HOLD_SCORE must be above {FEED_WEIGHT_TOTAL:g}, the combined weight of the free blocklists")
+    # Both roles use the same list rules: intake for incoming mail, the
+    # sender for the outbound scan of every submitted message (edge-gate).
+    files = {os.path.join(override, "rbl.conf"): _rbl_conf(cfg)}
     if role == "intake":
-        files[os.path.join(override, "rbl.conf")] = _rbl_conf(cfg)
         files[os.path.join(override, "fuzzy_check.conf")] = _fuzzy_conf(cfg)
         files[os.path.join(local, "groups.conf")] = _groups_conf(cfg)
     else:
-        files[os.path.join(override, "rbl.conf")] = "attached_maps = [];\nrbls {\n}\n"
-        files[os.path.join(local, "rbl.conf")] = "enabled = false;\n"
+        # The local fuzzy storage exists on intake only.
+        files[os.path.join(local, "groups.conf")] = _groups_conf(cfg, fuzzy=False)
         files[os.path.join(local, "fuzzy_check.conf")] = "enabled = false;\n"
         files[os.path.join(override, "fuzzy_check.conf")] = "rule {\n}\n"
+    stale = os.path.join(local, "rbl.conf")  # earlier versions turned the sender's list rules off here
+    if os.path.exists(stale):
+        os.unlink(stale)
     for path, text in files.items():
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)

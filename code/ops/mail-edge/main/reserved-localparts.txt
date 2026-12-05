@@ -1,0 +1,39 @@
+# Local parts no account can choose. One per line, lower case; '#' starts a
+# comment. Names are compared without dots and hyphens (no-reply = noreply).
+# The link also reserves BOUNCE_LOCALPART, ALERT_FROM_LOCALPART and
+# SELFTEST_LOCALPART from the config.
+
+# Role and RFC 2142 addresses
+postmaster
+abuse
+admin
+administrator
+support
+info
+security
+billing
+noreply
+root
+hostmaster
+webmaster
+mailer-daemon
+mail
+help
+contact
+sales
+privacy
+legal
+dmarc
+dmarc-reports
+tls-reports
+mta-sts
+system
+
+# Product and company names
+optirando
+optimando
+wrdesk
+beap
+b3ap
+b3apmail
+beapmail

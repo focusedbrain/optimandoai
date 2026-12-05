@@ -10,7 +10,9 @@ that purpose. See INTERFACE.md for the contract.
 
 Output: line 1 is "ok ..." or "error <code> <text>". Exit codes:
     0 ok   2 usage   3 not found   4 digest mismatch   65 invalid data
-    75 temporary failure (retry later)   1 internal error
+    75 temporary failure (retry later)   76 the budget pool of this level is
+    full (retry later; the other pool may still send)   77 held by the
+    outbound scan   1 internal error
 """
 
 from __future__ import annotations
@@ -44,9 +46,11 @@ TLS = f"{DATA}/tls"
 MAIN_LOGS = f"{DATA}/main-logs"
 EVENTS = f"{STATE}/events"
 SUBMISSIONS = f"{STATE}/submissions"
+SCAN_ALLOW = f"{STATE}/scan-allow"
+SUBMIT_SIZE_HEADROOM = 65536  # room for the headers added on out1 (INTERFACE.md, submit)
 ITEM = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-CLIENT_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CLIENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")  # no dots: never "." or ".."
 LOG_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 LOCAL_PART = re.compile(r"^[a-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}$")
 
@@ -397,20 +401,48 @@ def cmd_put_cert(args: list[str], cfg: Config) -> int:
 # ================================================================ sender: submit
 
 
-def send_window_check(cfg: Config, count: int) -> None:
-    per_hour = cfg.int("SEND_CAP_PER_HOUR")
-    per_day = cfg.int("SEND_CAP_PER_DAY")
-    path = os.path.join(STATE, "send-window.json")
+POOLS = {"l0": "SEND_CAP_L0", "high": "SEND_CAP_HIGH"}
+
+
+def pool_usage(now: float) -> tuple[list, dict]:
+    """The window (entries [time, recipients, pool]) and the use per pool.
+    Entries without a pool (an earlier version) count against level 0."""
+    window = [e for e in read_json(os.path.join(STATE, "send-window.json"), []) if now - e[0] < 86400]
+    used = {pool: {"hour": 0, "day": 0} for pool in POOLS}
+    for entry in window:
+        pool = entry[2] if len(entry) > 2 and entry[2] in POOLS else "l0"
+        used[pool]["day"] += entry[1]
+        if now - entry[0] < 3600:
+            used[pool]["hour"] += entry[1]
+    return window, used
+
+
+def send_window_check(cfg: Config, external: int, pool: str) -> None:
+    """Server-wide budget of out1 in two pools, from out1's own config only.
+
+    Counts external recipients (not at PRIMARY_DOMAIN or ALIAS_DOMAINS).
+    Pool "l0" takes level-0 submissions, pool "high" every higher level;
+    each has its own hourly and daily numbers, so a full level-0 pool never
+    delays higher levels. The main server only chooses the pool: the caps
+    are out1's own config and the window out1's own state file, so it cannot
+    raise or bypass either pool, and both together never exceed the sum.
+    """
     now = time.time()
-    window = [entry for entry in read_json(path, []) if now - entry[0] < 86400]
-    used_day = sum(n for _, n in window)
-    used_hour = sum(n for t, n in window if now - t < 3600)
-    if used_hour + count > per_hour:
-        raise GateError(75, f"hourly sending cap reached ({used_hour}/{per_hour})")
-    if used_day + count > per_day:
-        raise GateError(75, f"daily sending cap reached ({used_day}/{per_day})")
-    window.append([now, count])
-    write_file(path, json.dumps(window).encode())
+    window, used = pool_usage(now)
+    prefix = POOLS[pool]
+    name = "level-0" if pool == "l0" else "higher-level"
+    for span, key in (("hour", "PER_HOUR"), ("day", "PER_DAY")):
+        cap = cfg.int(f"{prefix}_{key}")
+        if used[pool][span] + external > cap:
+            edge_alerts.raise_alert(
+                f"send-budget-{pool}", f"{name} sending budget of out1 reached per {span} ({used[pool][span]}/{cap} "
+                "external recipients); these submissions are deferred until the window frees", "critical",
+                base=f"{STATE}/alerts")
+            raise GateError(76, f"{name} sending budget reached per {span} ({used[pool][span]}/{cap})")
+    edge_alerts.clear_alert(f"send-budget-{pool}", base=f"{STATE}/alerts")
+    if external:
+        window.append([now, external, pool])
+        write_file(os.path.join(STATE, "send-window.json"), json.dumps(window).encode())
 
 
 def addr_domain(address: str) -> str:
@@ -424,16 +456,26 @@ def valid_address(address: str) -> bool:
     return bool(local) and bool(re.match(r"^[A-Za-z0-9.-]+$", domain)) and "." in domain
 
 
-def parse_submit_args(args: list[str]) -> tuple[str, str, list[str]]:
+SUBMIT_USAGE = "usage: submit --id ID --level N --env-from ADDR --rcpt ADDR [--rcpt ADDR ...]"
+
+
+def parse_submit_args(args: list[str]) -> tuple[str, str, list[str], str]:
+    """Returns (client id, envelope sender, recipients, pool). A missing
+    level means level 0: an unknown claim lands in the smaller pool."""
     client_id = env_from = None
+    level = "0"
     rcpts: list[str] = []
     it = iter(args)
     for arg in it:
         value = next(it, None)
         if value is None:
-            raise GateError(2, "usage: submit --id ID --env-from ADDR --rcpt ADDR [--rcpt ADDR ...]")
+            raise GateError(2, SUBMIT_USAGE)
         if arg == "--id":
             client_id = value
+        elif arg == "--level":
+            if not re.match(r"^[0-9]$", value):
+                raise GateError(2, SUBMIT_USAGE)
+            level = value
         elif arg == "--env-from":
             env_from = value
         elif arg == "--rcpt":
@@ -441,8 +483,8 @@ def parse_submit_args(args: list[str]) -> tuple[str, str, list[str]]:
         else:
             raise GateError(2, f"unknown option {arg}")
     if not client_id or not CLIENT_ID.match(client_id) or env_from is None or not rcpts:
-        raise GateError(2, "usage: submit --id ID --env-from ADDR --rcpt ADDR [--rcpt ADDR ...]")
-    return client_id, env_from, rcpts
+        raise GateError(2, SUBMIT_USAGE)
+    return client_id, env_from, rcpts, "l0" if level == "0" else "high"
 
 
 def check_header_from(message: bytes, primary: str) -> None:
@@ -455,17 +497,66 @@ def check_header_from(message: bytes, primary: str) -> None:
         raise GateError(65, f"From header must use {primary}")
 
 
+def scan_allowed(client_id: str) -> bool:
+    """The operator released this message on out1 (mail-edge scan-release)."""
+    try:
+        return time.time() - os.stat(os.path.join(SCAN_ALLOW, client_id)).st_mtime < 7 * 86400
+    except FileNotFoundError:
+        return False
+
+
+def outbound_scan(cfg: Config, client_id: str, env_from: str, rcpts: list[str], message: bytes) -> float:
+    """Score the message with out1's rspamd (same list feeds as intake).
+
+    The message is presented as it will leave: from out1's address and name,
+    so SPF, DMARC and the list checks see what the receivers will see. The
+    sender's `dkim_only` settings match loopback only and do not apply.
+    """
+    import http.client
+    headers = [
+        ("Content-Length", str(len(message))),
+        ("IP", cfg.str("SENDER_IPV4")),
+        ("Helo", cfg.str("SENDER_HOSTNAME")),
+        ("Hostname", cfg.str("SENDER_HOSTNAME")),
+        ("From", env_from),
+        ("Queue-Id", client_id),
+        ("MTA-Name", cfg.str("SENDER_HOSTNAME")),
+    ] + [("Rcpt", r) for r in rcpts]
+    conn = http.client.HTTPConnection("127.0.0.1", cfg.int("RSPAMD_SCAN_PORT", 11333),
+                                      timeout=cfg.int("RSPAMD_TIMEOUT", 120))
+    try:
+        conn.putrequest("POST", "/checkv2", skip_accept_encoding=True)
+        for name, value in headers:
+            conn.putheader(name, value.encode("utf-8"))
+        conn.endheaders()
+        conn.send(message)
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise GateError(75, f"outbound scan unavailable (rspamd HTTP {resp.status})")
+        return float(json.loads(body)["score"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
+        raise GateError(75, f"outbound scan unavailable: {type(exc).__name__}") from None
+    finally:
+        conn.close()
+
+
 def cmd_submit(args: list[str], cfg: Config) -> int:
-    client_id, env_from, rcpts = parse_submit_args(args)
+    client_id, env_from, rcpts, pool = parse_submit_args(args)
     primary = cfg.str("PRIMARY_DOMAIN").lower()
     if not valid_address(env_from) or addr_domain(env_from) != primary:
         raise GateError(65, f"envelope sender must be an address at {primary}")
-    if len(rcpts) > cfg.int("SUBMIT_MAX_RCPTS", 100) or not all(valid_address(r) for r in rcpts):
+    if len(rcpts) > cfg.int("SUBMIT_MAX_RCPTS", 20) or not all(valid_address(r) for r in rcpts) \
+            or len({r.lower() for r in rcpts}) != len(rcpts):
         raise GateError(65, "invalid or too many recipients")
     message = read_stdin(cfg.int("MESSAGE_SIZE_LIMIT", 41943040))
     message = re.sub(rb"\r?\n", b"\r\n", message)
     if not message.endswith(b"\r\n"):
         message += b"\r\n"
+    if len(message) + SUBMIT_SIZE_HEADROOM > cfg.int("MESSAGE_SIZE_LIMIT", 41943040):
+        # Postfix's message_size_limit is the same value and counts the
+        # headers added on the way (Received, DKIM-Signature).
+        raise GateError(65, "message too large")
     check_header_from(message, primary)
 
     os.makedirs(os.path.join(SUBMISSIONS, "id"), exist_ok=True)
@@ -480,30 +571,49 @@ def cmd_submit(args: list[str], cfg: Config) -> int:
             raise GateError(75, "sending is stopped")
         if not os.path.exists(os.path.join(STATE, "preflight.ok")):
             raise GateError(75, "sending is disabled until the preflight passes")
-        send_window_check(cfg, len(rcpts))
+        if not scan_allowed(client_id):
+            score = outbound_scan(cfg, client_id, env_from, rcpts, message)
+            threshold = cfg.float("OUTBOUND_HOLD_SCORE", 10.0)
+            if score >= threshold:
+                edge_alerts.raise_alert(
+                    f"scan-{client_id.lower()[:59]}", f"outbound scan held message {client_id} (score {score:.1f}, "
+                    f"threshold {threshold:g}); the account is on hold on the main server. Release: "
+                    f"mail-edge scan-release {client_id}; refuse: mail-edge scan-dismiss {client_id}",
+                    "critical", base=f"{STATE}/alerts")
+                raise GateError(77, f"held by the outbound scan (score {score:.1f})")
+        domains = set(cfg.domains())
+        send_window_check(cfg, sum(1 for r in rcpts if addr_domain(r) not in domains), pool)
         options = []
         if any(ord(c) > 127 for c in env_from + "".join(rcpts)):
             options.append("SMTPUTF8")
         if any(b > 127 for b in message):
             options.append("BODY=8BITMIME")
+        def refused(what: str, code: int) -> GateError:
+            # 5xx from our own Postfix is about this message (size, syntax):
+            # permanent, so the main server does not retry it forever.
+            return GateError(65 if 500 <= code < 600 else 75, f"local MTA refused {what} ({code})")
+
         try:
             with smtplib.SMTP("127.0.0.1", cfg.int("SENDER_INJECT_PORT", 10587), local_hostname=cfg.str("SENDER_HOSTNAME"), timeout=120) as smtp:
                 smtp.ehlo()
                 code, resp = smtp.mail(env_from, options)
                 if code != 250:
-                    raise GateError(75, f"local MTA refused sender ({code})")
+                    raise refused("the sender", code)
                 for rcpt in rcpts:
                     code, resp = smtp.rcpt(rcpt)
                     if code not in (250, 251):
-                        raise GateError(75, f"local MTA refused a recipient ({code})")
+                        raise refused("a recipient", code)
                 code, resp = smtp.data(message)
                 if code != 250:
-                    raise GateError(75, f"local MTA refused the message ({code})")
+                    raise refused("the message", code)
+        except smtplib.SMTPResponseException as exc:
+            raise refused("the message", exc.smtp_code) from None
         except (OSError, smtplib.SMTPException) as exc:
             raise GateError(75, f"local MTA unavailable: {type(exc).__name__}") from None
         match = re.search(rb"queued as ([0-9A-Za-z]+)", resp)
         queue_id = match.group(1).decode() if match else "unknown"
-        record = {"client_id": client_id, "queue_id": queue_id, "time": int(time.time()), "rcpts": len(rcpts)}
+        record = {"client_id": client_id, "queue_id": queue_id, "time": int(time.time()), "rcpts": len(rcpts), "pool": pool,
+                  "external": sum(1 for r in rcpts if addr_domain(r) not in domains)}
         write_file(os.path.join(SUBMISSIONS, "id", client_id), json.dumps(record).encode())
         write_file(os.path.join(SUBMISSIONS, "qid", queue_id), client_id.encode())
     out(f"ok queued {client_id} {queue_id}")
@@ -586,13 +696,10 @@ def cmd_status(args: list[str], cfg: Config) -> int:
     else:
         status["stop_sending"] = os.path.exists(os.path.join(STATE, "stop-sending"))
         status["preflight_ok"] = os.path.exists(os.path.join(STATE, "preflight.ok"))
-        window = [e for e in read_json(os.path.join(STATE, "send-window.json"), []) if time.time() - e[0] < 86400]
-        status["sending"] = {
-            "last_hour": sum(n for t, n in window if time.time() - t < 3600),
-            "last_day": sum(n for _, n in window),
-            "cap_per_hour": cfg.int("SEND_CAP_PER_HOUR"),
-            "cap_per_day": cfg.int("SEND_CAP_PER_DAY"),
-        }
+        _, used = pool_usage(time.time())
+        status["sending"] = {pool: {"last_hour": used[pool]["hour"], "last_day": used[pool]["day"],
+                                    "cap_per_hour": cfg.int(f"{prefix}_PER_HOUR"), "cap_per_day": cfg.int(f"{prefix}_PER_DAY")}
+                             for pool, prefix in POOLS.items()}
     out("ok " + json.dumps(status, sort_keys=True, default=str))
     return 0
 

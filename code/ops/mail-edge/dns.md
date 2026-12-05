@@ -87,14 +87,18 @@ Set the MX records only when all of these hold:
 1. `install.sh --role intake` finished and `mail-edge selftest` on in1
    passes (capture digests identical, BDAT, bare LF, `From ` line and
    leading whitespace refused, unknown recipients refused).
-2. The main server pushed the recipient table (`put-recipients` returned
-   `ok applied`) and `mail-edge status` on in1 shows `applied: true`.
+2. The main server's link pushed the recipient table: `mail-edge status` on
+   in1 shows the same `recipients` `version` and `applied`, and no
+   `recipients-missing` alert.
 3. The main server pushed the certificate (`mail-edge-main cert-renew`),
    and out1's watch reports no `intake-smtp` alert (STARTTLS offered,
    certificate valid for `in1.b3ap.com`).
-4. The main server's pull works end to end: `list`, `get`, decrypt with the
-   preparation key, `ack`.
-5. `mail-edge status` on in1 shows no alerts.
+4. The pull works end to end: `mail-edge selftest` items or a test message
+   to `postmaster@` leave in1's spool and arrive, still sealed, in
+   `/var/lib/mail-edge-main/inbound/new/` on the main server; the
+   conversion stage opens them with the preparation key.
+5. `mail-edge status` on in1 and `mail-edge-main status` on the main server
+   show no alerts.
 
 | Zone | Name | Type | Priority | Value |
 |---|---|---|---|---|

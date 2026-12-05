@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "container", "lib"))
@@ -37,9 +38,138 @@ ROLE_KEYS = {
     "intake": ["PULL_SSH_KEY", "RECIPIENTS_SSH_KEY", "LEARN_SSH_KEY", "CERT_SSH_KEY",
                "PREP_PUBLIC_KEY", "PREP_KEY_ID"],
     "sender": ["SUBMIT_SSH_KEY", "LOGDROP_SSH_KEY", "DKIM_SELECTOR",
-               "SEND_CAP_PER_HOUR", "SEND_CAP_PER_DAY"],
-    "main": ["INTAKE_SSH_HOSTKEY", "SENDER_SSH_HOSTKEY", "ACME_EMAIL"],
+               "SEND_CAP_L0_PER_HOUR", "SEND_CAP_L0_PER_DAY", "SEND_CAP_HIGH_PER_HOUR", "SEND_CAP_HIGH_PER_DAY"],
+    "main": ["INTAKE_SSH_HOSTKEY", "SENDER_SSH_HOSTKEY", "ACME_EMAIL",
+             "PREP_PUBLIC_KEY", "PREP_KEY_ID",
+             "KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_ISSUER"],
 }
+NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+JWS_ALGS = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"}
+
+# Integer settings of the main server's link: (key, default, low, high).
+MAIN_RANGES = (
+    ("ADDRESS_MIN_LENGTH", 3, 1, 64), ("ADDRESS_MAX_LENGTH", 32, 1, 64),
+    ("ADDRESS_MAX_ACTIVE_PER_ACCOUNT", 5, 1, 100), ("ADDRESS_MAX_TOTAL_PER_ACCOUNT", 10, 1, 1000),
+    ("ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY", 1, 1, 100), ("ADDRESS_MAX_NEW_PER_DAY", 100, 1, 100000),
+    ("STEPUP_MAX_AGE_SECONDS", 300, 30, 300),
+    ("KEYCLOAK_SYNC_MINUTES", 15, 1, 1440), ("KEYCLOAK_DELETE_CONFIRM_SECONDS", 3600, 0, 7 * 86400),
+    ("RECIPIENTS_MAX_DROP", 20, 1, 100000),
+    ("PULL_INTERVAL_SECONDS", 30, 10, 3600), ("OUTBOX_INTERVAL_SECONDS", 30, 5, 3600),
+    ("INBOUND_MIN_FREE_BYTES", 2 << 30, 104857600, 1 << 42),
+    ("INBOUND_STALL_MINUTES", 60, 5, 10080), ("INBOUND_STUCK_MINUTES", 120, 5, 10080),
+    ("SUSPENDED_RETENTION_DAYS", 60, 1, 3650), ("SUSPENDED_ALERT_DAYS", 14, 1, 365),
+    ("MAX_RCPTS_PER_MESSAGE", 20, 1, 1000), ("INTERNAL_PER_DAY", 500, 1, 1000000),
+    ("HOLD_SAME_MESSAGE_RCPTS", 25, 2, 100000), ("HOLD_SAME_MESSAGE_WINDOW_HOURS", 24, 1, 720),
+    ("HOLD_BOUNCE_WINDOW_DAYS", 7, 1, 90), ("HOLD_BOUNCE_MIN_RCPTS", 10, 1, 100000),
+    ("OUTBOUND_WAIT_ALERT_HOURS", 24, 1, 720),
+    ("TRUST_L0_PER_DAY", 10, 1, 1000000), ("TRUST_L0_NEW_PER_DAY", 3, 0, 100000),
+    ("TRUST_L1_PER_HOUR", 50, 1, 100000), ("TRUST_L1_PER_DAY", 200, 1, 1000000), ("TRUST_L1_NEW_PER_DAY", 20, 0, 100000),
+    ("FOLLOWUP_WITHOUT_REPLY", 1, 1, 100), ("REPLY_RCPTS_PER_DAY", 100, 1, 1000000),
+    ("HOLD_COMPLAINTS", 1, 1, 1000), ("HOLD_COMPLAINT_WINDOW_DAYS", 30, 1, 365),
+    ("HOLD_OUTBOX_RCPTS_PER_DAY", 300, 1, 1000000),
+    ("COHORT_PREFIX_V4", 24, 8, 32), ("COHORT_PREFIX_V6", 48, 16, 128), ("COHORT_WINDOW_HOURS", 24, 1, 720),
+    ("COHORT_BURST_ACCOUNTS", 5, 2, 100000), ("COHORT_BURST_MINUTES", 60, 1, 10080),
+    ("CONTACT_PREFIX_RETENTION_DAYS", 30, 1, 3650),
+    ("LOG_KEEP_DAYS", 30, 1, 3650), ("CERT_DNS_PROPAGATION_SECONDS", 30, 10, 600),
+)
+
+
+def check_prep(cfg: Config, errors: list[str]) -> None:
+    try:
+        raw = base64.b64decode(cfg.str("PREP_PUBLIC_KEY"), validate=True)
+        if len(raw) != 32 or raw == bytes(32):
+            errors.append("PREP_PUBLIC_KEY must be a 32-byte X25519 public key in base64")
+    except ValueError:
+        errors.append("PREP_PUBLIC_KEY is not base64")
+    if not NAME.match(cfg.str("PREP_KEY_ID")):
+        errors.append("PREP_KEY_ID may use letters, digits, '.', '_' and '-' only")
+
+
+def check_url(key: str, value: str, errors: list[str], allow_loopback_http: bool) -> None:
+    """https, or plain http only to a loopback address (the local Keycloak port)."""
+    try:
+        url = urllib.parse.urlsplit(value)
+        host = url.hostname or ""
+        _ = url.port  # raises on a bad port
+    except ValueError:
+        errors.append(f"{key} is not a URL")
+        return
+    if url.username or url.password or url.query or url.fragment or not host:
+        errors.append(f"{key} must be scheme://host[:port][/path] without credentials, query or fragment")
+        return
+    if url.scheme == "https":
+        return
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if not (url.scheme == "http" and allow_loopback_http and loopback):
+        errors.append(f"{key} must use https (plain http is allowed only to 127.0.0.1, ::1 or localhost)")
+
+
+def check_main(cfg: Config, errors: list[str]) -> None:
+    check_url("KEYCLOAK_URL", cfg.str("KEYCLOAK_URL"), errors, allow_loopback_http=True)
+    check_url("KEYCLOAK_ISSUER", cfg.str("KEYCLOAK_ISSUER"), errors, allow_loopback_http=False)
+    realm = cfg.str("KEYCLOAK_REALM")
+    if not NAME.match(realm):
+        errors.append("KEYCLOAK_REALM may use letters, digits, '.', '_' and '-' only")
+    elif not cfg.str("KEYCLOAK_ISSUER").rstrip("/").endswith("/realms/" + realm):
+        errors.append("KEYCLOAK_ISSUER must end in /realms/KEYCLOAK_REALM")
+    for key in ("KEYCLOAK_CLIENT_ID", "STEPUP_AUDIENCE"):
+        if cfg.values.get(key) and not NAME.match(cfg.str(key)):
+            errors.append(f"{key} may use letters, digits, '.', '_' and '-' only")
+    if cfg.values.get("MAIN_HOSTNAME") and not HOSTNAME.match(cfg.str("MAIN_HOSTNAME")):
+        errors.append("MAIN_HOSTNAME is not a lowercase host name")
+    bad = set(cfg.list("STEPUP_ALGORITHMS")) - JWS_ALGS
+    if bad:
+        errors.append(f"STEPUP_ALGORITHMS: unsupported {' '.join(sorted(bad))} (allowed: {' '.join(sorted(JWS_ALGS))})")
+    # Keycloak's acr "0" (SSO cookie) and "1" (one factor) never show a second factor.
+    weak = {"0", "1"} & set(cfg.list("STEPUP_ACR_VALUES"))
+    if weak:
+        errors.append(f"STEPUP_ACR_VALUES: {' '.join(sorted(weak))} does not mean a second factor (use the LoA of the OTP/WebAuthn step, e.g. 2)")
+    for key in ("STEPUP_ACR_VALUES", "STEPUP_AMR_VALUES", "STEPUP_TOKEN_TYPES", "SECOND_FACTOR_TYPES", "TRUST_PAID_PLANS"):
+        for item in cfg.list(key):
+            if not NAME.match(item):
+                errors.append(f"{key}: {item!r} may use letters, digits, '.', '_' and '-' only")
+    try:
+        v = {key: cfg.int(key, default) for key, default, _, _ in MAIN_RANGES}
+        for key, _, low, high in MAIN_RANGES:
+            if not low <= v[key] <= high:
+                errors.append(f"{key} must be between {low} and {high}")
+        if v["ADDRESS_MIN_LENGTH"] > v["ADDRESS_MAX_LENGTH"]:
+            errors.append("ADDRESS_MIN_LENGTH must not exceed ADDRESS_MAX_LENGTH")
+        if v["ADDRESS_MAX_ACTIVE_PER_ACCOUNT"] > v["ADDRESS_MAX_TOTAL_PER_ACCOUNT"]:
+            errors.append("ADDRESS_MAX_ACTIVE_PER_ACCOUNT must not exceed ADDRESS_MAX_TOTAL_PER_ACCOUNT")
+        if v["SUSPENDED_ALERT_DAYS"] >= v["SUSPENDED_RETENTION_DAYS"]:
+            errors.append("SUSPENDED_ALERT_DAYS must be below SUSPENDED_RETENTION_DAYS")
+        if v["MAX_RCPTS_PER_MESSAGE"] > cfg.int("SUBMIT_MAX_RCPTS", 20):
+            errors.append("MAX_RCPTS_PER_MESSAGE must not exceed SUBMIT_MAX_RCPTS (out1 refuses more)")
+        if v["TRUST_L0_NEW_PER_DAY"] > v["TRUST_L0_PER_DAY"]:
+            errors.append("TRUST_L0: NEW_PER_DAY must not exceed PER_DAY")
+        if v["TRUST_L1_PER_HOUR"] > v["TRUST_L1_PER_DAY"] or v["TRUST_L1_NEW_PER_DAY"] > v["TRUST_L1_PER_DAY"]:
+            errors.append("TRUST_L1: PER_HOUR and NEW_PER_DAY must not exceed PER_DAY")
+        if v["HOLD_OUTBOX_RCPTS_PER_DAY"] < v["TRUST_L1_PER_DAY"] + v["REPLY_RCPTS_PER_DAY"]:
+            errors.append("HOLD_OUTBOX_RCPTS_PER_DAY must be at least TRUST_L1_PER_DAY + REPLY_RCPTS_PER_DAY (an "
+                          "account within its limits is never held for volume)")
+        if v["CONTACT_PREFIX_RETENTION_DAYS"] * 24 < 2 * v["COHORT_WINDOW_HOURS"]:
+            errors.append("CONTACT_PREFIX_RETENTION_DAYS must cover at least two COHORT_WINDOW_HOURS windows "
+                          "(a prefix hash must outlive its cohort window)")
+        for key in ("TRUST_L0_PER_HOUR", "TRUST_L2_PER_DAY", "TRUST_L1_MIN_AGE_DAYS", "TRUST_PAID_START_LEVEL"):
+            if key in cfg.values:
+                errors.append(f"{key} is no longer used: levels come from TRUST_LEVEL1_RULES (account age never "
+                              "raises a level)")
+        rules = cfg.list("TRUST_LEVEL1_RULES") if "TRUST_LEVEL1_RULES" in cfg.values else ["paid"]
+        if not rules:
+            errors.append("TRUST_LEVEL1_RULES is empty (no account could ever reach level 1)")
+        for rule in rules:
+            for cond in rule.split("+"):
+                if not re.match(r"^(paid|attested|delivered=[1-9][0-9]{0,6}|replies=[1-9][0-9]{0,6})$", cond):
+                    errors.append(f"TRUST_LEVEL1_RULES: {cond!r} is not paid, attested, delivered=N or replies=N")
+        rate = cfg.float("HOLD_BOUNCE_RATE", 0.10)
+        if not 0 < rate <= 1:
+            errors.append("HOLD_BOUNCE_RATE must be above 0 and at most 1")
+    except ConfigError as exc:
+        errors.append(str(exc))
 
 
 def check(cfg: Config, role: str) -> list[str]:
@@ -127,19 +257,18 @@ def check(cfg: Config, role: str) -> list[str]:
             # Above 6: the two free blocklists (3.0 each, edge_rspamd_feeds.py)
             # together must never reach a reject.
             errors.append("REJECT_SCORE must be above 6 and at most 100")
+        if cfg.values.get("OUTBOUND_HOLD_SCORE") and not 6 < cfg.float("OUTBOUND_HOLD_SCORE") <= 100:
+            # Same rule for out1's outbound scan: list hits alone never hold.
+            errors.append("OUTBOUND_HOLD_SCORE must be above 6 and at most 100")
         cfg.bool("EXTERNAL_CHECKS", True)
     except ConfigError as exc:
         errors.append(str(exc))
 
+    if role in ("intake", "main"):
+        check_prep(cfg, errors)
+    if role == "main":
+        check_main(cfg, errors)
     if role == "intake":
-        try:
-            raw = base64.b64decode(cfg.str("PREP_PUBLIC_KEY"), validate=True)
-            if len(raw) != 32 or raw == bytes(32):
-                errors.append("PREP_PUBLIC_KEY must be a 32-byte X25519 public key in base64")
-        except ValueError:
-            errors.append("PREP_PUBLIC_KEY is not base64")
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", cfg.str("PREP_KEY_ID")):
-            errors.append("PREP_KEY_ID may use letters, digits, '.', '_' and '-' only")
         for domain in cfg.list("TRUSTED_ARC_SEALERS"):
             if not HOSTNAME.match(domain):
                 errors.append(f"TRUSTED_ARC_SEALERS: {domain} is not a lowercase domain name")
@@ -150,10 +279,15 @@ def check(cfg: Config, role: str) -> list[str]:
         if not SELECTOR.match(cfg.str("DKIM_SELECTOR")):
             errors.append("DKIM_SELECTOR may use lowercase letters, digits and '-' only")
         try:
-            if cfg.int("SEND_CAP_PER_HOUR") < 1 or cfg.int("SEND_CAP_PER_DAY") < cfg.int("SEND_CAP_PER_HOUR"):
-                errors.append("SEND_CAP_PER_DAY must be at least SEND_CAP_PER_HOUR, both positive")
+            for pool in ("L0", "HIGH"):
+                if cfg.int(f"SEND_CAP_{pool}_PER_HOUR") < 1 or \
+                        cfg.int(f"SEND_CAP_{pool}_PER_DAY") < cfg.int(f"SEND_CAP_{pool}_PER_HOUR"):
+                    errors.append(f"SEND_CAP_{pool}_PER_DAY must be at least SEND_CAP_{pool}_PER_HOUR, both positive")
         except ConfigError as exc:
             errors.append(str(exc))
+        if cfg.values.get("SEND_CAP_PER_HOUR") or cfg.values.get("SEND_CAP_PER_DAY"):
+            errors.append("SEND_CAP_PER_HOUR and SEND_CAP_PER_DAY are replaced by the two pools "
+                          "SEND_CAP_L0_* and SEND_CAP_HIGH_* (RUNBOOK.md, out1 budget)")
         if cfg.values.get("SENDER_QUEUE_LIFETIME") and not DURATION.match(cfg.str("SENDER_QUEUE_LIFETIME")):
             errors.append("SENDER_QUEUE_LIFETIME must look like 5d")
     return errors

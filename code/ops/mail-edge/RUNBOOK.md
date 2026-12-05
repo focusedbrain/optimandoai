@@ -17,8 +17,12 @@ There is no webmail, no IMAP/POP and no mailbox storage on the edges.
 Intake stores each message bit for bit, encrypted to the preparation
 stage's public key, until the main server confirms the pull.
 
+On the main server the edge traffic is handled by the mail link, one
+Podman container (`mail-edge-main`) next to the coordination relay: see
+[Main server](#main-server).
+
 Contents: [Layout](#layout) · [First installation](#first-installation) ·
-[Admin access](#admin-access) · [Secrets](#secrets) ·
+[Main server](#main-server) · [Admin access](#admin-access) · [Secrets](#secrets) ·
 [Cloudflare token](#cloudflare-token) · [External lookups](#external-lookups) ·
 [Licensed feed](#licensed-feed) · [Daily operation](#daily-operation) ·
 [Alerts](#alerts) · [Stop sending](#stop-sending) ·
@@ -40,8 +44,9 @@ code/ops/mail-edge/
   systemd/                       Quadlet unit mail-edge.container, firewall unit, timers
   container/                     image: Containerfile, templates (Postfix, rspamd, unbound,
                                  redis), runit services, capture proxy and libraries
-  main/                          main-server component: certificate, status poll
-  tests/                         capture and seal tests
+  main/                          main server: the mail link (Containerfile, lib/, bin/),
+                                 install.sh, host command, reserved-name list
+  tests/                         capture and seal tests (in1), link tests (main, against the gate)
 ```
 
 On an edge host:
@@ -64,56 +69,385 @@ both roles.
 
 ## First installation
 
-Order matters: DNS basics, main component, edges, then the remaining DNS.
+Order: main server keys, out1, in1, the main server's link, DNS records,
+MX last. Nothing receives mail before the MX records exist, and nothing
+sends before out1's preflight passes.
 
-1. **DNS step 1** (dns.md): A records exist; set PTR at the provider.
-2. **Main server**: copy `config.example.env` to a private place, fill in
-   the site values. Then on the main server:
+0. **Addresses** (any time before step 3): A records for in1 and out1 and
+   PTR at the provider (dns.md step 1); out1's preflight checks them.
+1. **Main server keys**. Copy `config.example.env` to a private place (for
+   example `/root/mail-edge.env`, root 0600) and fill in the site values and
+   the operator's `ADMIN_SSH_KEY_1` (up to `_9`; the private keys stay on the
+   operator's PC). On the main server, from a checkout of the repository:
    ```
-   main/install.sh --config /root/mail-edge.env
+   code/ops/mail-edge/main/install.sh --keys-only
    ```
-   It generates the six purpose keys and prints their public halves. Put
-   them into the config (`PULL_SSH_KEY` ... `LOGDROP_SSH_KEY`). The
-   `*_SSH_HOSTKEY` values are not known yet; leave the examples, the main
-   install is repeated in step 5.
-3. **Admin keys**: put the operator's public keys into `ADMIN_SSH_KEY_1`
-   (up to `_9`). The private keys stay on the operator's PC.
-4. **Edges**: copy this tree and the config to each edge and install from a
-   root session that comes **through the main server** (or the provider
-   console):
+   It generates the six purpose keys and the preparation key pair, installs
+   the command `mail-edge-main`, and prints `PULL_SSH_KEY` ...
+   `LOGDROP_SSH_KEY`, `PREP_KEY_ID` and `PREP_PUBLIC_KEY`. Put these lines
+   into the config. Nothing else on the host changes yet.
+2. **Keycloak client** (see [Keycloak](#keycloak)): create `mail-edge-main`,
+   then store its secret on the main server: `mail-edge-main set-keycloak-secret`.
+3. **out1**: copy this tree and the config to out1 and install from a root
+   session that comes **through the main server** (or the provider console):
    ```
-   ssh -J root@<main> root@87.106.187.35
-   ./install.sh --role intake --config /root/mail-edge.env
-
    ssh -J root@<main> root@85.215.199.236
    ./install.sh --role sender --operator-extras --config /root/mail-edge.env
    ```
    The lockout guard refuses to run from any other SSH source, and refuses a
-   session whose key is not an admin key. At the end each install runs the
+   session whose key is not an admin key. At the end the install runs the
    self-test and prints its SSH host key line.
-5. **Pin host keys**: put the printed lines into the config
-   (`INTAKE_SSH_HOSTKEY`, `SENDER_SSH_HOSTKEY`) and run
-   `main/install.sh --config ...` again. Copy the final config to the edges
-   too (`install.sh --role ... --config ...`); all hosts keep the same file.
-6. **Token and certificate** (main server): see
-   [Cloudflare token](#cloudflare-token), then
+4. **in1**, the same way:
    ```
+   ssh -J root@<main> root@87.106.187.35
+   ./install.sh --role intake --config /root/mail-edge.env
+   ```
+5. **The main server's link**. Put the two printed host key lines into the
+   config (`SENDER_SSH_HOSTKEY`, `INTAKE_SSH_HOSTKEY`), copy the final config
+   to both edges and re-run their installers (all hosts keep the same file),
+   then on the main server:
+   ```
+   code/ops/mail-edge/main/install.sh --config /root/mail-edge.env
+   mail-edge-main keycloak-check
+   mail-edge-main set-token          # Cloudflare, see "Cloudflare token"
    mail-edge-main verify-token
-   mail-edge-main cert-renew
-   main/install.sh --config ...      # enables the renewal timer
+   mail-edge-main cert-renew         # certificate for in1, pushed; STARTTLS on
+   mail-edge-main status
    ```
-   `cert-renew` obtains the certificate for `in1.b3ap.com` and pushes it;
-   in1 turns STARTTLS on.
-7. **Recipients**: the main server's application pushes the table
-   (`put-recipients`, INTERFACE.md). `mail-edge status` on in1 shows
-   `recipients ... applied: true`.
-8. **DNS steps 2 and 3** (SPF, DKIM, DMARC). On out1: `mail-edge dkim-record`,
-   publish, then `mail-edge preflight` until it passes. Sending is disabled
-   until then.
-9. **Bring intake into service**: work through dns.md step 4 (the checks),
-   then publish the MX records.
-10. **DNS steps 5–7** when ready: TLS-RPT, MTA-STS (separate), and last
-    DNSSEC plus TLSA.
+   The link starts polling both edges, pulls from in1, pushes the recipient
+   table (postmaster, abuse and bounces only until the first address
+   exists) and renews the certificate twice a day by itself.
+6. **DNS records** (dns.md steps 2 and 3): SPF, DKIM (on out1:
+   `mail-edge dkim-record`), DMARC. On out1 `mail-edge preflight` until it
+   passes; sending is disabled until then.
+7. **MX last**: work through dns.md step 4 (the checks), then publish the MX
+   records. Later, when ready: TLS-RPT, MTA-STS (separate), and last DNSSEC
+   plus TLSA (dns.md steps 5–7).
+
+## Main server
+
+The existing root server (Ubuntu 24.04, Plesk, Imunify360, Docker for
+Keycloak, Podman for the coordination relay) gets one more Podman
+container, deployed like the relay: built from the repository checkout,
+tags `:src-<content hash>`, `:latest`, `:previous`, `--restart=always`, a
+health check, rollback to `:previous` when the new container does not get
+healthy.
+
+### What `main/install.sh` adds
+
+| Item | Detail |
+|---|---|
+| `/etc/mail-edge-main/` (root 0700) | `mail-edge.env` (0600), `keys/` (purpose keys, 0600), `known_hosts` (pinned edge host keys), `secrets/` (Cloudflare token, Keycloak client secret, contact hash key, 0600), `prep/` (preparation **public** keys), `reserved-localparts.txt`. Mounted read-only into the container. |
+| `/etc/mail-edge-prep/` (root 0700) | preparation **private** keys (`<kid>.pem`, 0600). Not mounted into the container; read only by the conversion stage. |
+| `/var/lib/mail-edge-main/` (root 0700) | `link.db`, `inbound/`, `outbound/`, `reports/`, `state/`, `log/`, `audit/` (append-only: `chattr +a`), `letsencrypt/`. Mounted read-write. |
+| `/usr/local/sbin/mail-edge-main` | operator command (host-only key commands; everything else runs in the container) |
+| Podman image and container `mail-edge-main` | `--network host` with no published port and nothing listening; `--read-only`, `--cap-drop=all`, `no-new-privileges`, `--init` |
+| `podman-restart.service` | enabled, so containers with `--restart=always` come back after a reboot (the relay benefits too) |
+
+It does not change Plesk, Imunify360, their mail or firewall settings, the
+host's own Postfix, Docker, Keycloak or the relay, and it opens no port.
+All connections go out: SSH to in1 and out1 (port `SSH_PORT`, source
+address `MAIN_IPV4`), HTTPS to Cloudflare's API and Let's Encrypt, and to
+Keycloak (`KEYCLOAK_URL`). If Imunify360 restricts outgoing connections on
+this host, allow these; nothing else is needed. No systemd timers: the
+link schedules its own jobs.
+
+| Job | Every | Does |
+|---|---|---|
+| pull | 30 s | fetch sealed items from in1, check, store sealed, ack |
+| inbound-care | 5 min | stall alerts, release and retention of held items |
+| outbox | 30 s | take new outgoing mail, apply the account policy, submit to out1 |
+| events | 1 min | delivery results from out1 |
+| recipients | 1 min | push the recipient table when in1's version differs |
+| keycloak-sync | `KEYCLOAK_SYNC_MINUTES` (15) | accounts enabled, disabled or deleted |
+| poll | 5 min | status of both edges; alerts mailed through out1 |
+| cert | 12 h | renew in1's certificate (`--reuse-key`) and push it |
+| logcopy | 1 h | yesterday's link log and audit lines to out1 (`put-log`) |
+| retention | 1 h | delete prefix hashes after `CONTACT_PREFIX_RETENTION_DAYS` |
+
+### Keycloak
+
+The link reads accounts from the realm through a confidential client with a
+service account that can only read users. In the admin console of the realm
+(`wrdesk`):
+
+1. Clients → Create client: Client ID `mail-edge-main`, OpenID Connect.
+   Client authentication **on**; Standard flow, Direct access grants,
+   Implicit flow **off**; Service accounts roles **on**. Save.
+2. Client `mail-edge-main` → Service accounts roles → Assign role → Filter
+   by clients → `realm-management` → `view-users` (this includes
+   `query-users`). Nothing else; remove any other role shown there except
+   the realm's default roles.
+3. Credentials tab → copy the client secret once, then on the main server:
+   `mail-edge-main set-keycloak-secret` (hidden prompt; stored 0600, never
+   printed).
+4. `KEYCLOAK_URL`: the Keycloak container's local port
+   (`http://127.0.0.1:<port>`, see `docker ps`) is preferred; the public
+   `https://auth.optirando.com` works too. `KEYCLOAK_ISSUER` stays the
+   public issuer (`https://auth.optirando.com/realms/wrdesk`), exactly as in
+   the app's tokens.
+5. Verify: `mail-edge-main keycloak-check` must print `service-account
+   token: ok`, `read users: ok`, `realm signing keys (JWKS): ok` and `other
+   admin areas: refused (403), as intended`. It fails if the service account
+   can read clients (too many roles).
+
+The sync reads only whether each account exists and is enabled. A disabled
+account suspends its addresses at the next sync, enabled again resumes
+them. A deleted account (missing for `KEYCLOAK_DELETE_CONFIRM_SECONDS`, 1 h)
+is suspended the same way and raises the alert `account-deleted-<id>`:
+nothing is retired or closed automatically, its mail waits sealed. The
+operator closes it (see [Addresses](#addresses)). Any Keycloak error aborts
+the sync without changes (alert `keycloak` after three failed runs in a
+row).
+
+**Second factor.** Two-factor authentication is enforced by the SSO account
+only; the link adds no login of its own. It checks once, when an address is
+assigned, that the account has a second factor on file (credential type in
+`SECOND_FACTOR_TYPES`: `otp`, `webauthn`). Verify the realm requires one:
+Authentication → Required actions: `Configure OTP` (and `Webauthn Register`
+if used) **Enabled** and **Set as default action** on, so every new account
+must set it up at its first login. For accounts that existed before: Users
+→ the user → Required user actions → `Configure OTP`, or check Users → the
+user → Credentials shows an OTP or WebAuthn credential.
+
+### Step-up for address changes
+
+Creating or retiring an address needs a fresh second-factor authentication:
+an ID token for `STEPUP_AUDIENCE` (`wrdesk-orchestrator`) with `acr` in
+`STEPUP_ACR_VALUES` (`2`) and `auth_time` at most `STEPUP_MAX_AGE_SECONDS`
+(300) old. The link verifies the signature against the realm's keys
+(`STEPUP_ALGORITHMS`), issuer, audience, type, expiry and these claims
+itself, and accepts each token once.
+
+Realm setup (Authentication):
+1. Copy the `browser` flow; in the copy, build two conditional sub-flows:
+   `Condition - Level Of Authentication` with Level 1 (username/password)
+   and Level 2 (`OTP Form`, and/or the WebAuthn authenticator), Level 2
+   with **Max Age 300**. Bind the copy as the browser flow.
+2. Realm settings → General → ACR to LoA mapping: `2` → `2` (and `1` →
+   `1`).
+3. Client scopes: the `acr` scope (with the "acr loa level" mapper) must be
+   a default scope of `wrdesk-orchestrator`.
+4. Optional, stronger: give the Level 2 executions an Authentication
+   Reference (for example `otp`, `hwk`), add the AMR mapper to the client's
+   scopes, and list the values in `STEPUP_AMR_VALUES`; the link then also
+   requires one of them in `amr`.
+
+The app asks for the step-up with `acr_values=2` and `max_age=0` (a fresh
+authentication, so `auth_time` is the time of that authentication) and
+passes the new ID token. Verify once with a real token, piped on stdin
+(never as an argument):
+```
+mail-edge-main stepup-check < token.txt && shred -u token.txt
+```
+It shows `acr`, `amr`, the age of the authentication and accepts or
+refuses exactly as an address change would, without using the token up.
+If `auth_age_seconds` is the age of the whole session rather than of the
+step-up, the app did not request `max_age=0`.
+
+### Addresses
+
+- Assigned only through `assign()` in `link_addresses.py`, the one writer
+  of the address table. The user picks the name in the app (the API is the
+  next task); the operator command uses the same function and needs the
+  user's step-up token on stdin:
+  `mail-edge-main address assign LOCAL-PART [--client-ip IP] < token.txt`.
+  The API passes the client's IP address; a keyed hash of its network
+  prefix (`COHORT_PREFIX_V4` /24, `COHORT_PREFIX_V6` /48) is stored with
+  the address for the cohort rule, for `CONTACT_PREFIX_RETENTION_DAYS` (30).
+  Neither the IP address nor the prefix is stored. Without it the address
+  belongs to no cohort.
+- Rules: lower case letters, digits, `.` and `-`, starting and ending with
+  a letter or digit, `ADDRESS_MIN_LENGTH`–`ADDRESS_MAX_LENGTH` (3–32);
+  names in `reserved-localparts.txt` refused (compared without dots and
+  hyphens), plus `BOUNCE_LOCALPART`, `ALERT_FROM_LOCALPART`,
+  `SELFTEST_LOCALPART`. Edit the list in the repository and re-run the
+  installer.
+- At assignment the account must exist, be enabled, have a verified e-mail
+  and a second factor on file.
+- Limits per account: `ADDRESS_MAX_ACTIVE_PER_ACCOUNT` (5) not retired,
+  `ADDRESS_MAX_TOTAL_PER_ACCOUNT` (10) ever created,
+  `ADDRESS_MAX_NEW_PER_ACCOUNT_PER_DAY` (1). Over all accounts:
+  `ADDRESS_MAX_NEW_PER_DAY` (100); reaching it pauses all assignments with
+  the critical alert `address-assignments-paused` until
+  `mail-edge-main address unpause`.
+- A user can retire an address (step-up token). Retired addresses leave the
+  recipient table and are never assigned again, to anyone.
+- States: `active`; `suspended` (account disabled or deleted in Keycloak:
+  still in the recipient table, in1 keeps accepting, items wait sealed in
+  `inbound/held/<address>/` for `SUSPENDED_RETENTION_DAYS` (60) with the
+  alert `held-expiring` `SUSPENDED_ALERT_DAYS` (14) before; delivery to the
+  user and sending stop); `retired`. A hold or block on sending never
+  changes these states: intake is not affected.
+- No account is closed automatically. Closing is an operator command per
+  account: `mail-edge-main account close ADDRESS --yes REASON` retires every
+  address of the account (they leave the recipient table, never to be
+  assigned again), blocks its sending and refuses its unsent mail.
+- Audit: every action and refusal is a line in
+  `/var/lib/mail-edge-main/audit/address-audit.jsonl` (time, account,
+  action, address, result, previous line's SHA-256), copied daily to out1.
+  `mail-edge-main audit-verify` checks the chain.
+
+### Outgoing mail
+
+The link takes messages from the outbox (INTERFACE.md "Main server:
+hand-over"). Every cap is counted per account, never per address, in
+rolling windows. Mail to hosted addresses counts only against
+`INTERNAL_PER_DAY` (500); only external recipients use the budgets below.
+
+**Trust levels** are a lookup table of explicit conditions,
+`TRUST_LEVEL1_RULES` (default `paid attested delivered=20+replies=3`):
+rules separated by spaces, the conditions of one rule joined by `+`, and
+any one rule that holds gives level 1:
+- `paid`: the plan the app passes is in `TRUST_PAID_PLANS`;
+- `attested`: a hardware-attested device counts for the account (a flag in
+  the store set by the app task; one device counts for one account only);
+- `delivered=N`: N messages to external recipients delivered without a
+  bounce or complaint;
+- `replies=N`: N external addresses replied (wrote to the account after it
+  had written to them; authenticated mail only).
+
+Account age alone never raises a level. `account level ADDRESS 0|1|auto`
+pins or frees the level; `account show ADDRESS` lists the facts.
+
+| Level | External recipients / hour | / day | First contacts / day |
+|---|---|---|---|
+| 0 | – | `TRUST_L0_PER_DAY` (10) | `TRUST_L0_NEW_PER_DAY` (3) |
+| 1 | `TRUST_L1_PER_HOUR` (50) | `TRUST_L1_PER_DAY` (200) | `TRUST_L1_NEW_PER_DAY` (20) |
+
+At most `MAX_RCPTS_PER_MESSAGE` (20) recipients per message; there is no
+separate signup brake. A first contact is an external address the account
+has neither written to nor received mail from.
+
+**Replies** do not use the level's limits. A recipient that has written to
+the account before (inbound report with DMARC pass) counts against the
+account's own reply budget, `REPLY_RCPTS_PER_DAY` (100) per rolling day, at
+every level, and not against the external recipients per hour or day of the
+table above; it is never a first contact. **No follow-up without a reply:** a level-0 account sends
+`FOLLOWUP_WITHOUT_REPLY` (1) message to an external address that has never
+written to it; further messages to that address wait until it replies.
+
+Over a cap the message waits and is sent when the window frees; no
+operator is involved. A single message with more external recipients or
+first contacts than the account's current level allows in a day (or more
+reply recipients than the reply budget) is rejected; the user sends it in smaller parts. At level 0 the reason text
+names the two ways to lift the limits: a paid plan or a hardware-attested
+device.
+
+**Holds** use fixed thresholds only, a plain counter per account against a
+config number; counters start again at the account's last release. A hold
+raises the critical alert `account-hold-<id>`:
+- bounce rate at or above `HOLD_BOUNCE_RATE` (10 %) of at least
+  `HOLD_BOUNCE_MIN_RCPTS` (10) external recipients in
+  `HOLD_BOUNCE_WINDOW_DAYS` (7);
+- `HOLD_COMPLAINTS` (1) complaints in `HOLD_COMPLAINT_WINDOW_DAYS` (30)
+  (abuse@ mail or a feedback report arriving at in1, matched to the
+  sending account by the bounce token);
+- more than `HOLD_OUTBOX_RCPTS_PER_DAY` (300) external recipients put into
+  the outbox within 24 h, sent or waiting (the config check requires at
+  least `TRUST_L1_PER_DAY` + `REPLY_RCPTS_PER_DAY`, so an account within its
+  limits is never held for volume);
+- the same message to more than `HOLD_SAME_MESSAGE_RCPTS` (25) external
+  recipients in `HOLD_SAME_MESSAGE_WINDOW_HOURS` (24);
+- out1's outbound scan held a message.
+
+No learned profile, no comparison with the account's own history, no score.
+A held account's mail stays in the main server's outbox; it is not sent
+through any other server, a hold has no timer, and nothing is dropped. The
+operator decides: `mail-edge-main account release ADDRESS`, or
+`account block ADDRESS [REASON]` (until `account unblock`; its waiting mail
+is rejected), or `account close` (see [Addresses](#addresses)).
+
+**Cohorts and bursts.** A cohort is the accounts whose addresses were
+created in the same `COHORT_WINDOW_HOURS` (24) window from the same network
+prefix. The rule applies to level-0 accounts only: when
+`COHORT_BURST_ACCOUNTS` (5) level-0 accounts of one cohort send for the
+first time within `COHORT_BURST_MINUTES` (60), sending is held for the
+cohort's level-0 accounts and the critical alert `cohort-<number>` is
+raised. An account at level 1, or with the `paid` or the `attested`
+condition, is never counted for a burst and never held by a cohort hold. No
+forecast, no expected-versus-actual comparison.
+
+The cohort id is `<prefix hash>@<window start>` (24 hex characters, then
+Unix time): the network prefix itself is not stored, so no command shows
+it. Each hold has a number; logs, alerts and the audit log name only that
+number. Check and release:
+```
+mail-edge-main cohort list               # number, cohort id, state, reason
+mail-edge-main cohort show NUMBER        # members: hosted address, state, first send
+mail-edge-main cohort release NUMBER
+```
+`cohort show` also takes a cohort id from `account show`. After a release
+the burst count starts again. A prefix hash is kept while its cohort is on
+hold, so a hold never ends by expiry.
+
+**out1's own limits**, independent of the main server and from out1's own
+config: the outbound scan (`OUTBOUND_HOLD_SCORE`, 10) and the server-wide
+budget in two pools of external recipients, level 0
+(`SEND_CAP_L0_PER_HOUR`, `SEND_CAP_L0_PER_DAY`) and all higher levels
+(`SEND_CAP_HIGH_PER_HOUR`, `SEND_CAP_HIGH_PER_DAY`). The main server names
+the level with each submission (none named: level 0). A full level-0 pool
+never delays higher levels (the link stops level-0 submissions for that
+round and goes on with the others). A compromised main server can at most
+move mail into the other pool; it cannot raise either pool or skip the
+scan, and both together never exceed the sum.
+A message held by the scan:
+1. Read it on the main server (`outbound/queue/<id>.eml`) and decide.
+2. Legitimate: on out1 `mail-edge scan-release <id>`; on main
+   `mail-edge-main outbox release <id>` and `account release ADDRESS`.
+3. Not legitimate: on out1 `mail-edge scan-dismiss <id>`; on main
+   `mail-edge-main outbox drop <id>`, and block the account if needed.
+
+### Metadata on the main server
+
+The link stores no plaintext list of anyone's contacts. External addresses
+are kept only as keyed hashes (HMAC-SHA-256) with the installation's key,
+`/etc/mail-edge-main/secrets/contact-hash.key` (root 0600, created once by
+the installer, never printed). The account id is part of the input of a
+contact hash, so the same address gives different values for different
+accounts and the hashes of two accounts cannot be joined. Network prefixes
+are hashed with the same key, without the account (the cohort rule compares
+them across accounts).
+
+| What | Form | Kept |
+|---|---|---|
+| Hosted addresses, their account id (`iss`, `sub`), state, times | plaintext | for good (a retired name is never assigned again) |
+| Account state: Keycloak state, send state and reason, plan, level pin, first send, closing time | plaintext | for good |
+| Network prefix of the client that created an address | keyed hash, no account | `CONTACT_PREFIX_RETENTION_DAYS` (30) after creation; longer only while its cohort is on hold |
+| Cohort holds | cohort id (prefix hash and window), number, reason, times | held: until released; released: deleted `CONTACT_PREFIX_RETENTION_DAYS` after the window |
+| Recipients an account wrote to; senders that wrote to it (and when they replied) | keyed hash per account | until the account is closed (`account close`) |
+| Recipients of each outgoing message, delivery results, bounce and complaint reports | keyed hash per account; status, DSN code, remote answer with every address replaced by `<address>` | hashes until the account is closed |
+| Outgoing message records | id, account, hosted sender, recipient counts, keyed fingerprint of the body, size, times, state, reason (no external address) | for good |
+| An unsent outgoing message | its files `outbound/queue/<id>.eml` and `.json`, plaintext (they carry the recipients) | until out1 takes it, the user's message is refused, or the operator drops it; a held message until the operator decides |
+| Entries moved aside (`outbound/bad/`, `reports/bad/`) | plaintext files | until the operator reviews and deletes them |
+| Inbound items | sealed (the link never decrypts); item id, digest, size, key id, times | until the conversion stage takes them; held items of a suspended address `SUSPENDED_RETENTION_DAYS` (60) |
+| Hardware-attested devices | device id from the app, account | for good |
+| Used step-up tokens | SHA-256 of the token | for good |
+| Audit log | time, account, action, hosted address, result, reason (no external address, no prefix; cohort holds by number) | for good, append-only, copied to out1 |
+| Link log | metadata only: no content, no subjects, no external address | `LOG_KEEP_DAYS` (30) |
+
+The key is part of `/etc/mail-edge-main/` and belongs in the server backup.
+Never replace it: with a new key every stored hash is meaningless (all
+contacts become first contacts again, follow-up and reply counting restart,
+cohorts no longer match). Mail that is still being delivered by out1 is
+outside this table: out1 is a separate server and holds the recipients of
+its own queue and of its delivery events (`state/events/` there).
+
+### Operation
+
+```
+mail-edge-main status                 # queues, addresses, outbox, alerts, edges, jobs
+mail-edge-main alerts                 # active alerts of the link
+mail-edge-main address list|show
+mail-edge-main account show ADDRESS
+mail-edge-main cohort list
+mail-edge-main outbox [--state held]
+podman logs --since 1h mail-edge-main # the link's log (no content, no subjects)
+```
+
+The link's alerts are mailed through out1 together with in1's, prefixed
+`main:`. If out1 is unreachable, the link logs a critical line; feed
+`podman logs mail-edge-main` into the server's own monitoring.
 
 ## Admin access
 
@@ -140,9 +474,8 @@ Order matters: DNS basics, main component, edges, then the remaining DNS.
   ProxyJump needs TCP forwarding for the operator's account on the main
   server (sshd default; `AllowTcpForwarding` must not be `no` there).
 - The main server stores only the purpose keys in
-  `/etc/mail-edge-main/keys/` (group `mailedge-main` for the five the
-  application uses, root only for `cert`). They cannot open a shell: each
-  runs exactly one forced command.
+  `/etc/mail-edge-main/keys/` (root 0600, used by the link's container).
+  They cannot open a shell: each runs exactly one forced command.
 - `/root/.ssh/authorized_keys` on the edges is ignored; keys come from
   `/etc/ssh/authorized_keys/root`, generated from the config.
 - If the main server is unreachable, use the provider's console.
@@ -154,10 +487,13 @@ Order matters: DNS basics, main component, edges, then the remaining DNS.
 | Admin private keys | operator's PC | on any server |
 | Purpose private keys | main: `/etc/mail-edge-main/keys/` | on the edges, in the repo |
 | Cloudflare token | main: `/etc/mail-edge-main/secrets/cloudflare.ini` (root 0600) | on the edges, on a command line, in logs |
-| Intake TLS private key | main: `/etc/mail-edge-main/letsencrypt/` (root); in1: `/var/lib/mail-edge/tls/current/privkey.pem` (0600 mailedge) | elsewhere |
+| Keycloak client secret | main: `/etc/mail-edge-main/secrets/keycloak-client-secret` (root 0600) | on a command line, in logs |
+| Intake TLS private key | main: `/var/lib/mail-edge-main/letsencrypt/config/` (root); in1: `/var/lib/mail-edge/tls/current/privkey.pem` (0600 mailedge) | elsewhere |
 | DKIM private key | out1: `/etc/mail-edge/secrets/dkim/<selector>.key` (root 0600) | off out1 (a rebuilt out1 gets a new key) |
-| Licensed feed key | in1: the file named by `LICENSED_RBL_FILE` (root 0600) | in the config file |
-| Preparation private key | the preparation stage (main server side) | on the edges |
+| Licensed feed key | in1 and out1: the file named by `LICENSED_RBL_FILE` (root 0600) | in the config file |
+| Preparation private key | main: `/etc/mail-edge-prep/<kid>.pem` (root 0600), read only by the conversion stage | on the edges, in the link's container |
+| Contact hash key | main: `/etc/mail-edge-main/secrets/contact-hash.key` (root 0600), created by the installer | printed, logged, replaced (see [Metadata on the main server](#metadata-on-the-main-server)) |
+| Users' step-up tokens | only on stdin of `mail-edge-main address ...` / `stepup-check` | on a command line, in logs (the link stores only their SHA-256, for single use) |
 
 The installers never print or log secret values. The config file holds no
 secrets (public keys and addresses only) and can be kept in the operator's
@@ -224,6 +560,12 @@ weights together (checked by `edge-config check` and at container start).
 A listed client can still be rejected when other evidence brings the score
 to `REJECT_SCORE`. Only the SMTP client address is looked up (not
 `Received:` hops, not URLs, not addresses).
+
+out1 uses the same two lists in its outbound scan of every message the
+main server submits. The message is scored as it will leave, from out1's
+own address, so the only address looked up there is out1's (`SENDER_IPV4`).
+`OUTBOUND_HOLD_SCORE` must be above 6 as well: list hits alone never hold
+a message. The local fuzzy storage exists on in1 only.
 
 Terms as checked on 2026-12-05 (paraphrased; read the source before
 relying on it):
@@ -292,7 +634,8 @@ the old image keeps running and the alert `image-update` is raised.
 
 To add a paid feed (for example Spamhaus DQS) without rebuilding:
 
-1. On in1, create the file (root only):
+1. On in1 and on out1 (the outbound scan uses the same rules), create the
+   file (root only):
    ```
    install -m 0600 /dev/null /etc/mail-edge/secrets/licensed-rbl.conf
    editor /etc/mail-edge/secrets/licensed-rbl.conf
@@ -301,7 +644,7 @@ To add a paid feed (for example Spamhaus DQS) without rebuilding:
    them for rspamd: the part that goes inside `rbls { }`. The licence key is
    part of the query zone names in this file; it stays in this file.
 2. In the config: `LICENSED_RBL_FILE=/etc/mail-edge/secrets/licensed-rbl.conf`.
-3. `./install.sh --role intake` (or `systemctl restart mail-edge`).
+3. `./install.sh --role intake` and `--role sender` (or `systemctl restart mail-edge`).
    The guard reads the zones from the file and allows exactly those. The
    container refuses to start if the file is configured but missing.
 
@@ -320,8 +663,8 @@ Timers (both hosts): `mail-edge-health` (1 min), `mail-edge-retention`
 (hourly), `mail-edge-image-refresh` (weekly). out1 adds
 `mail-edge-preflight` (hourly), `mail-edge-events` (1 min),
 `mail-edge-watch` (5 min), `mail-edge-alert-mail` (2 min) and, with
-`--operator-extras`, `mail-edge-extras` (nightly). Main server:
-`mail-edge-poll` (5 min), `mail-edge-cert` (twice daily).
+`--operator-extras`, `mail-edge-extras` (nightly). The main server has no
+timers: the link container runs its jobs itself ([Main server](#main-server)).
 
 Self-healing:
 
@@ -345,8 +688,9 @@ Alert path: intake has no outbound mail. The main server polls `status`
 on both edges every 5 minutes and mails intake alerts through out1. out1
 mails its own alerts (local injection, DKIM-signed) to `ALERT_EMAIL` and
 watches the main server and in1, so a main-server outage is reported too.
-If out1 is down, `mail-edge-main poll` logs a critical journal entry on the
-main server; feed that into the main server's own monitoring.
+If out1 is down, the link logs a critical line on the main server
+(`podman logs mail-edge-main`); feed that into the main server's own
+monitoring.
 
 | Key | Host | Meaning |
 |---|---|---|
@@ -368,7 +712,19 @@ main server; feed that into the main server's own monitoring.
 | `main-silent` | out1 | no call from the main server for `MAIN_SILENCE_MINUTES` |
 | `intake-unreachable`, `intake-smtp` | out1 | in1 port 25, banner, STARTTLS or certificate problem seen from outside |
 | `extras` | out1 | nightly check found unexpected open ports, closed expected ports, or a blocklist entry |
-| `cert-problem` (mail subject) | main | certificate renewal or push failed |
+| `send-budget-l0`, `send-budget-high` | out1 | hourly or daily budget of the level-0 pool or of the higher-level pool reached; that pool's submissions deferred |
+| `scan-<message-id>` | out1 | outbound scan held a message (see [Outgoing mail](#outgoing-mail)) |
+| `pull`, `pull-unknown-key`, `pull-item-<id>`, `inbound-disk` | main | pull failing; in1 seals with a key id the main server does not hold; one item not accepted; disk low (pulling paused) |
+| `inbound-stalled`, `inbound-stuck` | main | the conversion stage is not taking items from `new/`, or an item stays in `cur/` |
+| `held-expiring`, `held-expired` | main | items of suspended addresses near or past `SUSPENDED_RETENTION_DAYS` |
+| `recipients-push` | main | recipient push failed or held (too many removals, empty list) |
+| `keycloak` | main | no client secret, or the account sync fails |
+| `address-assignments-paused` | main | global daily cap of new addresses reached |
+| `account-hold-<id>` | main | an account's outgoing mail is on automatic hold |
+| `cohort-<number>` | main | burst rule: sending held for a cohort's level-0 accounts (`mail-edge-main cohort show <number>`) |
+| `account-deleted-<id>` | main | a Keycloak account was deleted; its addresses are suspended until the operator closes it |
+| `outbox-bad`, `outbox-waiting`, `report-bad` | main | an outbox entry or report was not understood; a message out1 has not taken for `OUTBOUND_WAIT_ALERT_HOURS` |
+| `cert`, `cert-token` | main | certificate renewal or push failed; Cloudflare token missing or refused |
 
 ## Stop sending
 
@@ -394,7 +750,14 @@ main/install.sh --config ...                                # main
 ```
 The container renders Postfix, rspamd and unbound from the config at every
 start, so a re-run applies everything. Running the installer with an
-unchanged config changes nothing.
+unchanged config changes nothing. On the main server the link reads most
+values at each job run; `main/install.sh` restarts the container when the
+config or the image changed (job intervals apply only after that restart).
+Values that limit out1 (`SEND_CAP_*`, `SUBMIT_MAX_RCPTS`,
+`OUTBOUND_HOLD_SCORE`) take effect only through out1's own installer. The
+two budget pools replace the former `SEND_CAP_PER_HOUR` and
+`SEND_CAP_PER_DAY`; the config check refuses the old keys, so an out1
+installed before the change is re-installed with the four new ones.
 
 ## Updates
 
@@ -407,6 +770,12 @@ unchanged config changes nothing.
   `edge-image rollback`.
 - **This tree**: copy the new tree to the host and run `install.sh`; a
   changed container directory produces a new image the same way.
+- **Main server**: update the checkout, run `main/install.sh`. A changed
+  link produces a new image (`:src-<hash>`); the old one is kept as
+  `:previous` and restored if the new container does not get healthy. The
+  link image has no weekly refresh timer: run `main/install.sh --rebuild`
+  (fresh base image and packages) monthly and after Ubuntu security
+  notices for Python, OpenSSH, OpenSSL or certbot.
 - **rspamd signing key**: the Containerfile pins its fingerprint
   (`RSPAMD_KEY_FPR`). If rspamd rotates its key, the build fails. Verify
   the new fingerprint from rspamd's own announcement, then update the
@@ -417,20 +786,22 @@ unchanged config changes nothing.
 **Intake TLS key (DANE)**. The main server renews with `--reuse-key`, so
 the key and the TLSA record stay the same. To change the key (on the main
 server):
-1. `systemctl stop mail-edge-cert.timer` (so nothing pushes early).
-2. Issue a certificate with a new key; this does not push:
+1. `mail-edge-main cert-pause` (the link neither renews nor pushes).
+2. Issue a certificate with a new key inside the container; this does not
+   push:
    ```
-   certbot renew --cert-name mail-edge-intake --force-renewal --new-key \
-     --config-dir /etc/mail-edge-main/letsencrypt \
-     --work-dir /var/lib/mail-edge-main/letsencrypt --logs-dir /var/log/mail-edge-main
+   podman exec mail-edge-main certbot renew --cert-name mail-edge-intake --force-renewal --new-key \
+     --config-dir /var/lib/mail-edge-main/letsencrypt/config \
+     --work-dir /var/lib/mail-edge-main/letsencrypt/work \
+     --logs-dir /var/lib/mail-edge-main/letsencrypt/logs
    ```
 3. `mail-edge-main tlsa` prints the record of the new key. Publish it **in
    addition** to the old TLSA record and wait at least two TTLs (2 hours
    with TTL 3600).
 4. `mail-edge-main cert-push`, then check from outside (out1's watch
    reports no `intake-smtp` alert; a DANE tester passes).
-5. Remove the old TLSA record; `systemctl start mail-edge-cert.timer`.
-   Later renewals reuse the new key.
+5. Remove the old TLSA record; `mail-edge-main cert-resume`. Later renewals
+   reuse the new key.
 
 **DKIM** (yearly):
 1. On out1: `mail-edge dkim-new <new-selector>` creates the key and prints
@@ -442,14 +813,33 @@ server):
    the old key file in `/etc/mail-edge/secrets/dkim/`.
 
 **Purpose keys**: on the main server move the key pair out of
-`/etc/mail-edge-main/keys/`, run `main/install.sh` (it generates a new
-pair and prints the public half), put it into the config, and run
-`install.sh` on the edge concerned.
+`/etc/mail-edge-main/keys/` (for example to `/root/old-keys/`), run
+`main/install.sh --keys-only` (it generates a new pair and prints the
+public halves), put the new line into the config, run `install.sh` on the
+edge concerned, then `main/install.sh --config ...`. Until both ends have
+the new key, calls of that purpose fail (`ssh` permission denied) and the
+link retries; keep the window short. Delete the old pair afterwards.
 
-**Preparation key**: set the new `PREP_PUBLIC_KEY` and `PREP_KEY_ID` and run
-`install.sh` on in1. New items carry the new `kid`; items already in the
-spool keep the old one, so the preparation stage keeps the old private key
-until they are pulled.
+**Preparation key** (on the main server):
+1. `mail-edge-main prep-new` creates a new pair and prints the new
+   `PREP_KEY_ID` and `PREP_PUBLIC_KEY`. The old pair stays.
+2. Put both lines into the config; run `install.sh --role intake` on in1,
+   then `main/install.sh --config ...` (it refuses a config that does not
+   name the current key).
+3. New items carry the new `kid`. Items sealed with the old key may still
+   be in in1's spool or the main server's queues; the link accepts every
+   `kid` that has a public key in `/etc/mail-edge-main/prep/`.
+4. At least a day after step 2 (in1 seals only with the new key by then,
+   and `mail-edge-main status` shows no pull alerts, so its spool holds no
+   older items), when `mail-edge-main inbound-kids` no longer lists the old
+   id and the conversion stage has finished every older item:
+   `mail-edge-main prep-retire <old-kid> --yes` (it refuses the current key
+   and keys still in use).
+
+**Keycloak client secret** (yearly, or when someone with access leaves):
+Keycloak → Clients → `mail-edge-main` → Credentials → Regenerate; then at
+once `mail-edge-main set-keycloak-secret` and `mail-edge-main keycloak-check`.
+The sync fails between the two steps and retries; nothing changes.
 
 **Admin keys**: change `ADMIN_SSH_KEY_n`, run `install.sh` on both edges
 from a session that uses a key that stays.
@@ -462,13 +852,25 @@ Nothing else is needed, with these consequences:
 
 - **in1**: unpulled items on the lost disk are gone; the main server's
   pull normally keeps that to minutes. The new host key must be pinned on
-  the main server (`INTAKE_SSH_HOSTKEY`, `main/install.sh`). Then
-  `mail-edge-main cert-push` and a recipient push restore TLS and the table.
+  the main server (`INTAKE_SSH_HOSTKEY`, `main/install.sh --config ...`).
+  Then `mail-edge-main cert-push`; the link pushes the recipient table by
+  itself within a minute (in1's version no longer matches).
 - **out1**: the DKIM key does not leave its host, so a rebuilt out1 has a
   new one. Set a new `DKIM_SELECTOR` before installing, publish the record
   printed at the end, and wait for the preflight. Queued outbound mail on
-  the lost disk is gone; the main server sees no `sent` event for it and
-  can resubmit (new `--id`). Pin the new host key on the main server.
+  the lost disk is gone; the link shows those messages as `submitted`
+  without delivery events (`mail-edge-main outbox`). Pin the new host key on
+  the main server; the link keeps one event cursor per out1 host key, so
+  the restarted event numbering is read from the start. out1's budget
+  window starts empty.
+- **Main server** (the link): restore `/etc/mail-edge-main/`,
+  `/etc/mail-edge-prep/` and `/var/lib/mail-edge-main/` from the server
+  backup and run `main/install.sh --config ...`. Without the backup:
+  purpose keys, the preparation key and the contact hash key are new (re-run the edge installers
+  with the new public values); items sealed to the lost preparation key
+  cannot be opened; the address table, audit log and outbox state are
+  gone. Include these three directories in the server's backup (the audit
+  file is append-only: back it up by copy, do not move it).
 
 ## Self-test failures
 

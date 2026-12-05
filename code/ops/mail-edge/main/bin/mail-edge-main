@@ -1,384 +1,626 @@
 #!/usr/bin/python3
-"""mail-edge component on the main server (run as root).
+"""Mail link of the main server (runs in the container mail-edge-main).
 
-    mail-edge-main keys              print the public halves of the purpose keys
-    mail-edge-main set-token         store the Cloudflare token (read from stdin,
-                                     never echoed, never printed, never logged)
-    mail-edge-main verify-token      check the stored token against Cloudflare
-    mail-edge-main cert-renew [--dry-run]
-                                     obtain or renew the intake certificate and
-                                     push it when intake does not have it (timer)
-    mail-edge-main cert-push         push the current certificate now
-    mail-edge-main tlsa              print the DANE TLSA record for intake
-    mail-edge-main poll              status of both edges; forward intake alerts
-                                     as mail through out1 (timer)
+On the host, /usr/local/sbin/mail-edge-main runs the host-only commands
+itself (keys, prep-new, prep-retire, set-token, set-keycloak-secret) and
+passes everything else here with `podman exec`.
 
-All edge calls use one purpose key each and the pinned host keys in
-/etc/mail-edge-main/known_hosts. See INTERFACE.md and RUNBOOK.md.
+    status                         queues, addresses, outbox, alerts, edges
+    address list [--status S]      hosted addresses (active, suspended, retired)
+    address show ADDRESS
+    address assign LOCAL-PART [--client-ip IP]
+                                   read the user's step-up token from stdin
+    address retire ADDRESS         read the user's step-up token from stdin
+    address unpause                lift the pause after the global daily cap
+    account show ADDRESS           trust level and its facts, usage, send state, cohorts
+    account hold|release|block|unblock ADDRESS [REASON]
+    account level ADDRESS 0|1|auto
+    account close ADDRESS --yes REASON
+                                   retire every address of the account (never automatic)
+    cohort list                    cohort holds (number, cohort id, state)
+    cohort show HOLD|COHORT        members of a cohort (by hold number or cohort id)
+    cohort release HOLD            end a cohort hold
+    outbox [--state S]             outgoing messages and their state
+    outbox release ID              a message held by out1's scan goes back to the queue
+    outbox drop ID                 refuse a message that has not been submitted
+    push-recipients [--force] [--allow-empty]
+    pull-now | poll-now | sync-now | logcopy-now
+    keycloak-check                 client credentials and read permission
+    stepup-check                   verify a step-up token from stdin (not used up)
+    cert-renew [--dry-run] | cert-push | cert-pause | cert-resume | tlsa
+    verify-token                   the Cloudflare token's scope
+    alerts | alert-clear KEY
+    audit-verify                   hash chain of the address audit log
+    inbound-kids                   key ids of items still queued (prep-retire)
+    run                            the scheduler (container entry point)
+    health                         container health check
+    selftest                       image check before a new image goes live
 """
 
 from __future__ import annotations
 
-import configparser
-import email.utils
-import getpass
-import hashlib
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
+import uuid
 
-LIB = "/usr/local/lib/mail-edge-main"
-sys.path.insert(0, f"{LIB}/lib")
+sys.path.insert(0, "/opt/mail-edge-main/lib")
 
-from edge_config import Config  # noqa: E402
+import link_addresses as A  # noqa: E402
+import link_cert as CERT  # noqa: E402
+import link_common as C  # noqa: E402
+import link_inbound as IN  # noqa: E402
+import link_logdrop as LOGDROP  # noqa: E402
+import link_outbound as OUT  # noqa: E402
+import link_poll as POLL  # noqa: E402
+import link_recipients as R  # noqa: E402
+import link_store as S  # noqa: E402
+from edge_alerts import active_alerts, clear_alert, raise_alert  # noqa: E402
+from link_keycloak import Keycloak, KeycloakError, TokenRejected  # noqa: E402
 
-ETC = "/etc/mail-edge-main"
-CONFIG = f"{ETC}/mail-edge.env"
-KEYS = f"{ETC}/keys"
-KNOWN_HOSTS = f"{ETC}/known_hosts"
-TOKEN_FILE = f"{ETC}/secrets/cloudflare.ini"
-STATE = "/var/lib/mail-edge-main"
-LE_CONFIG = f"{ETC}/letsencrypt"
-LE_WORK = f"{STATE}/letsencrypt"
-LE_LOGS = "/var/log/mail-edge-main"
-CERT_NAME = "mail-edge-intake"
-PURPOSES = ["pull", "recipients", "learn", "cert", "submit", "logdrop"]
-
-
-def log(text: str) -> None:
-    print(f"mail-edge-main: {text}", flush=True)
+HEARTBEAT = f"{C.STATE}/heartbeat.json"
 
 
-def cfg() -> Config:
-    return Config.from_file(CONFIG)
+def say(text: str = "") -> None:
+    print(text, flush=True)
 
 
-def read_json(path: str, default):
+def fail(text: str, code: int = 1) -> int:
+    print(f"mail-edge-main: {text}", file=sys.stderr, flush=True)
+    return code
+
+
+def keycloak(cfg) -> Keycloak:
+    return Keycloak(cfg)
+
+
+# ================================================================ scheduler
+
+
+def job_pull(cfg):
+    IN.pull_once(cfg)
+
+
+def job_inbound_care(cfg):
+    IN.care(cfg)
+
+
+def job_outbox(cfg):
+    conn = S.connect()
     try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+        OUT.ingest(cfg, conn)
+        OUT.apply_reports(cfg, conn)
+        OUT.check_bounce_rates(cfg, conn)
+        OUT.process(cfg, conn)
+    finally:
+        conn.close()
+
+
+def job_events(cfg):
+    conn = S.connect()
+    try:
+        OUT.fetch_events(cfg, conn)
+    finally:
+        conn.close()
+
+
+def job_recipients(cfg):
+    R.push(cfg)
+
+
+def job_sync(cfg):
+    if not os.path.exists(C.KEYCLOAK_SECRET):
+        raise_alert("keycloak", "no Keycloak client secret; run 'mail-edge-main set-keycloak-secret' on the host",
+                    "warning", base=C.ALERTS)
+        return
+    conn = S.connect()
+    try:
+        changes = A.sync_accounts(conn, keycloak(cfg), cfg)
+    except KeycloakError as exc:
+        failures = int(S.get_meta(conn, "sync_failures", "0") or 0) + 1
+        S.set_meta(conn, "sync_failures", str(failures))
+        if failures >= 3:
+            raise_alert("keycloak", f"account sync failing ({failures} runs): {exc}", "warning", base=C.ALERTS)
+        C.log(f"account sync skipped: {exc}")
+        return
+    finally:
+        conn.close()
+    conn = S.connect()
+    try:
+        S.set_meta(conn, "sync_failures", "0")
+    finally:
+        conn.close()
+    clear_alert("keycloak", base=C.ALERTS)
+    if any(changes.values()):
+        C.log(f"account sync: {changes}")
+        R.push(cfg)
+
+
+def job_poll(cfg):
+    POLL.poll(cfg)
+
+
+def job_retention(cfg):
+    conn = S.connect()
+    try:
+        A.expire_prefixes(conn, cfg)
+    finally:
+        conn.close()
+
+
+def job_cert(cfg):
+    CERT.renew(cfg)
+
+
+def job_logcopy(cfg):
+    LOGDROP.run(cfg)
+
+
+JOBS = [
+    # name, function, interval seconds (config key, default), first delay
+    ("pull", job_pull, ("PULL_INTERVAL_SECONDS", 30), 5),
+    ("inbound-care", job_inbound_care, (None, 300), 20),
+    ("outbox", job_outbox, ("OUTBOX_INTERVAL_SECONDS", 30), 10),
+    ("events", job_events, (None, 60), 15),
+    ("recipients", job_recipients, (None, 60), 25),
+    ("keycloak-sync", job_sync, ("KEYCLOAK_SYNC_MINUTES*60", 900), 30),
+    ("poll", job_poll, (None, 300), 40),
+    ("cert", job_cert, (None, 12 * 3600), 120),
+    ("logcopy", job_logcopy, (None, 3600), 300),
+    ("retention", job_retention, (None, 3600), 600),
+]
+
+
+def interval(cfg, spec) -> int:
+    key, default = spec
+    if key is None:
         return default
+    if key.endswith("*60"):
+        return cfg.int(key[:-3], default // 60) * 60
+    return cfg.int(key, default)
 
 
-def write_json(path: str, value) -> None:
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(value, fh, sort_keys=True, indent=1, default=str)
-    os.replace(tmp, path)
-
-
-# ================================================================ edge calls
-
-
-def edge(c: Config, which: str, purpose: str, command: str, data: bytes | None = None,
-         timeout: int = 120) -> tuple[int, str, bytes]:
-    """Run one gate command on an edge. Returns (exit code, first line, rest)."""
-    addr = c.str("INTAKE_IPV4" if which == "intake" else "SENDER_IPV4")
-    args = ["ssh", "-i", f"{KEYS}/{purpose}", "-p", str(c.int("SSH_PORT", 22)),
-            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-            "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
-            f"mailedge@{addr}", command]
+def cmd_run(args):
+    C.ensure_dirs()
+    conn = S.connect()
+    S.init(conn)
+    conn.close()
+    cfg = C.config()
     try:
-        res = subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        return 124, "error timeout", b""
-    first, _, rest = res.stdout.partition(b"\n")
-    line = first.decode("utf-8", "replace") or res.stderr.decode("utf-8", "replace").strip()[:200]
-    return res.returncode, line, rest
+        os.unlink(HEARTBEAT)  # a heartbeat of an earlier run must not count
+    except FileNotFoundError:
+        pass
+    beats: dict[str, dict] = {}
+    lock = threading.Lock()
+    stop = threading.Event()
 
+    def worker(name, func, every, delay):
+        if stop.wait(delay):
+            return
+        while not stop.is_set():
+            started = time.time()
+            try:
+                func(C.config())
+                with lock:
+                    beats[name] = {"ok": int(started), "error": None, "seconds": round(time.time() - started, 1)}
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 - a job error must not stop the scheduler
+                C.log(f"job {name} failed: {type(exc).__name__}: {str(exc)[:200]}")
+                traceback.print_exc(limit=3, file=sys.stderr)
+                with lock:
+                    beats.setdefault(name, {})["error"] = f"{type(exc).__name__} at {int(started)}"
+            stop.wait(max(1, every - (time.time() - started)))
 
-def edge_status(c: Config, which: str, purpose: str) -> dict | None:
-    rc, line, _ = edge(c, which, purpose, "status", timeout=60)
-    if rc != 0 or not line.startswith("ok "):
-        return None
-    try:
-        return json.loads(line[3:])
-    except ValueError:
-        return None
-
-
-def send_alert(c: Config, subject: str, body: str) -> bool:
-    """Alert mail through out1 (purpose key "submit"), like any other mail."""
-    primary = c.str("PRIMARY_DOMAIN").lower()
-    sender = f"{c.str('ALERT_FROM_LOCALPART', 'edge-alerts')}@{primary}"
-    bounce = f"{c.str('BOUNCE_LOCALPART', 'bounces')}{c.str('RECIPIENT_DELIMITER', '+')}alerts@{primary}"
-    msg = (
-        f"From: mail-edge main <{sender}>\r\nTo: <{c.str('ALERT_EMAIL')}>\r\n"
-        f"Subject: {subject}\r\nDate: {email.utils.formatdate()}\r\n"
-        f"Message-ID: {email.utils.make_msgid(domain=primary)}\r\nAuto-Submitted: auto-generated\r\n"
-        f"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
-        + body.replace("\n", "\r\n")
-    ).encode("utf-8")
-    client_id = "alert-" + hashlib.sha256(msg).hexdigest()[:24]
-    rc, line, _ = edge(c, "sender", "submit",
-                       f"submit --id {client_id} --env-from {bounce} --rcpt {c.str('ALERT_EMAIL')}", data=msg)
-    if rc != 0:
-        log(f"alert mail not sent: {line}")
-    return rc == 0
-
-
-# ================================================================ keys and token
-
-
-def cmd_keys(args: list[str]) -> int:
-    names = {"pull": "PULL_SSH_KEY", "recipients": "RECIPIENTS_SSH_KEY", "learn": "LEARN_SSH_KEY",
-             "cert": "CERT_SSH_KEY", "submit": "SUBMIT_SSH_KEY", "logdrop": "LOGDROP_SSH_KEY"}
-    for purpose in PURPOSES:
-        with open(f"{KEYS}/{purpose}.pub", encoding="utf-8") as fh:
-            print(f'{names[purpose]}="{fh.read().strip()}"')
+    threads = []
+    for name, func, spec, delay in JOBS:
+        t = threading.Thread(target=worker, args=(name, func, interval(cfg, spec), delay), name=name, daemon=True)
+        t.start()
+        threads.append(t)
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    C.log("scheduler started: " + ", ".join(n for n, *_ in JOBS))
+    started_at = C.now()
+    while True:
+        with lock:
+            snapshot = dict(beats)
+        C.write_json(HEARTBEAT, {"at": C.now(), "started": started_at,
+                                 "threads_alive": all(t.is_alive() for t in threads), "jobs": snapshot})
+        if stop.wait(15):
+            break
+    C.log("scheduler stopping")
     return 0
 
 
-def cmd_set_token(args: list[str]) -> int:
+def cmd_health(args):
+    beat = C.read_json(HEARTBEAT, None)
+    if not beat or C.now() - beat.get("at", 0) > 90 or not beat.get("threads_alive"):
+        return fail("scheduler heartbeat missing or stale")
+    say("healthy")
+    return 0
+
+
+# ================================================================ status and reports
+
+
+def cmd_status(args):
+    C.config()  # an unreadable config fails here, not halfway through
+    conn = S.connect()
+    try:
+        addr = {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) n FROM addresses GROUP BY status")}
+        outbox = {r["state"]: r["n"] for r in conn.execute("SELECT state, COUNT(*) n FROM outbound_messages GROUP BY state")}
+        paused = S.get_meta(conn, "assignments_paused")
+        held = conn.execute("SELECT COUNT(*) FROM accounts WHERE send_state != 'ok'").fetchone()[0]
+        cohorts = conn.execute("SELECT COUNT(*) FROM cohort_holds WHERE released_at IS NULL").fetchone()[0]
+    finally:
+        conn.close()
+    inbound = {sub: len([n for n in os.listdir(f"{C.INBOUND}/{sub}") if n.endswith(".b3mi")]) for sub in ("new", "cur")}
+    held_items = sum(len(fs) for _, _, fs in os.walk(f"{C.INBOUND}/held"))
+    edges = C.read_json(f"{C.STATE}/edges.json", {})
+    beat = C.read_json(HEARTBEAT, {})
+    say(json.dumps({
+        "addresses": addr, "assignments_paused": bool(paused), "accounts_not_ok": held, "cohorts_held": cohorts,
+        "inbound": {**inbound, "held": held_items}, "outbox": outbox,
+        "recipients_pushed": R.pushed_count(), "cert": C.read_json(f"{C.STATE}/cert.json", None),
+        "cert_paused": os.path.exists(CERT.PAUSE_FLAG),
+        "edges": {k: (None if edges.get(k) is None else {"alerts": len(edges[k].get("alerts", [])),
+                                                         "at": edges[k].get("at")}) for k in ("intake", "sender")},
+        "edges_polled_at": edges.get("at"), "scheduler": beat,
+        "alerts": active_alerts(C.ALERTS),
+    }, indent=1, sort_keys=True, default=str))
+    return 0
+
+
+def _token_from_stdin() -> str:
     if sys.stdin.isatty():
-        token = getpass.getpass("Cloudflare API token (input hidden): ").strip()
-    else:
-        token = sys.stdin.readline().strip()
-    if not token or any(c.isspace() for c in token) or len(token) > 200:
-        log("no valid token read; nothing changed")
-        return 1
-    os.makedirs(os.path.dirname(TOKEN_FILE), mode=0o700, exist_ok=True)
-    tmp = f"{TOKEN_FILE}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write("# Cloudflare API token, zone DNS edit for the primary domain only.\n")
-        fh.write(f"dns_cloudflare_api_token = {token}\n")
-    os.replace(tmp, TOKEN_FILE)
-    log(f"token stored in {TOKEN_FILE} (0600 root); run: mail-edge-main verify-token")
-    return 0
+        raise SystemExit("mail-edge-main: pipe the user's step-up token on stdin")
+    token = sys.stdin.read(64 * 1024).strip()
+    if not token:
+        raise SystemExit("mail-edge-main: no token on stdin")
+    return token
 
 
-def read_token() -> str:
-    st = os.stat(TOKEN_FILE)
-    if st.st_mode & 0o077 or st.st_uid != 0:
-        raise SystemExit(f"mail-edge-main: {TOKEN_FILE} must be owned by root with mode 0600")
-    parser = configparser.ConfigParser()
-    with open(TOKEN_FILE, encoding="utf-8") as fh:
-        parser.read_string("[t]\n" + fh.read())
-    return parser.get("t", "dns_cloudflare_api_token").strip()
-
-
-def cloudflare(path: str, token: str) -> dict:
-    req = urllib.request.Request(f"https://api.cloudflare.com/client/v4{path}",
-                                 headers={"Authorization": f"Bearer {token}", "User-Agent": "mail-edge-main"})
+def cmd_address(args):
+    cfg = C.config()
+    if not args:
+        return fail("usage: address list|show|assign|retire|unpause", 2)
+    sub, rest = args[0], args[1:]
+    conn = S.connect()
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as exc:
-        try:
-            return json.load(exc)
-        except ValueError:
-            return {"success": False, "errors": [{"message": f"HTTP {exc.code}"}]}
+        if sub == "list":
+            where, params = "", ()
+            if len(rest) == 2 and rest[0] == "--status":
+                where, params = "WHERE status = ?", (rest[1],)
+            for r in conn.execute(f"SELECT address, status, created_at, sub FROM addresses {where} ORDER BY address", params):
+                say(f"{r['address']:40} {r['status']:9} {C.iso(r['created_at'])} {r['sub']}")
+            return 0
+        if sub == "show" and len(rest) == 1:
+            row = conn.execute("SELECT * FROM addresses WHERE address = ?", (rest[0].lower(),)).fetchone()
+            if not row:
+                return fail("no such address", 3)
+            say(json.dumps(dict(row), indent=1, sort_keys=True))
+            return 0
+        client_ip = None
+        if sub == "assign" and len(rest) == 3 and rest[1] == "--client-ip":
+            rest, client_ip = rest[:1], rest[2]
+        if sub in ("assign", "retire") and len(rest) == 1:
+            token = _token_from_stdin()
+            try:
+                if sub == "assign":
+                    result = A.assign(conn, keycloak(cfg), cfg, token, rest[0], client_ip)
+                else:
+                    result = A.retire(conn, keycloak(cfg), cfg, token, rest[0])
+            except A.Refused as exc:
+                return fail(f"refused ({exc.code}): {exc.text}", 65)
+            except A.Temporary as exc:
+                return fail(f"temporary failure: {exc}", 75)
+            say(json.dumps(result))
+            ok, detail = R.push(cfg)
+            say(f"recipient table: {detail}")
+            return 0
+        if sub == "unpause":
+            say("assignments unpaused" if A.unpause_assignments(conn) else "assignments were not paused")
+            return 0
+    finally:
+        conn.close()
+    return fail("usage: address list [--status S] | show ADDRESS | assign LOCAL [--client-ip IP] | retire ADDRESS | unpause", 2)
 
 
-def cmd_verify_token(args: list[str]) -> int:
-    c = cfg()
-    token = read_token()
-    status = cloudflare("/user/tokens/verify", token)
-    state = (status.get("result") or {}).get("status")
-    log(f"token status: {state or 'invalid'}")
-    if state != "active":
-        return 1
-    zone = c.str("PRIMARY_DOMAIN").lower()
-    zones = cloudflare(f"/zones?name={zone}", token)
-    found = [z for z in zones.get("result") or [] if z.get("name") == zone]
-    if not found:
-        log(f"token cannot see zone {zone}")
-        return 1
-    records = cloudflare(f"/zones/{found[0]['id']}/dns_records?per_page=1", token)
-    if not records.get("success"):
-        log(f"token cannot read DNS records of {zone}")
-        return 1
-    others = cloudflare("/zones?per_page=50", token)
-    names = sorted(z.get("name") for z in others.get("result") or [])
-    if names != [zone]:
-        log(f"WARNING: the token can see more zones than {zone}: {', '.join(n for n in names if n != zone)}; scope it to {zone} only")
-        return 1
-    log(f"token is active and limited to zone {zone}")
-    return 0
-
-
-# ================================================================ certificate
-
-
-def live(name: str) -> str:
-    return f"{LE_CONFIG}/live/{CERT_NAME}/{name}"
-
-
-def local_fingerprint() -> str | None:
-    if not os.path.exists(live("cert.pem")):
-        return None
-    res = subprocess.run(["openssl", "x509", "-in", live("cert.pem"), "-noout", "-fingerprint", "-sha256"],
-                         capture_output=True, text=True, check=False)
-    return res.stdout.strip().partition("=")[2].replace(":", "").lower() or None
-
-
-def local_days_left() -> int | None:
-    if not os.path.exists(live("cert.pem")):
-        return None
-    res = subprocess.run(["openssl", "x509", "-in", live("cert.pem"), "-noout", "-enddate"],
-                         capture_output=True, text=True, check=False)
-    end = res.stdout.strip().partition("=")[2]
+def cmd_account(args):
+    cfg = C.config()
+    if len(args) < 2:
+        return fail("usage: account show|hold|release|block|unblock|level|close ADDRESS ...", 2)
+    action, address, rest = args[0], args[1], args[2:]
+    conn = S.connect()
     try:
-        import calendar
-        return int((calendar.timegm(time.strptime(end, "%b %d %H:%M:%S %Y GMT")) - time.time()) // 86400)
-    except ValueError:
-        return None
+        acct = OUT.find_account(conn, address)
+        if acct is None:
+            return fail("no account with that address", 3)
+        iss, sub = acct["iss"], acct["sub"]
+        if action == "show":
+            now = C.now()
+            level = OUT.level_of(cfg, conn, acct)
+            info = {**dict(acct), "level": level, "facts": OUT.account_facts(cfg, conn, acct),
+                    "caps": {**OUT.caps_of(cfg, level), "reply_per_day": cfg.int("REPLY_RCPTS_PER_DAY", 100)},
+                    "usage": OUT._usage(conn, iss, sub, now), "cohort_exempt": OUT.cohort_exempt(cfg, conn, acct),
+                    "cohorts": OUT.cohorts_of(cfg, conn, iss, sub),
+                    "addresses": [dict(r) for r in conn.execute(
+                        "SELECT address, status, created_prefix FROM addresses WHERE iss = ? AND sub = ?", (iss, sub))]}
+            say(json.dumps(info, indent=1, sort_keys=True))
+            return 0
+        reason = " ".join(rest)[:200] or "operator"
+        if action in ("hold", "release", "block", "unblock"):
+            state = {"hold": "held", "release": "ok", "block": "blocked", "unblock": "ok"}[action]
+            OUT.set_send_state(conn, iss, sub, state, reason)
+            say(f"account of {address}: send state {state}")
+            return 0
+        if action == "close":
+            if not rest or rest[0] != "--yes" or len(rest) < 2:
+                return fail("usage: account close ADDRESS --yes REASON (retires every address of the account; "
+                            "unsent mail of it is refused)", 2)
+            retired = OUT.close_account(conn, iss, sub, " ".join(rest[1:])[:200])
+            say(f"account closed; retired: {' '.join(retired) or 'nothing'}")
+            ok, detail = R.push(cfg)
+            say(f"recipient table: {detail}")
+            return 0
+        if action == "level" and len(rest) == 1 and rest[0] in ("0", "1", "auto"):
+            value = None if rest[0] == "auto" else int(rest[0])
+            conn.execute("UPDATE accounts SET level_override = ? WHERE iss = ? AND sub = ?", (value, iss, sub))
+            A.audit("account-level", "ok", iss, sub, address.lower(), f"level {rest[0]}", actor="operator")
+            say(f"account of {address}: level {rest[0]}")
+            return 0
+    finally:
+        conn.close()
+    return fail("usage: account show|hold|release|block|unblock ADDRESS [REASON] | level ADDRESS 0|1|auto "
+                "| close ADDRESS --yes REASON", 2)
 
 
-def certbot(c: Config, dry_run: bool = False) -> tuple[bool, str]:
-    read_token()  # permission check before certbot reads it
-    for d in (LE_CONFIG, LE_WORK, LE_LOGS):
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    args = ["certbot", "certonly", "--non-interactive", "--agree-tos", "--no-eff-email",
-            "--email", c.str("ACME_EMAIL"), "--cert-name", CERT_NAME, "-d", c.str("INTAKE_HOSTNAME"),
-            "--authenticator", "dns-cloudflare", "--dns-cloudflare-credentials", TOKEN_FILE,
-            "--dns-cloudflare-propagation-seconds", str(c.int("CERT_DNS_PROPAGATION_SECONDS", 30)),
-            "--key-type", "rsa", "--rsa-key-size", "3072", "--reuse-key", "--keep-until-expiring",
-            "--config-dir", LE_CONFIG, "--work-dir", LE_WORK, "--logs-dir", LE_LOGS]
-    if dry_run:
-        args.append("--dry-run")
-    res = subprocess.run(args, capture_output=True, text=True, timeout=900, check=False)
-    tail = (res.stderr.strip().splitlines() or res.stdout.strip().splitlines() or [""])[-1]
-    return res.returncode == 0, tail[:200]
+def cmd_cohort(args):
+    cfg = C.config()
+    conn = S.connect()
+    try:
+        if args == ["list"]:
+            for r in conn.execute("SELECT * FROM cohort_holds ORDER BY held_at DESC LIMIT 200"):
+                state = "held" if r["released_at"] is None else f"released {C.iso(r['released_at'])}"
+                say(f"{r['id']:>5} {r['cohort']:36} {state:30} {C.iso(r['held_at'])} {r['reason']}")
+            return 0
+        if len(args) == 2 and args[0] == "show":
+            cohort = OUT.find_cohort(conn, args[1])
+            if cohort is None:
+                return fail("no such cohort: give a hold number from 'cohort list' or a cohort id "
+                            "(PREFIXHASH@START) from 'account show'", 2)
+            for m in OUT.cohort_members(cfg, conn, cohort):
+                say(f"{m['address']:40} {m['status']:9} created {C.iso(m['created_at'])} "
+                    f"first sent {C.iso(m['first_sent_at']) if m['first_sent_at'] else '-':20} {m['send_state']}")
+            return 0
+        if len(args) == 2 and args[0] == "release":
+            result = OUT.release_cohort(conn, args[1])
+            say(f"{args[1]}: {result}")
+            return 0 if result == "released" else 1
+    finally:
+        conn.close()
+    return fail("usage: cohort list | show HOLD|COHORT | release HOLD", 2)
 
 
-def push(c: Config, force: bool = False) -> tuple[bool, str]:
-    fpr = local_fingerprint()
-    if not fpr:
-        return False, "no local certificate"
-    if not force:
-        status = edge_status(c, "intake", "cert")
-        if status and (status.get("tls") or {}).get("fingerprint") == fpr:
-            return True, "intake already has it"
-    with open(live("privkey.pem"), "rb") as fh:
-        bundle = fh.read()
-    with open(live("fullchain.pem"), "rb") as fh:
-        bundle += fh.read()
-    digest = hashlib.sha256(bundle).hexdigest()
-    rc, line, _ = edge(c, "intake", "cert", f"put-cert {digest}", data=bundle)
-    return rc == 0, line
-
-
-def cmd_cert_renew(args: list[str]) -> int:
-    c = cfg()
-    if "--dry-run" in args:
-        # Full DNS-01 challenge against the staging CA; nothing is stored or pushed.
-        ok, detail = certbot(c, dry_run=True)
-        log(f"dry run {'passed' if ok else 'FAILED'}: {detail}")
-        return 0 if ok else 1
-    os.makedirs(STATE, mode=0o750, exist_ok=True)
-    state = read_json(f"{STATE}/cert.json", {})
-    ok, detail = certbot(c)
-    days = local_days_left()
-    state.update({"at": int(time.time()), "renew_ok": ok, "renew_detail": detail, "days_left": days})
-    problems = []
-    if not ok:
-        problems.append(f"certificate renewal failed: {detail} (days left: {days})")
-    if days is not None:
-        pushed, pdetail = push(c)
-        state.update({"push_ok": pushed, "push_detail": pdetail})
-        if not pushed:
-            problems.append(f"push to intake failed: {pdetail}")
-    write_json(f"{STATE}/cert.json", state)
-    key = "cert-problem"
-    alerts = read_json(f"{STATE}/notified.json", {})
-    if problems:
-        log("; ".join(problems))
-        last = alerts.get(key, 0)
-        if time.time() - last > c.int("ALERT_REPEAT_HOURS", 12) * 3600:
-            if send_alert(c, f"[mail-edge main] critical: intake certificate", "\n".join(problems) + "\n"):
-                alerts[key] = int(time.time())
-                write_json(f"{STATE}/notified.json", alerts)
-        return 1
-    if key in alerts:
-        send_alert(c, "[mail-edge main] resolved: intake certificate", "Renewal and push are working again.\n")
-        alerts.pop(key)
-        write_json(f"{STATE}/notified.json", alerts)
-    log(f"certificate ok, {days} days left; {state.get('push_detail')}")
+def cmd_outbox(args):
+    conn = S.connect()
+    try:
+        if len(args) == 2 and args[0] in ("release", "drop"):
+            result = (OUT.release_message if args[0] == "release" else OUT.drop_message)(conn, args[1])
+            say(f"{args[1]}: {result}")
+            return 0 if result in ("released", "dropped") else 1
+        where, params = "", ()
+        if len(args) == 2 and args[0] == "--state":
+            where, params = "WHERE state = ?", (args[1],)
+        for r in conn.execute(f"SELECT id, from_address, rcpt_count, state, reason, created_at FROM outbound_messages "
+                              f"{where} ORDER BY created_at DESC LIMIT 200", params):
+            say(f"{C.iso(r['created_at'])} {r['id']:28} {r['from_address']:32} {r['rcpt_count']:3} {r['state']:9} {r['reason'] or ''}")
+    finally:
+        conn.close()
     return 0
 
 
-def cmd_cert_push(args: list[str]) -> int:
-    ok, detail = push(cfg(), force=True)
-    log(detail)
+def cmd_push_recipients(args):
+    ok, detail = R.push(C.config(), force="--force" in args, allow_empty="--allow-empty" in args)
+    say(detail)
     return 0 if ok else 1
 
 
-def cmd_tlsa(args: list[str]) -> int:
-    c = cfg()
-    pub = subprocess.run(["openssl", "x509", "-in", live("cert.pem"), "-noout", "-pubkey"], capture_output=True, check=True).stdout
-    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pub, capture_output=True, check=True).stdout
-    print(f"_25._tcp.{c.str('INTAKE_HOSTNAME')}. 3600 IN TLSA 3 1 1 {hashlib.sha256(der).hexdigest()}")
+def cmd_keycloak_check(args):
+    cfg = C.config()
+    kc = keycloak(cfg)
+    try:
+        kc._admin_token()
+        say("service-account token: ok")
+        probe = str(uuid.uuid4())
+        user = kc.user(probe)
+        say("read users: ok (unknown id answered 404)" if user is None else "read users: unexpected user")
+        kc._jwks_keys(refresh=True)
+        say("realm signing keys (JWKS): ok")
+        # The service account should read users and nothing else: listing the
+        # realm's clients needs view-clients, which it must not have.
+        code, _ = kc._request(f"{kc.url}/admin/realms/{kc.realm}/clients?max=1",
+                              headers={"Authorization": f"Bearer {kc._admin_token()}"})
+        if code == 403:
+            say("other admin areas: refused (403), as intended")
+        else:
+            return fail(f"the service account can read clients (HTTP {code}); limit it to view-users (RUNBOOK.md)")
+    except KeycloakError as exc:
+        return fail(str(exc))
     return 0
 
 
-# ================================================================ poll
+def cmd_stepup_check(args):
+    """Verify a step-up token as assign/retire would, without using it up."""
+    cfg = C.config()
+    token = _token_from_stdin()
+    try:
+        claims = keycloak(cfg).verify_stepup(token)
+    except (KeycloakError, TokenRejected) as exc:
+        return fail(f"refused: {exc}")
+    say(json.dumps({"sub": claims["sub"], "acr": claims.get("acr"), "amr": claims.get("amr"), "typ": claims.get("typ"),
+                    "auth_age_seconds": C.now() - int(claims["auth_time"]),
+                    "expires_in_seconds": int(claims["exp"]) - C.now()}, sort_keys=True))
+    say("accepted (the token was not used up)")
+    return 0
 
 
-def cmd_poll(args: list[str]) -> int:
-    c = cfg()
-    os.makedirs(STATE, mode=0o750, exist_ok=True)
-    notified = read_json(f"{STATE}/notified.json", {})
-    repeat = c.int("ALERT_REPEAT_HOURS", 12) * 3600
-    now = int(time.time())
-    summary = {"at": now}
-    intake = edge_status(c, "intake", "pull")
-    sender = edge_status(c, "sender", "submit")
-    summary["intake"] = intake
-    summary["sender"] = sender
-    write_json(f"{STATE}/status.json", summary)
+def cmd_verify_token(args):
+    cfg = C.config()
+    import configparser
+    parser = configparser.ConfigParser()
+    parser.read_string("[t]\n" + C.read_secret(C.CLOUDFLARE_INI))
+    token = parser.get("t", "dns_cloudflare_api_token").strip()
 
-    lines, keys_now = [], set()
-    if intake is None:
-        keys_now.add("intake:unreachable")
-        lines.append(("intake:unreachable", f"[critical] {c.str('INTAKE_HOSTNAME')}: status call failed (host down, network, or gate error)"))
-    else:
-        for alert in intake.get("alerts", []):
-            if alert.get("severity") == "info":
-                continue
-            key = f"intake:{alert['key']}"
-            keys_now.add(key)
-            lines.append((key, f"[{alert['severity']}] {c.str('INTAKE_HOSTNAME')} {alert['key']}: {alert['text']}"))
-    if sender is None:
-        # out1 is the only mail path; record it for the main server's own monitoring.
-        log(f"CRITICAL: {c.str('SENDER_HOSTNAME')} status call failed; alert mail is not possible until it answers")
-        print(f"<2>mail-edge-main: {c.str('SENDER_HOSTNAME')} unreachable", file=sys.stderr)
-    due = [(k, t) for k, t in lines if k not in notified or now - notified[k] >= repeat]
-    resolved = [k for k in notified if k.startswith("intake:") and k not in keys_now]
-    if (due or resolved) and sender is not None:
-        body = "\n".join(t for _, t in due) + "\n" + "".join(f"RESOLVED: {k}\n" for k in resolved)
-        worst = "critical" if any("[critical]" in t for _, t in due) else ("warning" if due else "resolved")
-        if send_alert(c, f"[mail-edge in1] {worst}: " + ", ".join([k.split(':', 1)[1] for k, _ in due] + [f"{k.split(':', 1)[1]} resolved" for k in resolved])[:150], body):
-            for k, _ in due:
-                notified[k] = now
-            for k in resolved:
-                notified.pop(k, None)
-            write_json(f"{STATE}/notified.json", notified)
-    return 0 if intake is not None and sender is not None else 1
+    def api(path):
+        req = urllib.request.Request(f"https://api.cloudflare.com/client/v4{path}",
+                                     headers={"Authorization": f"Bearer {token}", "User-Agent": "mail-edge-main"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            return {"success": False, "errors": [{"message": f"HTTP {exc.code}"}]}
+
+    state = (api("/user/tokens/verify").get("result") or {}).get("status")
+    say(f"token status: {state or 'invalid'}")
+    if state != "active":
+        return 1
+    zone = cfg.str("PRIMARY_DOMAIN").lower()
+    found = [z for z in api(f"/zones?name={zone}").get("result") or [] if z.get("name") == zone]
+    if not found:
+        return fail(f"token cannot see zone {zone}")
+    if not api(f"/zones/{found[0]['id']}/dns_records?per_page=1").get("success"):
+        return fail(f"token cannot read DNS records of {zone}")
+    names = sorted(z.get("name") for z in api("/zones?per_page=50").get("result") or [])
+    if names != [zone]:
+        return fail(f"the token can see more zones than {zone}; scope it to {zone} only")
+    say(f"token is active and limited to zone {zone}")
+    return 0
+
+
+def cmd_cert(name):
+    def run(args):
+        cfg = C.config()
+        if name == "cert-renew":
+            if "--dry-run" in args:
+                ok, detail = CERT.certbot(cfg, dry_run=True)
+                say(f"dry run {'passed' if ok else 'FAILED'}: {detail}")
+                return 0 if ok else 1
+            return 0 if CERT.renew(cfg) else 1
+        if name == "cert-push":
+            ok, detail = CERT.push(cfg, force=True)
+            say(detail)
+            return 0 if ok else 1
+        if name == "cert-pause":
+            C.write_atomic(CERT.PAUSE_FLAG, f"{C.iso()}\n".encode())
+            say("automatic renew and push paused; resume with cert-resume")
+            return 0
+        if name == "cert-resume":
+            try:
+                os.unlink(CERT.PAUSE_FLAG)
+            except FileNotFoundError:
+                pass
+            say("automatic renew and push resumed")
+            return 0
+        say(CERT.tlsa(cfg))
+        return 0
+    return run
+
+
+def cmd_now(job):
+    def run(args):
+        C.ensure_dirs()
+        job(C.config())
+        say("done")
+        return 0
+    return run
+
+
+def cmd_alerts(args):
+    for a in active_alerts(C.ALERTS):
+        say(f"[{a['severity']}] {a['key']}: {a['text']}")
+    return 0
+
+
+def cmd_alert_clear(args):
+    if len(args) != 1:
+        return fail("usage: alert-clear KEY", 2)
+    clear_alert(args[0], base=C.ALERTS)
+    return 0
+
+
+def cmd_audit_verify(args):
+    ok, lines, detail = A.verify_audit()
+    say(f"{detail} ({lines} lines)")
+    return 0 if ok else 1
+
+
+def cmd_inbound_kids(args):
+    kids = set()
+    for root, _, files in os.walk(C.INBOUND):
+        for name in files:
+            if name.endswith(".b3mi"):
+                try:
+                    with open(os.path.join(root, name), "rb") as fh:
+                        kids.add(json.loads(fh.readline())["kid"])
+                except (OSError, ValueError, KeyError):
+                    kids.add("unreadable")
+    for kid in sorted(kids):
+        say(kid)
+    return 0
+
+
+def cmd_selftest(args):
+    """Runs without mounts: the tools and libraries the link needs are present."""
+    import shutil
+    import importlib
+    for module in ("cryptography.hazmat.primitives.asymmetric.ec", "cryptography.hazmat.primitives.asymmetric.rsa"):
+        importlib.import_module(module)
+    missing = [t for t in ("ssh", "certbot", "openssl") if shutil.which(t) is None]
+    if missing:
+        return fail("missing in the image: " + " ".join(missing))
+    probe = subprocess.run(["certbot", "plugins", "--text", "--config-dir", "/tmp/le",
+                            "--work-dir", "/tmp/le", "--logs-dir", "/tmp/le"], capture_output=True, text=True, check=False,
+                           env={**os.environ, "HOME": "/tmp"})
+    if "dns-cloudflare" not in probe.stdout:
+        return fail("certbot dns-cloudflare plugin missing in the image")
+    say("selftest ok")
+    return 0
 
 
 COMMANDS = {
-    "keys": cmd_keys, "set-token": cmd_set_token, "verify-token": cmd_verify_token,
-    "cert-renew": cmd_cert_renew, "cert-push": cmd_cert_push, "tlsa": cmd_tlsa, "poll": cmd_poll,
+    "run": cmd_run, "health": cmd_health, "selftest": cmd_selftest, "status": cmd_status, "address": cmd_address, "account": cmd_account,
+    "cohort": cmd_cohort, "outbox": cmd_outbox, "push-recipients": cmd_push_recipients, "keycloak-check": cmd_keycloak_check,
+    "verify-token": cmd_verify_token, "stepup-check": cmd_stepup_check,
+    "cert-renew": cmd_cert("cert-renew"), "cert-push": cmd_cert("cert-push"), "cert-pause": cmd_cert("cert-pause"),
+    "cert-resume": cmd_cert("cert-resume"), "tlsa": cmd_cert("tlsa"),
+    "pull-now": cmd_now(job_pull), "poll-now": cmd_now(job_poll), "sync-now": cmd_now(job_sync),
+    "logcopy-now": cmd_now(job_logcopy),
+    "alerts": cmd_alerts, "alert-clear": cmd_alert_clear, "audit-verify": cmd_audit_verify, "inbound-kids": cmd_inbound_kids,
 }
 
 
 def main() -> int:
     if os.geteuid() != 0:
-        print("mail-edge-main: run as root", file=sys.stderr)
-        return 1
+        return fail("run as root")
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     os.umask(0o077)
-    return COMMANDS[sys.argv[1]](sys.argv[2:])
+    if sys.argv[1] not in ("run", "health", "selftest"):
+        C.ensure_dirs()
+        conn = S.connect()
+        S.init(conn)
+        conn.close()
+    try:
+        return COMMANDS[sys.argv[1]](sys.argv[2:])
+    except C.SecretFileError as exc:
+        return fail(str(exc))
 
 
 if __name__ == "__main__":
