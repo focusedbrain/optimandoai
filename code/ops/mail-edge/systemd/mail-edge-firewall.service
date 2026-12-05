@@ -1,0 +1,15 @@
+[Unit]
+Description=mail-edge host firewall
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/mail-edge/bin/edge-firewall apply
+ExecReload=/usr/local/lib/mail-edge/bin/edge-firewall apply
+
+[Install]
+WantedBy=sysinit.target

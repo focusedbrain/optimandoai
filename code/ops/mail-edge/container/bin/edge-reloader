@@ -1,0 +1,126 @@
+#!/usr/bin/python3
+"""Applies data pushed through the gate to Postfix inside the container.
+
+Intake:
+  * recipients/version changed -> build the LMDB recipient map from
+    recipients/postfix-map.txt, swap it in atomically, record the version in
+    state/recipients.applied. smtpd picks up the new map on its next session.
+  * tls/current changed -> point Postfix at the new key and chain, turn
+    STARTTLS on (it stays off until the first certificate arrives), reload,
+    record the fingerprint in state/tls.applied.
+
+Runs as root inside the container, supervised by runit.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+DATA = "/var/lib/mail-edge"
+MAPS = "/etc/postfix/edge"
+ROLE_FILE = "/etc/mail-edge/role"
+
+
+def log(text: str) -> None:
+    print(f"edge-reloader: {text}", flush=True)
+
+
+def read(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def write(path: str, text: str) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def run(*args: str) -> bool:
+    res = subprocess.run(args, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        log(f"command failed: {args[0]} {args[1] if len(args) > 1 else ''} rc={res.returncode}")
+    return res.returncode == 0
+
+
+def postfix_running() -> bool:
+    return subprocess.run(["postfix", "status"], capture_output=True, check=False).returncode == 0
+
+
+def apply_recipients(state: dict) -> None:
+    version = read(f"{DATA}/recipients/version")
+    if version is None:
+        if not os.path.exists(f"{MAPS}/relay_recipients.lmdb"):
+            # No table pushed yet: accept nothing but the always-on addresses.
+            write(f"{MAPS}/relay_recipients.empty", "")
+            run("postmap", f"lmdb:{MAPS}/relay_recipients.empty")
+            os.replace(f"{MAPS}/relay_recipients.empty.lmdb", f"{MAPS}/relay_recipients.lmdb")
+        return
+    if state.get("recipients") == version and os.path.exists(f"{MAPS}/relay_recipients.lmdb"):
+        return
+    src = f"{MAPS}/relay_recipients.next"
+    with open(f"{DATA}/recipients/postfix-map.txt", encoding="utf-8") as fh_in, open(src, "w", encoding="utf-8") as fh_out:
+        fh_out.write(fh_in.read())
+    if not run("postmap", f"lmdb:{src}"):
+        return
+    os.replace(f"{src}.lmdb", f"{MAPS}/relay_recipients.lmdb")
+    state["recipients"] = version
+    write(f"{DATA}/state/recipients.applied", version)
+    log(f"recipient table applied version={version[:12]}")
+
+
+def apply_tls(state: dict) -> None:
+    facts_path = f"{DATA}/tls/current/facts.json"
+    try:
+        with open(facts_path, encoding="utf-8") as fh:
+            facts = json.load(fh)
+    except (OSError, ValueError):
+        facts = None
+    fingerprint = facts["fingerprint"] if facts else "none"
+    if state.get("tls") == fingerprint:
+        return
+    if facts:
+        ok = run(
+            "postconf", "-e",
+            f"smtpd_tls_chain_files={DATA}/tls/current/privkey.pem,{DATA}/tls/current/fullchain.pem",
+            "smtpd_tls_security_level=may",
+        )
+    else:
+        ok = run("postconf", "-e", "smtpd_tls_chain_files=", "smtpd_tls_security_level=none")
+    if not ok:
+        return
+    if postfix_running() and not run("postfix", "reload"):
+        return
+    state["tls"] = fingerprint
+    write(f"{DATA}/state/tls.applied", fingerprint)
+    log(f"tls applied fingerprint={fingerprint[:16]}")
+
+
+def main() -> int:
+    role = read(ROLE_FILE)
+    os.makedirs(MAPS, exist_ok=True)
+    state: dict = {}
+    once = "--once" in sys.argv
+    while True:
+        try:
+            if role == "intake":
+                apply_recipients(state)
+                apply_tls(state)
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive; health reports staleness
+            log(f"error {type(exc).__name__}")
+        if once:
+            return 0
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

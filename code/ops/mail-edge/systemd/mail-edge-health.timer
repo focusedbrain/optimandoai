@@ -1,0 +1,11 @@
+[Unit]
+Description=mail-edge health check (timer)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+
+[Install]
+WantedBy=timers.target

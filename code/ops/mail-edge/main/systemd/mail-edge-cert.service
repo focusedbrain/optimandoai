@@ -1,0 +1,10 @@
+[Unit]
+Description=mail-edge: renew the intake certificate and push it to intake
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mail-edge-main/bin/mail-edge-main cert-renew
+TimeoutStartSec=20min
+PrivateTmp=true

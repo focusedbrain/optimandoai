@@ -1,0 +1,129 @@
+#!/bin/bash
+# Build, verify and promote the mail-edge container image.
+#
+#   edge-image ensure     build from the installed tree if it changed, promote
+#   edge-image refresh    rebuild with current packages (weekly timer), promote
+#   edge-image rollback   switch back to the previous image
+#
+# Promotion: tag the running image "previous", the candidate "current",
+# restart, wait until healthy, run the self-test. Any failure rolls back to
+# the previous image and raises the alert "image-update".
+set -euo pipefail
+
+PREFIX=/usr/local/lib/mail-edge
+REPO=localhost/mail-edge
+STATE=/var/lib/mail-edge/state
+ALERT="$PREFIX/bin/edge-alert"
+
+log() { printf 'edge-image: %s\n' "$*"; }
+
+source_stamp() {
+    (cd "$PREFIX/container" && find . -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z \
+        | xargs -0 sha256sum | sha256sum | cut -c1-12)
+}
+
+image_id() { podman image inspect "$1" --format '{{.Id}}' 2>/dev/null || true; }
+
+build() {  # build TAG [--pull]
+    local tag="$1"; shift
+    log "building $tag"
+    if ! podman build "$@" --format oci -t "$tag" -f "$PREFIX/container/Containerfile" "$PREFIX/container" \
+            > /var/log/mail-edge-image-build.log 2>&1; then
+        tail -n 30 /var/log/mail-edge-image-build.log >&2
+        return 1
+    fi
+}
+
+verify() {  # verify TAG
+    podman run --rm --network none --name mail-edge-verify \
+        -v /etc/mail-edge:/etc/mail-edge:ro --entrypoint /opt/mail-edge/bin/edge-verify "$1"
+}
+
+wait_healthy() {
+    for _ in $(seq 1 60); do
+        if podman healthcheck run mail-edge >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 5
+    done
+    return 1
+}
+
+promote() {  # promote TAG STAMP
+    local tag="$1" stamp="$2" cur
+    cur="$(image_id "$REPO:current")"
+    if [ -n "$cur" ] && [ "$cur" = "$(image_id "$tag")" ]; then
+        log "image unchanged"
+        return 0
+    fi
+    if ! verify "$tag"; then
+        "$ALERT" raise image-update "new image failed its offline check; previous image keeps running" critical
+        return 1
+    fi
+    if [ -n "$cur" ]; then podman tag "$REPO:current" "$REPO:previous"; fi
+    podman tag "$tag" "$REPO:current"
+    systemctl restart mail-edge.service
+    if wait_healthy && "$PREFIX/bin/mail-edge" selftest --quiet; then
+        echo "$stamp" > "$STATE/image-source"
+        "$ALERT" clear image-update
+        log "promoted $tag"
+        prune
+        return 0
+    fi
+    if [ -n "$cur" ]; then
+        log "new image unhealthy or self-test failed; rolling back"
+        podman tag "$REPO:previous" "$REPO:current"
+        systemctl restart mail-edge.service
+        wait_healthy || true
+        "$ALERT" raise image-update "new image failed health or self-test; rolled back to the previous image" critical
+    else
+        "$ALERT" raise image-update "first image is not healthy; see journalctl -u mail-edge" critical
+    fi
+    return 1
+}
+
+prune() {
+    local keep_cur keep_prev ref id
+    keep_cur="$(image_id "$REPO:current")"; keep_prev="$(image_id "$REPO:previous")"
+    podman images --format '{{.Repository}}:{{.Tag}} {{.Id}}' | while read -r ref id; do
+        case "$ref" in "$REPO:"*) ;; *) continue ;; esac
+        case "$ref" in "$REPO:current"|"$REPO:previous") continue ;; esac
+        if [ "sha256:$id" != "$keep_cur" ] && [ "sha256:$id" != "$keep_prev" ] \
+           && [ "$id" != "$keep_cur" ] && [ "$id" != "$keep_prev" ]; then
+            podman rmi "$ref" >/dev/null 2>&1 || true
+        fi
+    done
+    podman image prune -f >/dev/null 2>&1 || true
+}
+
+case "${1:-}" in
+    ensure)
+        stamp="$(source_stamp)"
+        if [ -n "$(image_id "$REPO:current")" ] && [ "$(cat "$STATE/image-source" 2>/dev/null)" = "$stamp" ]; then
+            log "image current for source $stamp"
+            exit 0
+        fi
+        tag="$REPO:src-$stamp"
+        [ -n "$(image_id "$tag")" ] || build "$tag" --pull=newer
+        promote "$tag" "$stamp"
+        ;;
+    refresh)
+        stamp="$(source_stamp)"
+        tag="$REPO:refresh-$(date -u +%Y%m%d%H%M)"
+        if ! build "$tag" --pull=always --no-cache; then
+            "$ALERT" raise image-update "weekly image rebuild failed; previous image keeps running" warning
+            exit 1
+        fi
+        promote "$tag" "$stamp"
+        ;;
+    rollback)
+        [ -n "$(image_id "$REPO:previous")" ] || { log "no previous image"; exit 1; }
+        podman tag "$REPO:previous" "$REPO:current"
+        systemctl restart mail-edge.service
+        wait_healthy
+        ;;
+    *)
+        sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+        exit 2
+        ;;
+esac

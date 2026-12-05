@@ -1,0 +1,198 @@
+#!/usr/bin/python3
+"""Read and validate the mail-edge config for shell scripts.
+
+    edge-config [--file PATH] get KEY [DEFAULT]   print one value
+    edge-config [--file PATH] list KEY            one list item per line
+    edge-config [--file PATH] check ROLE          validate for intake|sender|main
+
+The shell installer never sources the config file; it asks this tool.
+Exit 0 on success, 1 with a message on stderr otherwise.
+"""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "container", "lib"))
+
+from edge_config import DEFAULT_PATH, Config, ConfigError  # noqa: E402
+
+HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+SSH_KEY = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+( [^\s\"]{1,80})?$")
+SELECTOR = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+LOCAL_PART = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+EMAIL = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
+HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+DURATION = re.compile(r"^[0-9]+[smhdw]$")
+
+COMMON = ["PRIMARY_DOMAIN", "MAIN_IPV4", "INTAKE_HOSTNAME", "INTAKE_IPV4",
+          "SENDER_HOSTNAME", "SENDER_IPV4", "ADMIN_SSH_KEY_1", "ALERT_EMAIL"]
+ROLE_KEYS = {
+    "intake": ["PULL_SSH_KEY", "RECIPIENTS_SSH_KEY", "LEARN_SSH_KEY", "CERT_SSH_KEY",
+               "PREP_PUBLIC_KEY", "PREP_KEY_ID"],
+    "sender": ["SUBMIT_SSH_KEY", "LOGDROP_SSH_KEY", "DKIM_SELECTOR",
+               "SEND_CAP_PER_HOUR", "SEND_CAP_PER_DAY"],
+    "main": ["INTAKE_SSH_HOSTKEY", "SENDER_SSH_HOSTKEY", "ACME_EMAIL"],
+}
+
+
+def check(cfg: Config, role: str) -> list[str]:
+    errors: list[str] = []
+
+    def need(key: str) -> str:
+        value = cfg.values.get(key, "")
+        if not value:
+            errors.append(f"{key} is required")
+        return value
+
+    for key in COMMON + ROLE_KEYS[role]:
+        need(key)
+    if errors:
+        return errors
+
+    for key in ("PRIMARY_DOMAIN", "INTAKE_HOSTNAME", "SENDER_HOSTNAME"):
+        if not HOSTNAME.match(cfg.str(key)):
+            errors.append(f"{key} is not a lowercase host or domain name")
+    for domain in cfg.list("ALIAS_DOMAINS"):
+        if not HOSTNAME.match(domain):
+            errors.append(f"ALIAS_DOMAINS: {domain} is not a lowercase domain name")
+    for host in ("INTAKE_HOSTNAME", "SENDER_HOSTNAME"):
+        if not cfg.str(host).endswith("." + cfg.str("PRIMARY_DOMAIN")):
+            errors.append(f"{host} must be a name under PRIMARY_DOMAIN")
+    for key in ("MAIN_IPV4", "INTAKE_IPV4", "SENDER_IPV4"):
+        try:
+            addr = ipaddress.IPv4Address(cfg.str(key))
+            if not addr.is_global:
+                errors.append(f"{key} must be a public IPv4 address")
+        except ValueError:
+            errors.append(f"{key} is not an IPv4 address")
+    for key in ("MAIN_IPV6", "INTAKE_IPV6", "SENDER_IPV6"):
+        if cfg.values.get(key):
+            try:
+                ipaddress.IPv6Address(cfg.str(key))
+            except ValueError:
+                errors.append(f"{key} is not an IPv6 address")
+    if len({cfg.str("MAIN_IPV4"), cfg.str("INTAKE_IPV4"), cfg.str("SENDER_IPV4")}) != 3:
+        errors.append("MAIN_IPV4, INTAKE_IPV4 and SENDER_IPV4 must differ")
+
+    keys = [k for k in cfg.values if re.fullmatch(r"ADMIN_SSH_KEY_[1-9]", k) and cfg.values[k]]
+    keys += [k for k in ROLE_KEYS[role] if k.endswith("_SSH_KEY") or k.endswith("_SSH_HOSTKEY")]
+    for key in keys:
+        if not SSH_KEY.match(cfg.str(key)):
+            errors.append(f"{key} is not a single OpenSSH public key line")
+    purpose_keys = [cfg.str(k).split()[1] for k in ROLE_KEYS[role] if k.endswith("_SSH_KEY")]
+    if len(set(purpose_keys)) != len(purpose_keys):
+        errors.append("every purpose key must be a different key")
+    admin = {cfg.str(k).split()[1] for k in keys if k.startswith("ADMIN_")}
+    if admin & set(purpose_keys):
+        errors.append("an admin key must not also be a purpose key")
+
+    if role == "main" and not EMAIL.match(cfg.str("ACME_EMAIL")):
+        errors.append("ACME_EMAIL is not an e-mail address")
+    if not EMAIL.match(cfg.str("ALERT_EMAIL")):
+        errors.append("ALERT_EMAIL is not an e-mail address")
+    if cfg.str("ALERT_EMAIL").lower().split("@")[1] in [cfg.str("PRIMARY_DOMAIN")] + cfg.list("ALIAS_DOMAINS"):
+        errors.append("ALERT_EMAIL must be an external address (not at our own domains)")
+    if not LOCAL_PART.match(cfg.str("ALERT_FROM_LOCALPART", "edge-alerts")):
+        errors.append("ALERT_FROM_LOCALPART is not a valid local part")
+    if cfg.values.get("TLSRPT_EMAIL") and not EMAIL.match(cfg.str("TLSRPT_EMAIL")):
+        errors.append("TLSRPT_EMAIL is not an e-mail address")
+    for key in ("INTAKE_REBOOT_TIME", "SENDER_REBOOT_TIME", "EXTRAS_TIME"):
+        if cfg.values.get(key) and not HHMM.match(cfg.str(key)):
+            errors.append(f"{key} must be HH:MM")
+    if cfg.values.get("SSH_PORT"):
+        try:
+            if not 1 <= cfg.int("SSH_PORT") <= 65535 or cfg.int("SSH_PORT") == 25:
+                errors.append("SSH_PORT out of range")
+        except ConfigError as exc:
+            errors.append(str(exc))
+
+    try:
+        for key, low, high in (
+            ("MESSAGE_SIZE_LIMIT", 1048576, 209715200), ("SPOOL_RETENTION_DAYS", 1, 90),
+            ("SPOOL_MAX_BYTES", 104857600, 1 << 42), ("SPOOL_MIN_FREE_BYTES", 104857600, 1 << 42),
+            ("FUZZY_SPAM_FLAG", 1, 99), ("CERT_WARN_DAYS", 1, 60), ("ALERT_REPEAT_HOURS", 1, 168),
+            ("MAIN_SILENCE_MINUTES", 10, 1440), ("SUBMIT_MAX_RCPTS", 1, 1000),
+            ("SCAN_MAX_RATE", 1, 500),
+        ):
+            if cfg.values.get(key) and not low <= cfg.int(key) <= high:
+                errors.append(f"{key} must be between {low} and {high}")
+        if cfg.values.get("REJECT_SCORE") and not 6 < cfg.float("REJECT_SCORE") <= 100:
+            # Above 6: the two free blocklists (3.0 each, edge_rspamd_feeds.py)
+            # together must never reach a reject.
+            errors.append("REJECT_SCORE must be above 6 and at most 100")
+        cfg.bool("EXTERNAL_CHECKS", True)
+    except ConfigError as exc:
+        errors.append(str(exc))
+
+    if role == "intake":
+        try:
+            raw = base64.b64decode(cfg.str("PREP_PUBLIC_KEY"), validate=True)
+            if len(raw) != 32 or raw == bytes(32):
+                errors.append("PREP_PUBLIC_KEY must be a 32-byte X25519 public key in base64")
+        except ValueError:
+            errors.append("PREP_PUBLIC_KEY is not base64")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", cfg.str("PREP_KEY_ID")):
+            errors.append("PREP_KEY_ID may use letters, digits, '.', '_' and '-' only")
+        for domain in cfg.list("TRUSTED_ARC_SEALERS"):
+            if not HOSTNAME.match(domain):
+                errors.append(f"TRUSTED_ARC_SEALERS: {domain} is not a lowercase domain name")
+        licensed = cfg.values.get("LICENSED_RBL_FILE", "")
+        if licensed and (not licensed.startswith("/etc/mail-edge/secrets/") or ".." in licensed):
+            errors.append("LICENSED_RBL_FILE must be a file under /etc/mail-edge/secrets/")
+    if role == "sender":
+        if not SELECTOR.match(cfg.str("DKIM_SELECTOR")):
+            errors.append("DKIM_SELECTOR may use lowercase letters, digits and '-' only")
+        try:
+            if cfg.int("SEND_CAP_PER_HOUR") < 1 or cfg.int("SEND_CAP_PER_DAY") < cfg.int("SEND_CAP_PER_HOUR"):
+                errors.append("SEND_CAP_PER_DAY must be at least SEND_CAP_PER_HOUR, both positive")
+        except ConfigError as exc:
+            errors.append(str(exc))
+        if cfg.values.get("SENDER_QUEUE_LIFETIME") and not DURATION.match(cfg.str("SENDER_QUEUE_LIFETIME")):
+            errors.append("SENDER_QUEUE_LIFETIME must look like 5d")
+    return errors
+
+
+def local_addresses() -> set[str]:
+    res = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True, check=False)
+    return {m.group(1) for m in re.finditer(r"inet6? ([0-9a-f.:]+)/", res.stdout)}
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    path = DEFAULT_PATH
+    if len(args) >= 2 and args[0] == "--file":
+        path, args = args[1], args[2:]
+    try:
+        cfg = Config.from_file(path)
+        if len(args) in (2, 3) and args[0] == "get":
+            print(cfg.str(args[1], args[2] if len(args) == 3 else None))
+            return 0
+        if len(args) == 2 and args[0] == "list":
+            for item in cfg.list(args[1]):
+                print(item)
+            return 0
+        if len(args) == 2 and args[0] == "check" and args[1] in ROLE_KEYS:
+            errors = check(cfg, args[1])
+            if args[1] in ("intake", "sender") and not errors:
+                own = cfg.str("INTAKE_IPV4" if args[1] == "intake" else "SENDER_IPV4")
+                if own not in local_addresses():
+                    errors.append(f"{own} is not configured on this host; wrong role or wrong host?")
+            for err in errors:
+                print(f"config: {err}", file=sys.stderr)
+            return 1 if errors else 0
+    except (ConfigError, OSError) as exc:
+        print(f"config: {exc}", file=sys.stderr)
+        return 1
+    print(__doc__.strip().splitlines()[2], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

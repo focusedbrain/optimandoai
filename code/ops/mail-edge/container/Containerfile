@@ -1,0 +1,90 @@
+# mail-edge image: one image for both roles (intake, sender).
+#
+#   podman build -t localhost/mail-edge:<stamp> -f Containerfile .
+#
+# rspamd comes from the official rspamd repository. Its signing key is
+# fetched at build time and must match RSPAMD_KEY_FPR exactly, otherwise the
+# build fails.
+
+FROM docker.io/library/ubuntu:24.04
+
+ARG RSPAMD_KEY_FPR=3FA347D5E599BE4595CA2576FFA232EDBF21E25E
+ARG RSPAMD_VERSION=
+ARG EDGE_UID=2650
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+
+# Fixed uids and gids, so files on the host volume keep stable owners across
+# image rebuilds. The packages reuse these accounts.
+RUN set -eu; \
+    groupadd -g "${EDGE_UID}" mailedge; \
+    useradd -r -u "${EDGE_UID}" -g mailedge -d /nonexistent -s /usr/sbin/nologin mailedge; \
+    groupadd -r -g 951 redis; \
+    useradd -r -u 951 -g redis -d /var/lib/redis -s /usr/sbin/nologin redis; \
+    groupadd -r -g 952 postfix; \
+    useradd -r -u 952 -g postfix -d /var/spool/postfix -s /usr/sbin/nologin postfix; \
+    groupadd -r -g 953 postdrop; \
+    groupadd -r -g 954 _rspamd; \
+    useradd -r -u 954 -g _rspamd -d /var/lib/rspamd -s /usr/sbin/nologin _rspamd; \
+    groupadd -r -g 955 unbound; \
+    useradd -r -u 955 -g unbound -d /var/lib/unbound -s /usr/sbin/nologin unbound
+
+RUN set -eu; \
+    apt-get update -qq; \
+    apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg >/dev/null; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL https://rspamd.com/apt-stable/gpg.key -o /tmp/rspamd.key; \
+    pubs="$(gpg --batch --show-keys --with-colons /tmp/rspamd.key | grep -c '^pub:')"; \
+    fpr="$(gpg --batch --show-keys --with-colons /tmp/rspamd.key | awk -F: '/^fpr:/ {print $10; exit}')"; \
+    if [ "$pubs" != "1" ] || [ "$fpr" != "${RSPAMD_KEY_FPR}" ]; then \
+        echo "rspamd signing key mismatch: keys=$pubs fingerprint=$fpr" >&2; exit 1; \
+    fi; \
+    gpg --batch --dearmor < /tmp/rspamd.key > /etc/apt/keyrings/rspamd.gpg; \
+    rm -f /tmp/rspamd.key; \
+    echo "deb [signed-by=/etc/apt/keyrings/rspamd.gpg] https://rspamd.com/apt-stable/ noble main" \
+        > /etc/apt/sources.list.d/rspamd.list; \
+    echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections; \
+    echo "postfix postfix/mailname string localhost" | debconf-set-selections; \
+    apt-get update -qq; \
+    apt-get install -y -qq --no-install-recommends \
+        postfix postfix-lmdb \
+        "rspamd${RSPAMD_VERSION:+=${RSPAMD_VERSION}}" \
+        unbound unbound-anchor dns-root-data \
+        redis-server redis-tools \
+        python3 python3-cryptography \
+        runit openssl zstd > /tmp/apt.log 2>&1 || { tail -40 /tmp/apt.log; exit 1; }; \
+    apt-get purge -y -qq curl gnupg >/dev/null; \
+    apt-get autoremove -y -qq >/dev/null; \
+    rm -rf /var/lib/apt/lists/* /etc/rspamd/local.d/* /etc/rspamd/override.d/*; \
+    rm -f /etc/unbound/unbound.conf.d/*; \
+    getent group postdrop | grep -q ':953:'; \
+    id -u postfix | grep -qx 952; id -u _rspamd | grep -qx 954; \
+    id -u redis | grep -qx 951; id -u unbound | grep -qx 955
+
+# Local mirror of rspamd's remote maps: empty, valid zstd files. rspamd
+# reads them through RSPAMD_MAPS_MIRROR (sv/rspamd/run).
+RUN set -eu; \
+    m=/opt/mail-edge/maps-mirror; \
+    install -d "$m/rspamd" "$m/freemail"; \
+    for f in surbl-whitelist disabled_rbls phishing_trusted_redirectors phishing_rewrite_domains \
+             phishing_rewrite_redirectors redirectors phishing_whitelist bad_dkim_signers mid \
+             mime_types equivalent_domains spf_dkim_whitelist dmarc_whitelist_new; do \
+        printf '' | zstd -q -19 -o "$m/rspamd/$f.inc.zst"; \
+    done; \
+    for f in free disposable; do printf '' | zstd -q -19 -o "$m/freemail/$f.txt.zst"; done; \
+    chmod -R a+rX "$m"
+
+COPY lib/ /opt/mail-edge/lib/
+COPY bin/ /opt/mail-edge/bin/
+COPY templates/ /opt/mail-edge/templates/
+COPY sv/ /etc/sv/
+RUN set -eu; \
+    chmod 0755 /opt/mail-edge/bin/* /etc/sv/*/run; \
+    chmod -R a+rX /opt/mail-edge; \
+    install -d -m 0755 /etc/service /etc/postfix/edge /run/mail-edge; \
+    python3 -m py_compile /opt/mail-edge/lib/*.py
+
+# Health check: defined in the Quadlet unit (HealthCmd), see systemd/.
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/opt/mail-edge/bin/edge-entrypoint"]

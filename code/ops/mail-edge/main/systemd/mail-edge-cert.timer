@@ -1,0 +1,10 @@
+[Unit]
+Description=mail-edge: intake certificate renewal (twice daily)
+
+[Timer]
+OnCalendar=*-*-* 05,17:23:00
+RandomizedDelaySec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

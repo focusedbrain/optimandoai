@@ -1,0 +1,9 @@
+[Unit]
+Description=mail-edge operator extras
+After=mail-edge.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mail-edge/bin/edge-extras
+Nice=10
+TimeoutStartSec=6h

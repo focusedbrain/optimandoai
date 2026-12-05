@@ -1,0 +1,33 @@
+# Quadlet unit: generates mail-edge.service. Installed by install.sh to
+# /etc/containers/systemd/. Same image and unit for both roles; the role is
+# read from /etc/mail-edge/role inside the container.
+[Unit]
+Description=mail-edge container
+Wants=network-online.target
+After=network-online.target mail-edge-firewall.service
+Requires=mail-edge-firewall.service
+
+[Container]
+Image=localhost/mail-edge:current
+ContainerName=mail-edge
+Network=host
+Volume=/etc/mail-edge:/etc/mail-edge:ro
+Volume=/var/lib/mail-edge:/var/lib/mail-edge
+Volume=/var/lib/mail-edge-postfix:/var/spool/postfix
+NoNewPrivileges=true
+LogDriver=journald
+HealthCmd=/opt/mail-edge/bin/container-health
+HealthInterval=60s
+HealthTimeout=20s
+HealthRetries=3
+HealthStartPeriod=180s
+HealthOnFailure=kill
+StopTimeout=60
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

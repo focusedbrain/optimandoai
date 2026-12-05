@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+"""Container health check (podman HEALTHCHECK).
+
+Exits 0 when every service of the role answers on loopback, 1 otherwise.
+Checks do not depend on the internet, so an upstream outage never marks
+the container unhealthy.
+"""
+
+from __future__ import annotations
+
+import http.client
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+sys.path.insert(0, "/opt/mail-edge/lib")
+
+from edge_config import Config  # noqa: E402
+
+
+def postfix() -> bool:
+    return subprocess.run(["postfix", "status"], capture_output=True, check=False).returncode == 0
+
+
+def rspamd(port: int) -> bool:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/ping")
+        resp = conn.getresponse()
+        return resp.status == 200 and resp.read().strip() == b"pong"
+    finally:
+        conn.close()
+
+
+def unbound() -> bool:
+    # Query "localhost. A": answered locally by unbound's default local zone.
+    query = struct.pack(">HHHHHH", 0x4D45, 0x0100, 1, 0, 0, 0)
+    query += b"\x09localhost\x00" + struct.pack(">HH", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.sendto(query, ("127.0.0.1", 53))
+        reply, _ = sock.recvfrom(512)
+    return reply[:2] == query[:2] and (reply[3] & 0x0F) == 0
+
+
+def banner(port: int, expect: bytes) -> bool:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        ok = sock.recv(512).startswith(expect)
+        sock.sendall(b"QUIT\r\n")
+        return ok
+
+
+def redis(port: int) -> bool:
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+        sock.sendall(b"PING\r\n")
+        return sock.recv(64).startswith(b"+PONG")
+
+
+def tcp(port: int) -> bool:
+    with socket.create_connection(("127.0.0.1", port), timeout=3):
+        return True
+
+
+def main() -> int:
+    role = open("/etc/mail-edge/role", encoding="utf-8").read().strip()
+    cfg = Config.from_file("/etc/mail-edge/mail-edge.env")
+    checks = {
+        "postfix": postfix,
+        "unbound": unbound,
+        "rspamd": lambda: rspamd(cfg.int("RSPAMD_SCAN_PORT", 11333)),
+    }
+    if role == "intake":
+        checks["edge-intake"] = lambda: banner(cfg.int("INTAKE_PROXY_PORT", 10025), b"220 ")
+        checks["redis"] = lambda: redis(cfg.int("REDIS_PORT", 6379))
+        checks["smtpd"] = lambda: banner(25, b"220 ")
+    else:
+        checks["milter"] = lambda: tcp(cfg.int("RSPAMD_MILTER_PORT", 11332))
+        checks["inject"] = lambda: banner(cfg.int("SENDER_INJECT_PORT", 10587), b"220 ")
+    failed = []
+    for name, check in checks.items():
+        try:
+            if not check():
+                failed.append(name)
+        except (OSError, http.client.HTTPException, ValueError):
+            failed.append(name)
+    if failed:
+        print("unhealthy: " + " ".join(failed))
+        return 1
+    print("healthy")
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    sys.exit(main())
