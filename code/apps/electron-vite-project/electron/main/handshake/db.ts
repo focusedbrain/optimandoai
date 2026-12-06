@@ -12,6 +12,7 @@
  */
 
 import { deleteHandshakeKeys, ensureHybridKeyStoreSchema } from './hybridKeyStore'
+import { ensurePeerKeyPinSchema } from './peerKeyPins'
 import { parsePolicyToMode, serializePolicyForDb, type AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
 import type {
   HandshakeRecord,
@@ -1750,6 +1751,8 @@ export function migrateHandshakeTables(db: any, options?: { freezeAtVersion?: nu
   // Hybrid key sets (sig_seeds, kem_seeds): added on every open so both handles get them,
   // including the frozen ledger, which is the active pipeline DB while the vault is locked.
   ensureHybridKeyStoreSchema(db)
+  // Handshake v4 key pins on the handshakes row (same reason).
+  ensurePeerKeyPinSchema(db)
 
   // Phase 5 (H1 hygiene) [IX.19.1]: audit_log is frozen for mutation — INSERT
   // stays open (it remains the operational audit sink) but existing rows are

@@ -23,6 +23,7 @@ import {
   encodeSignerPublicKeys,
   generateKemSeeds,
   generateSignerSeeds,
+  hybridSignBody,
   kemDecapsulate,
   kemKid,
   kemPublicKeys,
@@ -193,6 +194,20 @@ export function signObjectForHandshake<T extends Record<string, unknown>>(
   obj: T,
 ): T & { sig_suite: string; sig_kid: string; sig: HybridSignatureJson } {
   return signObject(type, version, obj, loadSignerSeeds(db, handshakeId))
+}
+
+/**
+ * Sign a prepared body (it already carries sig_suite and this side's sig_kid) and return only the
+ * `sig` member. Used for the handshake core v4, whose signature sits outside the core.
+ */
+export function signBodyForHandshake(
+  db: any,
+  handshakeId: string,
+  type: string,
+  version: number,
+  body: Record<string, unknown>,
+): HybridSignatureJson {
+  return hybridSignBody(type, version, body, loadSignerSeeds(db, handshakeId))
 }
 
 /** Decapsulate a WR-KEM/1 block addressed to this side's KEM set of `handshakeId`. */
