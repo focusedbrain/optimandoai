@@ -4,20 +4,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 vi.mock('../../../handshake/handshakeRpc', () => ({
-  sendBeapViaP2P: vi.fn(),
+  composeAndSendBeap: vi.fn(),
 }))
 
-import { sendBeapViaP2P } from '../../../handshake/handshakeRpc'
-import { executeP2PAction } from '../BeapPackageBuilder'
-import type { BeapPackage, BeapPackageConfig } from '../BeapPackageBuilder'
+import { composeAndSendBeap } from '../../../handshake/handshakeRpc'
+import { executeDeliveryAction } from '../BeapPackageBuilder'
+import type { BeapPackageConfig } from '../BeapPackageBuilder'
 
-describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
+/** Step 9: p2p sends go through main `beap.composeAndSend`; the UI result mapping is unchanged. */
+describe('executeDeliveryAction p2p — compose result mapping', () => {
   beforeEach(() => {
-    vi.mocked(sendBeapViaP2P).mockReset()
+    vi.mocked(composeAndSendBeap).mockReset()
   })
 
   it('passes p2pOutboundDebug on DeliveryResult when RPC returns outbound_debug', async () => {
-    vi.mocked(sendBeapViaP2P).mockResolvedValue({
+    vi.mocked(composeAndSendBeap).mockResolvedValue({
       success: false,
       error: 'HTTP 400 — {"error":"Bad request"}',
       queued: false,
@@ -49,7 +50,6 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       },
     })
 
-    const pkg = { header: {}, metadata: {}, envelope: {} } as unknown as BeapPackage
     const config = {
       recipientMode: 'private' as const,
       deliveryMethod: 'p2p' as const,
@@ -73,7 +73,7 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       attachments: [],
     } satisfies BeapPackageConfig
 
-    const r = await executeP2PAction(pkg, config)
+    const r = await executeDeliveryAction(config)
     expect(r.success).toBe(false)
     expect(r.code).toBe('REQUEST_INVALID')
     expect(r.queued).toBe(false)
@@ -82,14 +82,13 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
   })
 
   it('BACKOFF_WAIT does not imply retry countdown text for REQUEST_INVALID', async () => {
-    vi.mocked(sendBeapViaP2P).mockResolvedValue({
+    vi.mocked(composeAndSendBeap).mockResolvedValue({
       success: false,
       error: 'bad',
       code: 'REQUEST_INVALID',
       queued: false,
       http_status: 400,
     })
-    const pkg = { header: {}, metadata: {}, envelope: {} } as unknown as BeapPackage
     const config = {
       recipientMode: 'private' as const,
       deliveryMethod: 'p2p' as const,
@@ -112,13 +111,13 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       messageBody: 'hi',
       attachments: [],
     } satisfies BeapPackageConfig
-    const r = await executeP2PAction(pkg, config)
+    const r = await executeDeliveryAction(config)
     expect(r.message?.includes('Retry available')).toBe(false)
     expect(r.p2pCooldownUntilMs).toBeUndefined()
   })
 
   it('HTTP 202 queued: success, not failure, with offline message', async () => {
-    vi.mocked(sendBeapViaP2P).mockResolvedValue({
+    vi.mocked(composeAndSendBeap).mockResolvedValue({
       success: true,
       delivered: false,
       relayTransportAccepted: true,
@@ -126,7 +125,6 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       code: 'QUEUED_RECIPIENT_OFFLINE',
       coordinationRelayDelivery: 'queued_recipient_offline',
     })
-    const pkg = { header: {}, metadata: {}, envelope: {} } as unknown as BeapPackage
     const config = {
       recipientMode: 'private' as const,
       deliveryMethod: 'p2p' as const,
@@ -150,7 +148,7 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       attachments: [],
     } satisfies BeapPackageConfig
 
-    const r = await executeP2PAction(pkg, config)
+    const r = await executeDeliveryAction(config)
     expect(r.success).toBe(true)
     expect(r.delivered).toBe(false)
     expect(r.queued).toBe(true)
@@ -160,13 +158,12 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
   })
 
   it('sets p2pRelayAcceptedPendingIngest when relay succeeds without recipient ingest confirmation', async () => {
-    vi.mocked(sendBeapViaP2P).mockResolvedValue({
+    vi.mocked(composeAndSendBeap).mockResolvedValue({
       success: true,
       delivered: true,
       coordinationRelayDelivery: 'pushed_live',
       recipient_ingest_confirmed: false,
     })
-    const pkg = { header: {}, metadata: {}, envelope: {} } as unknown as BeapPackage
     const config = {
       recipientMode: 'private' as const,
       deliveryMethod: 'p2p' as const,
@@ -190,7 +187,7 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       attachments: [],
     } satisfies BeapPackageConfig
 
-    const r = await executeP2PAction(pkg, config)
+    const r = await executeDeliveryAction(config)
     expect(r.success).toBe(true)
     expect(r.message).toBe('Message sent')
     expect(r.delivered).toBe(true)
@@ -200,13 +197,12 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
   })
 
   it('sets recipientIngestConfirmed when Electron reports recipient_ingest_confirmed', async () => {
-    vi.mocked(sendBeapViaP2P).mockResolvedValue({
+    vi.mocked(composeAndSendBeap).mockResolvedValue({
       success: true,
       delivered: true,
       coordinationRelayDelivery: 'pushed_live',
       recipient_ingest_confirmed: true,
     })
-    const pkg = { header: {}, metadata: {}, envelope: {} } as unknown as BeapPackage
     const config = {
       recipientMode: 'private' as const,
       deliveryMethod: 'p2p' as const,
@@ -230,7 +226,7 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       attachments: [],
     } satisfies BeapPackageConfig
 
-    const r = await executeP2PAction(pkg, config)
+    const r = await executeDeliveryAction(config)
     expect(r.success).toBe(true)
     expect(r.message).toBe('Message sent')
     expect(r.delivered).toBe(true)
@@ -239,12 +235,11 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
   })
 
   it('includes clientSendFailureDebug when transport fails without outbound_debug', async () => {
-    vi.mocked(sendBeapViaP2P).mockResolvedValue({
+    vi.mocked(composeAndSendBeap).mockResolvedValue({
       success: false,
       error: 'network down',
       queued: false,
     })
-    const pkg = { header: {}, metadata: {}, envelope: {} } as unknown as BeapPackage
     const config = {
       recipientMode: 'private' as const,
       deliveryMethod: 'p2p' as const,
@@ -267,12 +262,82 @@ describe('executeP2PAction — REQUEST_INVALID + outbound_debug', () => {
       messageBody: 'hi',
       attachments: [],
     } satisfies BeapPackageConfig
-    const r = await executeP2PAction(pkg, config)
+    const r = await executeDeliveryAction(config)
     expect(r.success).toBe(false)
     expect(r.clientSendFailureDebug?.kind).toBe('client_send_failure')
     expect(r.clientSendFailureDebug?.phase).toBe('p2p_transport')
   })
 
-  // Oversize (>100MB) path is covered by P2P_PACKAGE_JSON_MAX_BYTES in BeapPackageBuilder;
-  // a unit test would require allocating >100MB of string memory (skipped for CI).
+  it('sends content only: qBEAP params for the handshake, no keys and no package', async () => {
+    vi.mocked(composeAndSendBeap).mockResolvedValue({ success: true, delivered: true, recipient_ingest_confirmed: true })
+    const config = {
+      recipientMode: 'private' as const,
+      deliveryMethod: 'p2p' as const,
+      selectedRecipient: {
+        handshake_id: 'hs-1',
+        p2pEndpoint: 'https://peer.example/beap',
+        counterparty_email: 'a@b.com',
+        counterparty_user_id: 'u',
+        sharing_mode: 'reciprocal' as const,
+        receiver_fingerprint_short: 'x',
+        receiver_fingerprint_full: 'y',
+        receiver_display_name: 'R',
+        receiver_organization: 'Org',
+        receiver_email_list: ['a@b.com'],
+      },
+      senderFingerprint: 's',
+      senderFingerprintShort: 'ss',
+      emailTo: '',
+      subject: 'Subj',
+      messageBody: 'transport text',
+      encryptedMessage: 'private text',
+      attachments: [],
+      originalFiles: [{ attachmentId: 'a1', filename: 'f.pdf', mime: 'application/pdf', base64: 'AQID' }],
+      inboxResponsePathMetadata: { sandbox_clone: true },
+    } satisfies BeapPackageConfig
+    const r = await executeDeliveryAction(config)
+    expect(r.success).toBe(true)
+    const params = vi.mocked(composeAndSendBeap).mock.calls[0][0] as any
+    expect(params.encoding).toBe('qBEAP')
+    expect(params.handshakeId).toBe('hs-1')
+    expect(params.delivery).toEqual({ method: 'p2p' })
+    expect(params.purpose).toBe('sandbox_clone')
+    expect(params.content.body).toBe('private text')
+    expect(params.content.transport_plaintext).toBe('transport text')
+    expect(params.content.receiver).toEqual({ display_name: 'R', organization: 'Org' })
+    expect(params.content.artefacts[0]).toMatchObject({ index: 0, class: 'original', attachmentId: 'a1', filename: 'f.pdf' })
+    expect(params.attachments).toEqual([{ class: 'original', mime: 'application/pdf', data_b64: 'AQID' }])
+    expect(params.inner.inbox_response_path).toEqual({ sandbox_clone: true })
+    expect(JSON.stringify(params)).not.toMatch(/x25519|mlkem|publicKey|privateKey|signature/i)
+  })
+
+  it('a compose refusal from main (keys missing) is terminal, not queued for retry', async () => {
+    vi.mocked(composeAndSendBeap).mockResolvedValue({ success: false, code: 'HANDSHAKE_KEYS_MISSING', error: 'no keys' } as any)
+    const r = await executeDeliveryAction({
+      recipientMode: 'private',
+      deliveryMethod: 'p2p',
+      selectedRecipient: { handshake_id: 'hs-1', receiver_email_list: ['a@b.com'] } as any,
+      senderFingerprint: 's',
+      senderFingerprintShort: 'ss',
+      messageBody: 'hi',
+    })
+    expect(r.success).toBe(false)
+    expect(r.code).toBe('HANDSHAKE_KEYS_MISSING')
+    expect(r.queued).toBe(false)
+  })
+
+  it('public packages without a handshake are refused before main is called', async () => {
+    const r = await executeDeliveryAction({
+      recipientMode: 'public',
+      deliveryMethod: 'email',
+      selectedRecipient: null,
+      emailTo: 'x@y.z',
+      senderFingerprint: 's',
+      senderFingerprintShort: 'ss',
+      messageBody: 'hello world',
+    })
+    expect(r.success).toBe(false)
+    expect(r.code).toBe('PBEAP_SIGNER_UNAVAILABLE')
+    expect(composeAndSendBeap).not.toHaveBeenCalled()
+  })
 })

@@ -1,9 +1,10 @@
 /**
- * handshake.sendBeapViaP2P — sandbox outbound lockdown at the IPC layer (P1).
+ * beap.composeAndSend — sandbox outbound lockdown at the IPC layer (P1).
  *
  * Even with a fully-valid forged direct call (correct sendSource, ACTIVE
  * handshake, db present), a sandbox-role node must REFUSE to send a BEAP
  * message package — defense-in-depth independent of the queue choke point.
+ * The raw `handshake.sendBeapViaP2P` (caller-built package) no longer exists (step 9).
  * Host nodes are unaffected (the guard only fires when effective-sandbox).
  */
 
@@ -53,13 +54,15 @@ function activeHandshake(handshakeId: string): HandshakeRecord {
   } as HandshakeRecord
 }
 
-const packageJson = JSON.stringify({
-  header: { receiver_binding: { handshake_id: 'hs-1' }, crypto: {} },
-  metadata: {},
-  payloadEnc: 'ciphertext',
+const composeParams = (handshakeId: string) => ({
+  encoding: 'qBEAP',
+  handshakeId,
+  content: { subject: 's', body: 'b' },
+  delivery: { method: 'p2p' },
+  sendSource: USER_PACKAGE_BUILDER_SEND_SOURCE,
 })
 
-describe('handshake.sendBeapViaP2P — sandbox lockdown', () => {
+describe('beap.composeAndSend — sandbox lockdown', () => {
   let db: ReturnType<typeof createHandshakeTestDb>
 
   beforeEach(() => {
@@ -73,11 +76,7 @@ describe('handshake.sendBeapViaP2P — sandbox lockdown', () => {
   test('SANDBOX refuses a forged-valid BEAP send with SANDBOX_DATA_EGRESS_FORBIDDEN', async () => {
     isEffectiveSandbox.mockReturnValue(true)
     insertHandshakeRecord(db, activeHandshake('hs-1'))
-    const r = await handleHandshakeRPC(
-      'handshake.sendBeapViaP2P',
-      { handshakeId: 'hs-1', packageJson, sendSource: USER_PACKAGE_BUILDER_SEND_SOURCE },
-      db,
-    )
+    const r = await handleHandshakeRPC('beap.composeAndSend', composeParams('hs-1'), db)
     expect(r.success).toBe(false)
     expect(r.code).toBe(SANDBOX_DATA_EGRESS_FORBIDDEN)
   })
@@ -85,12 +84,17 @@ describe('handshake.sendBeapViaP2P — sandbox lockdown', () => {
   test('HOST node is not refused by the sandbox guard (fails later, not on egress policy)', async () => {
     isEffectiveSandbox.mockReturnValue(false)
     insertHandshakeRecord(db, activeHandshake('hs-2'))
-    const r = await handleHandshakeRPC(
-      'handshake.sendBeapViaP2P',
-      { handshakeId: 'hs-2', packageJson: JSON.stringify({ header: { receiver_binding: { handshake_id: 'hs-2' } }, payloadEnc: 'x' }), sendSource: USER_PACKAGE_BUILDER_SEND_SOURCE },
-      db,
-    )
+    const r = await handleHandshakeRPC('beap.composeAndSend', composeParams('hs-2'), db)
     // Whatever the downstream outcome, it must NOT be the sandbox egress refusal.
     expect(r.code).not.toBe(SANDBOX_DATA_EGRESS_FORBIDDEN)
+  })
+})
+
+describe('raw caller-built package send is gone', () => {
+  test('handshake.sendBeapViaP2P is not a handshake RPC any more', async () => {
+    const db = createHandshakeTestDb()
+    const r = await handleHandshakeRPC('handshake.sendBeapViaP2P', { handshakeId: 'hs-x', packageJson: '{}', sendSource: USER_PACKAGE_BUILDER_SEND_SOURCE }, db).catch((e: Error) => ({ error: e.message }))
+    expect(JSON.stringify(r)).not.toMatch(/"success":true/)
+    expect(JSON.stringify(r)).toMatch(/unknown|not supported|Unknown/i)
   })
 })

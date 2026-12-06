@@ -133,9 +133,7 @@ export {
   canBuildPackage,
   buildPackage,
   executeDeliveryAction,
-  executeEmailAction,
-  executeMessengerAction,
-  executeDownloadAction,
+  sendPlainEmail,
   BeapCanonViolationError,
   // Classification engine
   heuristicClassify,

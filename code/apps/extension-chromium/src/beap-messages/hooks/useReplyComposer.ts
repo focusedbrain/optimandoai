@@ -40,7 +40,7 @@ import { projectContent } from '../services/beapClassificationEngine'
 import { runStage61Gate, DEFAULT_CAPABILITY_POLICY } from '../services/processingEventGate'
 import type { ReceiverCapabilityPolicy, GateContext } from '../services/processingEventGate'
 import type { DecryptedCapsulePayload } from '../services/beapDecrypt'
-import { buildPackage, executeEmailAction } from '../services'
+import { executeDeliveryAction, sendPlainEmail } from '../services'
 import type { BeapPackageConfig, DeliveryResult } from '../services'
 import { buildSessionImportArtefact, type BuildArtefactInput } from '../../beap-builder/buildSessionImportArtefact'
 import { getHandshake } from '../../handshake/handshakeRpc'
@@ -521,19 +521,10 @@ export function useReplyComposer(
             : {}),
         }
 
-        // buildPackage validates config internally
-        const buildResult = await buildPackage(packageConfig)
-        if (!buildResult.success || !buildResult.package) {
-          const bm = buildResult.error ?? 'BEAP package build failed.'
-          console.error('[BEAP-SEND] Delivery failed — full debug:', JSON.stringify({ message: bm, phase: 'package_build' }))
-          throw new Error(bm)
-        }
-
-        // Deliver. packageConfig.deliveryMethod is always 'email' for BEAP replies
-        // (the qBEAP/pBEAP capsule is transported as an email payload) — same call
-        // the email reply path below and the single-compose path (executeDeliveryAction's
-        // 'email' branch) use. The draft may only be marked 'sent' once this succeeds.
-        const beapEmailResult = await executeEmailAction(buildResult.package, packageConfig)
+        // Deliver. packageConfig.deliveryMethod is always 'email' for BEAP replies (the package
+        // travels as an email attachment). Desktop main builds, seals and signs it
+        // (beap.composeAndSend). The draft may only be marked 'sent' once this succeeds.
+        const beapEmailResult = await executeDeliveryAction(packageConfig)
         if (!beapEmailResult.success) {
           console.error(
             '[BEAP-SEND] Delivery failed — full debug:',
@@ -569,30 +560,10 @@ export function useReplyComposer(
         const fullBody = labelledContent + EMAIL_SIGNATURE
         const subject  = deriveReplySubject(message)
 
-        // Build a minimal package config for email delivery
-        const packageConfig: BeapPackageConfig = {
-          recipientMode: 'public',
-          selectedRecipient: null,
-          deliveryMethod: 'email',
-          emailTo: message.senderEmail,
-          subject,
-          messageBody: fullBody,
-          // Attachments from the composer are File objects; CapsuleAttachment intake is a separate pipeline.
-          attachments: [],
-          senderFingerprint: config.senderFingerprint ?? '',
-          senderFingerprintShort: config.senderFingerprintShort ?? '',
-          // Art. 50 Layer A: embed provenance when AI-assisted.
-          ...(shouldApplyMachineMarking(draftProvenance) ? { contentProvenance: draftProvenance! } : {}),
-        }
-
-        const buildResult = await buildPackage(packageConfig)
-        if (!buildResult.success || !buildResult.package) {
-          const em = buildResult.error ?? 'Email package build failed.'
-          console.error('[BEAP-SEND] Delivery failed — full debug:', JSON.stringify({ message: em, phase: 'package_build' }))
-          throw new Error(em)
-        }
-
-        const emailResult = await executeEmailAction(buildResult.package, packageConfig)
+        // Plain email reply: no BEAP package (an unsigned public package is no longer built; public
+        // packages need a handshake signer until publisher keys arrive). The visible AI label above
+        // stays in the body.
+        const emailResult = await sendPlainEmail({ to: message.senderEmail, subject, body: fullBody })
         if (!emailResult.success) {
           console.error(
             '[BEAP-SEND] Delivery failed — full debug:',

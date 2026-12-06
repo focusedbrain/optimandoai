@@ -29,11 +29,10 @@ export {
   isPostQuantumAvailable,
   isPostQuantumAvailableAsync,
   
-  // Delivery Actions
-  executeEmailAction,
-  executeMessengerAction,
-  executeDownloadAction,
-  executeDeliveryAction
+  // Delivery (desktop main composes: beap.composeAndSend)
+  executeDeliveryAction,
+  prepareComposeParams,
+  sendPlainEmail,
 } from './BeapPackageBuilder'
 
 // Inner/Outer Envelope (A.3.055 Stage 4)

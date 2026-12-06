@@ -264,22 +264,11 @@ export async function ackPendingPlainEmail(id: number): Promise<void> {
   if (typeof fn === 'function') await fn(id)
 }
 
-/** P2P send — delegates to main `handshake.sendBeapViaP2P` (used by BeapPackageBuilder.executeP2PAction). */
-export async function sendBeapViaP2P(
-  handshakeId: string,
-  packageJson: string,
-  options?: { _beapMsgId?: string },
-): Promise<{
-  success: boolean
-  error?: string
-  delivered?: boolean
-  queued?: boolean
-  code?: string
-  [key: string]: unknown
-}> {
-  const fn = (window.handshakeView as any)?.sendBeapViaP2P
-  if (typeof fn === 'function') return fn(handshakeId, packageJson, options?._beapMsgId)
-  throw new Error('sendBeapViaP2P not available (handshakeView bridge missing)')
+/** Step 9: main builds, seals, signs and delivers a BEAP v3 package (`beap.composeAndSend`). */
+export async function composeAndSendBeap(params: Record<string, unknown>): Promise<Record<string, unknown> & { success: boolean }> {
+  const fn = (window.handshakeView as any)?.composeAndSend
+  if (typeof fn === 'function') return fn(params)
+  throw new Error('composeAndSend not available (handshakeView bridge missing)')
 }
 
 /** Preflight for P2P send — aligns with main `handshake.checkSendReady`. */

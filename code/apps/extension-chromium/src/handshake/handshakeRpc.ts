@@ -70,7 +70,7 @@ async function sendHandshakeRpc<T = unknown>(
           return
         }
         // Handshake / vault RPCs use `{ success: boolean, error?: string }` for business failures.
-        // Do not reject when `success` is false — callers such as `sendBeapViaP2P` need the full
+        // Do not reject when `success` is false — callers such as `composeAndSendBeap` need the full
         // structured payload (BACKOFF_WAIT, outbound_debug, etc.).
         if (typeof (response as { success?: unknown }).success === 'boolean') {
           resolve(response as T)
@@ -600,7 +600,7 @@ export type OutboundRequestDebugSnapshot = {
   relay_validator_contract_matches?: boolean
 }
 
-/** Matches Electron `handshake.sendBeapViaP2P` response (additive fields). */
+/** P2P outcome fields of Electron `beap.composeAndSend` (queue/relay/ack; additive fields). */
 export type SendBeapViaP2PResult = {
   success: boolean
   /**
@@ -668,22 +668,24 @@ export type SendBeapViaP2PResult = {
   recipient_ingest_confirmed?: boolean
 }
 
-export async function sendBeapViaP2P(
-  handshakeId: string,
-  packageJson: string,
-  options?: { _beapMsgId?: string },
-): Promise<SendBeapViaP2PResult> {
-  return sendHandshakeRpc<SendBeapViaP2PResult>('handshake.sendBeapViaP2P', {
-    handshakeId,
-    packageJson,
-    sendSource: 'user_package_builder',
-    ...(options?._beapMsgId ? { _beapMsgId: options._beapMsgId } : {}),
-  })
+/**
+ * Step 9: desktop main builds, seals, signs and delivers a BEAP v3 package from content
+ * (`beap.composeAndSend`). In the desktop renderer this goes through the preload bridge; in the
+ * extension through the background WebSocket. The p2p path waits for relay and ingest ack.
+ */
+export async function composeAndSendBeap(params: Record<string, unknown>): Promise<Record<string, unknown> & { success: boolean }> {
+  const hv = typeof window !== 'undefined' ? (window as any).handshakeView : undefined
+  if (hv && typeof hv.composeAndSend === 'function') return hv.composeAndSend(params)
+  return sendHandshakeRpc<Record<string, unknown> & { success: boolean }>(
+    'beap.composeAndSend',
+    { ...params, sendSource: 'user_package_builder' },
+    60_000,
+  )
 }
 
 /**
  * Lightweight pre-check before building a BEAP package for P2P send.
- * Aligns with handshake.sendBeapViaP2P gates (active + P2P endpoint) without building ciphertext.
+ * Aligns with beap.composeAndSend gates (active + P2P endpoint) without building anything.
  */
 export async function checkHandshakeSendReady(
   handshakeId: string,

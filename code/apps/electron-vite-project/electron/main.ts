@@ -3509,26 +3509,6 @@ app.whenReady().then(async () => {
       }
     })
 
-    ipcMain.handle(
-      'handshake:sendBeapViaP2P',
-      async (_e, payload: { handshakeId: string; packageJson: string; sendSource?: string; _beapMsgId?: string }) => {
-      const ipcMsg =
-        typeof payload?._beapMsgId === 'string' && payload._beapMsgId.trim().length > 0
-          ? payload._beapMsgId.trim()
-          : 'none'
-      console.log(
-        `[pid=${process.pid}] [BEAP_MSG_MAIN] ipc_entry channel=handshake:sendBeapViaP2P messageId=${ipcMsg}`,
-      )
-      try {
-        const db = await getLedgerDbOrOpen()
-        if (!db) return { success: false, error: 'Database unavailable' }
-        return await handleHandshakeRPC('handshake.sendBeapViaP2P', payload, db)
-      } catch (err: any) {
-        console.error('[MAIN] handshake:sendBeapViaP2P error:', err?.message)
-        return { success: false, error: err?.message ?? 'Send failed' }
-      }
-    })
-
     /** Step 9: main builds, seals, signs and delivers a BEAP v3 package (renderer sends content only). */
     ipcMain.handle('beap:composeAndSend', async (_e, payload: unknown) => {
       try {
@@ -3619,45 +3599,6 @@ app.whenReady().then(async () => {
      */
     ipcMain.handle('crypto:getPqHeaders', async () => {
       return { 'X-Launch-Secret': launchSecretHex() }
-    })
-
-    /** Relay-only: forward pre-built package JSON to P2P pipeline (build happens in renderer via BeapPackageBuilder). */
-    ipcMain.handle('beap:sendCapsuleReply', async (_e, payload: unknown) => {
-      try {
-        if (!payload || typeof payload !== 'object') {
-          return { success: false, error: 'Invalid payload' }
-        }
-        const p = payload as Record<string, unknown>
-        if (typeof p.handshakeId === 'string' && typeof p.packageJson === 'string' && p.packageJson.length > 0) {
-          const db = await getLedgerDbOrOpen()
-          if (!db) return { success: false, error: 'Database unavailable' }
-          // Sandbox outbound lockdown (defense-in-depth): a sandbox-role node may
-          // not forward a human-composed BEAP package to the P2P pipeline.
-          if (isEffectiveSandboxNode(db)) {
-            const egress = assertSandboxDataEgressAllowed({ operation: 'beap_reply' })
-            if (!egress.ok) {
-              return { success: false, queued: false, error: egress.message, code: egress.code }
-            }
-          }
-          return await handleHandshakeRPC(
-            'handshake.sendBeapViaP2P',
-            {
-              handshakeId: p.handshakeId,
-              packageJson: p.packageJson,
-              sendSource: 'user_package_builder',
-              ...(typeof p._beapMsgId === 'string' && p._beapMsgId ? { _beapMsgId: p._beapMsgId } : {}),
-            },
-            db,
-          )
-        }
-        return {
-          success: false,
-          error:
-            'Use â€œSend BEAP Replyâ€ in the inbox panel to build and send from draft fields, or pass { handshakeId, packageJson } after building in the renderer.',
-        }
-      } catch (err: any) {
-        return { success: false, error: err?.message ?? 'Send failed' }
-      }
     })
 
     ipcMain.handle('handshake:submitCapsule', async (_e, jsonString: string) => {
@@ -5498,7 +5439,7 @@ app.whenReady().then(async () => {
       }
     })
 
-    console.log('[MAIN] IPC handlers registered: handshake:list/sendBeapViaP2P/checkSendReady/submitCapsule/importCapsule/accept/decline/contextBlockCount/queryContextBlocks/chatWithContext/initiate/buildForDownload/downloadCapsule, beap:sendCapsuleReply, p2p:getHealth, p2p:getQueueStatus, relay:*')
+    console.log('[MAIN] IPC handlers registered: handshake:list/checkSendReady/submitCapsule/importCapsule/accept/decline/contextBlockCount/queryContextBlocks/chatWithContext/initiate/buildForDownload/downloadCapsule, beap:sendCapsuleReply, p2p:getHealth, p2p:getQueueStatus, relay:*')
 
     // Get current auth status with tier and user info
     ipcMain.handle('auth:status', async () => {

@@ -861,44 +861,6 @@ contextBridge.exposeInMainWorld('handshakeView', {
     }
     return ipcRenderer.invoke('handshake:importBeapMessage', packageJson)
   },
-  sendBeapViaP2P: (handshakeId: unknown, packageJson: unknown, beapMsgId?: unknown) => {
-    const id = assertString(handshakeId, 'handshakeId')
-    const P2P_MAX = 100 * 1024 * 1024
-    let json: string
-    if (typeof packageJson === 'string') {
-      json = packageJson
-    } else if (packageJson !== null && typeof packageJson === 'object') {
-      try {
-        const s = JSON.stringify(packageJson)
-        if (typeof s !== 'string') {
-          throw new Error('packageJson: object did not serialize to a string')
-        }
-        json = s
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        throw new Error(`packageJson: failed to serialize (${msg})`)
-      }
-    } else {
-      throw new Error(
-        `packageJson: expected string or serializable object, got ${packageJson === null ? 'null' : typeof packageJson}`,
-      )
-    }
-    if (json.length === 0) {
-      throw new Error('packageJson: empty string')
-    }
-    if (json.length > P2P_MAX) {
-      throw new Error(`packageJson: exceeds ${P2P_MAX} bytes (got ${json.length})`)
-    }
-    const msgId = typeof beapMsgId === 'string' && beapMsgId.length > 0 ? beapMsgId : undefined
-    const msgLog = msgId ?? 'none'
-    console.log(`[BEAP_MSG_IPC] invoke channel=handshake:sendBeapViaP2P messageId=${msgLog}`)
-    return ipcRenderer.invoke('handshake:sendBeapViaP2P', {
-      handshakeId: id,
-      packageJson: json,
-      sendSource: 'user_package_builder',
-      ...(msgId ? { _beapMsgId: msgId } : {}),
-    })
-  },
   /** Step 9: main builds, seals, signs and delivers a BEAP v3 package. Content only, no keys, no package. */
   composeAndSend: (params: unknown) => {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('composeAndSend: expected object')
@@ -1156,7 +1118,6 @@ contextBridge.exposeInMainWorld('handshakeView', {
 
 // ── BEAP capsule reply (optional IPC relay when package is pre-built in renderer) ──
 contextBridge.exposeInMainWorld('beap', {
-  sendCapsuleReply: (payload: unknown) => ipcRenderer.invoke('beap:sendCapsuleReply', payload),
   /**
    * PDF text extract in main process (same engine as POST /api/parser/pdf/extract).
    * Renderer cannot send X-Launch-Secret to localhost HTTP — use this IPC instead.

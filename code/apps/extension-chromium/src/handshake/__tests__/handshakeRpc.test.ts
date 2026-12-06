@@ -25,7 +25,7 @@ import {
   acceptHandshake,
   refreshHandshake,
   revokeHandshake,
-  sendBeapViaP2P,
+  composeAndSendBeap,
   normalizeRecord,
 } from '../handshakeRpc'
 import type { HandshakeRecord } from '../rpcTypes'
@@ -352,7 +352,7 @@ describe('revokeHandshake', () => {
   })
 })
 
-describe('sendBeapViaP2P', () => {
+describe('composeAndSendBeap', () => {
   beforeEach(() => {
     mockSendMessage.mockReset()
     mockChrome.runtime.lastError = null
@@ -369,12 +369,12 @@ describe('sendBeapViaP2P', () => {
       max_retries: 10,
       remaining_ms: 4200,
     })
-    const r = await sendBeapViaP2P('hs-1', '{}')
+    const r = (await composeAndSendBeap({ encoding: 'qBEAP', handshakeId: 'hs-1', delivery: { method: 'p2p' } })) as any
     expect(r.success).toBe(false)
     expect(r.code).toBe('BACKOFF_WAIT')
     expect(r.last_queue_error).toBe('P2P delivery failed: HTTP 500')
     expect(r.remaining_ms).toBe(4200)
-    expect(mockSendMessage.mock.calls[0][0].method).toBe('handshake.sendBeapViaP2P')
+    expect(mockSendMessage.mock.calls[0][0].method).toBe('beap.composeAndSend')
     expect(mockSendMessage.mock.calls[0][0].params?.sendSource).toBe('user_package_builder')
   })
 })

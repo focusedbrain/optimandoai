@@ -387,7 +387,6 @@ interface OrchestratorBridge {
 
 /** BEAP capsule / inline composer bridge (preload). */
 interface BeapBridge {
-  sendCapsuleReply: (payload: unknown) => Promise<unknown>
   extractPdfText: (payload: {
     attachmentId: string
     base64: string

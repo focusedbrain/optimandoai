@@ -14,8 +14,8 @@
  * 5. Exposes live progress (N of M sent), failed IDs, and retry action.
  *
  * Send logic mirrors useReplyComposer:
- *   BEAP mode  → buildPackage + executeEmailAction → record as sent
- *   Email mode → buildPackage + executeEmailAction → record as sent
+ *   BEAP mode  → executeDeliveryAction (main composes, email) → record as sent
+ *   Email mode → sendPlainEmail → record as sent
  *
  * @version 1.0.0
  */
@@ -23,7 +23,7 @@
 import { useState, useCallback, useRef } from 'react'
 import type { BeapMessage, DraftReply } from '../beapInboxTypes'
 import { useBeapInboxStore } from '../useBeapInboxStore'
-import { buildPackage, executeEmailAction } from '../services'
+import { executeDeliveryAction, sendPlainEmail } from '../services'
 import type { BeapPackageConfig } from '../services'
 import { deriveReplySubject, EMAIL_SIGNATURE } from './useReplyComposer'
 import { getHandshake } from '../../handshake/handshakeRpc'
@@ -155,17 +155,10 @@ export function useBulkSend(config: UseBulkSendConfig = {}): UseBulkSendReturn {
           senderFingerprintShort: config.senderFingerprintShort ?? '',
         }
 
-        const buildResult = await buildPackage(packageConfig)
-        if (!buildResult.success || !buildResult.package) {
-          const err = buildResult.error ?? 'BEAP build failed.'
-          console.error('[BEAP-SEND] Delivery failed — full debug:', JSON.stringify({ message: err, phase: 'package_build' }))
-          return { success: false, error: err }
-        }
-
-        // Deliver. packageConfig.deliveryMethod is always 'email' for BEAP replies —
-        // same call the email branch below uses. On failure, the item is marked
+        // Deliver. packageConfig.deliveryMethod is always 'email' for BEAP replies; desktop main
+        // builds, seals and signs the package (beap.composeAndSend). On failure, the item is marked
         // failed and the batch loop (runBatch) continues to the next item.
-        const beapEmailResult = await executeEmailAction(buildResult.package, packageConfig)
+        const beapEmailResult = await executeDeliveryAction(packageConfig)
         if (!beapEmailResult.success) {
           const err = beapEmailResult.message || 'BEAP reply delivery failed.'
           console.error(
@@ -182,27 +175,9 @@ export function useBulkSend(config: UseBulkSendConfig = {}): UseBulkSendReturn {
         return { success: true, error: null }
       } else {
         // email mode
+        // Plain email reply: no BEAP package (public packages need a handshake signer).
         const fullBody = content + EMAIL_SIGNATURE
-        const packageConfig: BeapPackageConfig = {
-          recipientMode: 'public',
-          selectedRecipient: null,
-          deliveryMethod: 'email',
-          emailTo: message.senderEmail,
-          subject: deriveReplySubject(message),
-          messageBody: fullBody,
-          attachments: [],
-          senderFingerprint: config.senderFingerprint ?? '',
-          senderFingerprintShort: config.senderFingerprintShort ?? '',
-        }
-
-        const buildResult = await buildPackage(packageConfig)
-        if (!buildResult.success || !buildResult.package) {
-          const err = buildResult.error ?? 'Email build failed.'
-          console.error('[BEAP-SEND] Delivery failed — full debug:', JSON.stringify({ message: err, phase: 'package_build' }))
-          return { success: false, error: err }
-        }
-
-        const emailResult = await executeEmailAction(buildResult.package, packageConfig)
+        const emailResult = await sendPlainEmail({ to: message.senderEmail, subject: deriveReplySubject(message), body: fullBody })
         if (!emailResult.success) {
           const err = emailResult.message || 'Email delivery failed.'
           console.error(

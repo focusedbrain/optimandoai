@@ -159,10 +159,8 @@ declare global {
       getPendingP2PBeapMessages?: () => Promise<{ items: Array<{ id: number; handshake_id: string; package_json: string; created_at: string }> }>
       ackPendingP2PBeap?: (id: number) => Promise<{ success?: boolean }>
       importBeapMessage?: (packageJson: string) => Promise<{ success: boolean; error?: string }>
-      sendBeapViaP2P?: (
-        handshakeId: string,
-        packageJson: string,
-      ) => Promise<{ success: boolean; error?: string; delivered?: boolean; queued?: boolean; code?: string }>
+      /** Step 9: main builds, seals, signs and delivers a BEAP v3 package from content. */
+      composeAndSend?: (params: Record<string, unknown>) => Promise<Record<string, unknown> & { success: boolean }>
       checkHandshakeSendReady?: (handshakeId: string) => Promise<{ ready: boolean; error?: string; localX25519PublicKey?: string; hasStoredPrivateKey?: boolean }>
       /**
        * Same RPC dispatch as extension WebSocket VAULT_RPC (vault.* / handshake.* / ingestion.*).
