@@ -18,7 +18,7 @@ import {
   insertQuarantineRecord,
 } from '../ingestion/persistenceDb'
 import { getHandshakeRecord, needsCanonicalRelayDeviceIdForCoordination } from '../handshake/db'
-import { processBeapPackageInline } from '../email/beapEmailIngestion'
+import { processBeapPackageInline, shouldAckRelayAfterInline } from '../email/beapEmailIngestion'
 import { maybeEnqueueInitialContextSyncAfterInboundAccept } from './coordinationHandshakePostIngest'
 import { retryDeferredInitialContextSyncForInternalHandshake } from '../handshake/contextSyncEnqueue'
 import { unsealContextSyncCapsuleIfNeeded } from '../handshake/contextSyncSeal'
@@ -316,9 +316,9 @@ async function processCapsuleInternal(
   }
 
   if (!db) {
+    // Nothing stored: do not acknowledge, the relay delivers it again (crypto-design section 6).
     console.error('[Coordination] DB check: FAILED — getHandshakeDb() returned null')
-    console.log(`[COORDINATION_WS] relay_ack_sent relayId=${id} reason=ledger_db_unavailable retryable=true`)
-    sendAckFn([id])
+    console.log(`[COORDINATION_WS] relay_ack_withheld relayId=${id} reason=ledger_db_unavailable retryable=true`)
     return
   }
   console.log('[Coordination] DB check: OK')
@@ -395,8 +395,7 @@ async function processCapsuleInternal(
         `[BEAP_MSG_RECEIVE] ingest_received messageId=${ingestMsgId} relayId=${id} handshake=${handshakeId} transport=coordination_ws`,
       )
       if (!db) {
-        console.log(`[COORDINATION_WS] relay_ack_sent relayId=${id} reason=ledger_db_unavailable retryable=true`)
-        sendAckFn([id])
+        console.log(`[COORDINATION_WS] relay_ack_withheld relayId=${id} reason=ledger_db_unavailable retryable=true`)
         return
       }
       console.log(`[BEAP_MSG_RECEIVE] validation_started messageId=${ingestMsgId}`)
@@ -411,7 +410,11 @@ async function processCapsuleInternal(
         const reason = err instanceof Error ? err.message : String(err)
         console.error('[Coordination] processBeapPackageInline failed:', reason)
         const { reasonCode, retryable } = mapErrorToReasonCode(reason)
-        console.log(`[COORDINATION_WS] relay_ack_sent relayId=${id} reason=${reasonCode} retryable=${retryable}`)
+        if (retryable) {
+          console.log(`[COORDINATION_WS] relay_ack_withheld relayId=${id} reason=${reasonCode} retryable=true`)
+          return
+        }
+        console.log(`[COORDINATION_WS] relay_ack_sent relayId=${id} reason=${reasonCode} retryable=false`)
         sendAckFn([id])
         return
       }
@@ -453,6 +456,12 @@ async function processCapsuleInternal(
           reasonCode: failCode,
           retryable: failRetryable,
         })
+      }
+      // Acknowledge only when the package is stored or the failure is permanent; a retryable
+      // failure with nothing stored is delivered again by the relay.
+      if (!shouldAckRelayAfterInline({ ...r, retryable: failRetryable })) {
+        console.log(`[COORDINATION_WS] relay_ack_withheld relayId=${id} reason=${failCode} retryable=true`)
+        return
       }
       console.log(`[COORDINATION_WS] relay_ack_sent relayId=${id} reason=${failCode} retryable=${failRetryable}`)
       sendAckFn([id])
@@ -637,10 +646,12 @@ export function processCoordinationInboundCapsuleForTest(
   ssoSession: SSOSession,
   getOidcToken?: () => Promise<string | null>,
   onHandshakeUpdated?: () => void,
+  /** Receives the relay acknowledgements (default: none recorded). */
+  sendAck?: (ids: string[]) => void,
 ): Promise<void> {
   const tokenFn = getOidcToken ?? (async () => null)
-  const noopAck = (_ids: string[]) => {}
-  return processCapsuleInternal(id, capsule, db, ssoSession, noopAck, tokenFn, onHandshakeUpdated)
+  const ack = sendAck ?? ((_ids: string[]) => {})
+  return processCapsuleInternal(id, capsule, db, ssoSession, ack, tokenFn, onHandshakeUpdated)
 }
 
 export function createCoordinationWsClient(

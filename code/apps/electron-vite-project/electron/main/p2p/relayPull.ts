@@ -13,7 +13,7 @@ import { canonicalRebuild } from '../handshake/canonicalRebuild'
 import { buildDefaultReceiverPolicy } from '../handshake/types'
 import { migrateHandshakeTables, getHandshakeRecord } from '../handshake/db'
 import { unsealContextSyncCapsuleIfNeeded } from '../handshake/contextSyncSeal'
-import { processBeapPackageInline } from '../email/beapEmailIngestion'
+import { processBeapPackageInline, shouldAckRelayAfterInline } from '../email/beapEmailIngestion'
 import {
   insertIngestionAuditRecord,
   insertQuarantineRecord,
@@ -158,9 +158,9 @@ export async function pullFromRelay(
     ensureHandshakeMigration(db)
     const ssoSession = getSsoSession()
     if (!ssoSession) {
-      console.warn('[Relay] No SSO session — skipping capsule processing')
-      await sendAck(ackUrl, authSecret, capsules.map((c) => c.id))
-      setP2PHealthRelayPullSuccess(capsules.length, 0, capsules.length)
+      // Nothing processed: leave the capsules on the relay for the next pull.
+      console.warn('[Relay] No SSO session — skipping capsule processing (not acknowledged)')
+      setP2PHealthRelayPullSuccess(capsules.length, 0, 0)
       return
     }
 
@@ -267,17 +267,25 @@ export async function pullFromRelay(
                 retryable: failRetryable,
               })
             }
-            console.log(`[RELAY_PULL] relay_ack_sent relayId=${cap.id} reason=${failCode} retryable=${failRetryable}`)
             rejected++
-            idsToAck.push(cap.id)
+            if (shouldAckRelayAfterInline({ ...r, retryable: failRetryable })) {
+              console.log(`[RELAY_PULL] relay_ack_sent relayId=${cap.id} reason=${failCode} retryable=${failRetryable}`)
+              idsToAck.push(cap.id)
+            } else {
+              console.log(`[RELAY_PULL] relay_ack_withheld relayId=${cap.id} reason=${failCode} retryable=true`)
+            }
           }
         } catch (err: unknown) {
           const reason = err instanceof Error ? err.message : String(err)
           console.warn('[P2P-RECV] BEAP inline processing threw (relay pull)', handshakeId, reason)
           const { reasonCode, retryable } = mapErrorToReasonCode(reason)
-          console.log(`[RELAY_PULL] relay_ack_sent relayId=${cap.id} reason=${reasonCode} retryable=${retryable}`)
           rejected++
-          idsToAck.push(cap.id)
+          if (retryable) {
+            console.log(`[RELAY_PULL] relay_ack_withheld relayId=${cap.id} reason=${reasonCode} retryable=true`)
+          } else {
+            console.log(`[RELAY_PULL] relay_ack_sent relayId=${cap.id} reason=${reasonCode} retryable=false`)
+            idsToAck.push(cap.id)
+          }
         }
         continue
       }
