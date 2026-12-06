@@ -636,9 +636,28 @@ export function getAuthStatus(): { loggedIn: boolean; tier: string | null } {
 // ============================================================================
 // SINGLE INSTANCE LOCK - Prevent multiple instances from running
 // ============================================================================
+// ============================================================================
+// DATABASE KEY BACKUP COMMAND (--export-db-keys / --restore-db-keys)
+// Runs instead of the app (main/db/keyBackupCli.ts): no window, no database.
+// ============================================================================
+let dbKeysCommand: DbKeysCommand | null = null
+try {
+  dbKeysCommand = parseDbKeysCommand(process.argv)
+} catch (e: any) {
+  console.error(`[DB-KEYS] ${e?.message ?? e}`)
+  if (app.isPackaged) dialog.showErrorBox('WR Desk database keys', String(e?.message ?? e))
+  process.exit(2)
+}
+
 const gotTheLock = app.requestSingleInstanceLock()
 
 if (!gotTheLock) {
+  if (dbKeysCommand) {
+    const msg = 'WR Desk is running. Close it, then run the database key command again.'
+    console.error(`[DB-KEYS] ${msg}`)
+    if (app.isPackaged) dialog.showErrorBox('WR Desk database keys', msg)
+    process.exit(1)
+  }
   console.log('[MAIN] Another instance is already running. Exiting.')
   app.quit()
   // CRITICAL: Exit the process immediately to prevent any further code execution
@@ -999,6 +1018,7 @@ import { migrateHandshakeTables } from './main/handshake/db'
 import { completePendingContextSyncs, tryEnqueueContextSync } from './main/handshake/contextSyncEnqueue'
 import { setEmailFunctions } from './main/email/beapSync'
 import { registerEmailHandlers, registerInboxHandlers } from './main/email/ipc'
+import { parseDbKeysCommand, runDbKeysCommand, type DbKeysCommand } from './main/db/keyBackupCli'
 import { activateMailGuard, deactivateMailGuard, updateEmailRows, updateProtectedArea, updateWindowPosition, showSanitizedEmail, closeLightbox, isMailGuardActive, hideOverlay, showOverlay } from './mailguard/overlay'
 
 // Storage for email row preview data (for Gmail API matching)
@@ -1193,6 +1213,7 @@ let popupIsOpen = false
 
 // Set flag when app is actually quitting
 app.on('before-quit', async () => {
+  if (dbKeysCommand) return // command mode started nothing to shut down
   isAppQuitting = true
 
   try {
@@ -2509,6 +2530,7 @@ app.on('open-url', (event, url) => {
 })
 
 app.on('will-quit', async () => {
+  if (dbKeysCommand) return // command mode started nothing to shut down
   globalShortcut.unregisterAll()
 
   try {
@@ -2719,6 +2741,20 @@ async function launchDBeaver(
 }
 
 app.whenReady().then(async () => {
+  if (dbKeysCommand) {
+    const exitCode = await runDbKeysCommand(dbKeysCommand, {
+      notify: app.isPackaged
+        ? async (ok, text) => {
+            await dialog.showMessageBox({ type: ok ? 'info' : 'error', title: 'WR Desk database keys', message: text })
+          }
+        : undefined,
+    })
+    // Success wrapped keys with safeStorage, whose own key Chromium keeps in "Local State" and
+    // writes only on a graceful shutdown: quit normally (exit code 0). A failure wrapped nothing.
+    if (exitCode === 0) app.quit()
+    else app.exit(exitCode)
+    return
+  }
   console.log('[MAIN] ===== APP READY =====')
   try {
     // ========== STRUCTURED BOOT LOG ==========
