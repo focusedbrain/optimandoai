@@ -51,13 +51,9 @@ import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 import { ingestContextBlocks } from './contextIngestion'
 import { indexCapsuleBlocks } from './capsuleBlockIndexer'
 import { buildSuccessAuditEntry, buildDenialAuditEntry, type WireFormatMarker } from './auditLog'
-import { verifyCapsuleSignature } from './signatureKeys'
-import { verifyCapsuleHashIntegrity } from './steps/verifyCapsuleHash'
 import { admitInboundDelivery } from './ingressAdmission'
-import { hasCanonicalEnvelope, verifyCanonicalEnvelope } from './canonicalCore'
-import { checkAndRecordNonce, WR_CORE_NONCE_SCOPE } from './nonceStore'
 import { verifyInboundV4, type InboundV4Result } from './inboundV4'
-import { getHandshakePins, pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
+import { pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
 import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
@@ -255,13 +251,10 @@ export function processHandshakeCapsule(
 
   const capsuleObj = validated.capsule as Record<string, any>
   const senderPublicKey = typeof capsuleObj?.sender_public_key === 'string' ? capsuleObj.sender_public_key : ''
-  const senderSignature = typeof capsuleObj?.sender_signature === 'string' ? capsuleObj.sender_signature : ''
-  const countersignedHash = typeof capsuleObj?.countersigned_hash === 'string' ? capsuleObj.countersigned_hash : ''
 
   const handshakeRecord = getHandshakeRecord(db, input.handshake_id)
 
   // Handshake v4: hybrid signature over the core, view == core, accept binding, nonce.
-  // Replaces 0a-0c entirely; a v4 capsule never runs the legacy checks and vice versa.
   const isV4 = input.schema_version === 4 || (capsuleObj && 'wire_v4' in capsuleObj)
   let v4: Extract<InboundV4Result, { ok: true }> | null = null
   if (isV4) {
@@ -281,163 +274,21 @@ export function processHandshakeCapsule(
     v4 = r
     input.v4CoreVerified = true
   }
-  const wireFormat: WireFormatMarker = isV4 ? 'core_v4' : hasCanonicalEnvelope(capsuleObj) ? 'canonical_v3' : 'legacy_v2'
-
-  // No downgrade: once a handshake holds v4 pins (signed initiate seen, or peer keys pinned),
-  // an old-format capsule for it is refused before any legacy check runs.
-  if (!isV4 && handshakeRecord) {
-    const pins = getHandshakePins(db, input.handshake_id)
-    if (pins?.initiate_core_hash || pins?.peer_sig_kid) {
-      try {
-        insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.SIGNATURE_INVALID, 'v4_downgrade', 0))
-      } catch { /* audit must not mask */ }
-      return {
-        success: false,
-        reason: ReasonCode.SIGNATURE_INVALID,
-        failedStep: 'v4_downgrade',
-        pipelineDurationMs: Math.round(performance.now() - startTime),
-      }
-    }
-  }
-
-  if (!isV4) {
-  // 0a. capsule_hash verification (BEFORE signature — signature is over the hash)
-  const hashFailure = verifyCapsuleHashIntegrity(input)
-  if (hashFailure) {
+  // Step 7e: handshake capsules exist only as signed v4 wires. The legacy capsule hash, Ed25519
+  // signature, countersignature, TOFU key binding and v3 envelope checks are gone; anything else
+  // is refused before the pipeline runs.
+  if (!v4) {
     try {
-      insertAuditLogEntry(db, buildDenialAuditEntry(input, hashFailure, 'verify_capsule_hash', 0))
+      insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.UNSUPPORTED_SCHEMA, 'v4_required', 0))
     } catch { /* audit must not mask */ }
     return {
       success: false,
-      reason: hashFailure,
-      failedStep: 'verify_capsule_hash',
+      reason: ReasonCode.UNSUPPORTED_SCHEMA,
+      failedStep: 'v4_required',
       pipelineDurationMs: Math.round(performance.now() - startTime),
     }
   }
-
-  // 0b. Signature verification (before pipeline)
-  if (!verifyCapsuleSignature(input.capsule_hash, senderSignature, senderPublicKey)) {
-    try {
-      insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.SIGNATURE_INVALID, 'signature_verification', 0))
-    } catch { /* audit must not mask */ }
-    return {
-      success: false,
-      reason: ReasonCode.SIGNATURE_INVALID,
-      failedStep: 'signature_verification',
-      pipelineDurationMs: Math.round(performance.now() - startTime),
-    }
-  }
-
-  if (input.capsuleType === 'handshake-accept' && countersignedHash) {
-    const initiatorHash = handshakeRecord?.last_capsule_hash_received ?? ''
-    if (!initiatorHash || !verifyCapsuleSignature(initiatorHash, countersignedHash, senderPublicKey)) {
-      try {
-        insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.COUNTERSIGNATURE_INVALID, 'countersignature_verification', 0))
-      } catch { /* audit must not mask */ }
-      return {
-        success: false,
-        reason: ReasonCode.COUNTERSIGNATURE_INVALID,
-        failedStep: 'countersignature_verification',
-        pipelineDurationMs: Math.round(performance.now() - startTime),
-      }
-    }
-  }
-
-  if (
-    (input.capsuleType === 'handshake-refresh' || input.capsuleType === 'handshake-revoke' || input.capsuleType === 'handshake-context-sync') &&
-    handshakeRecord?.counterparty_public_key
-  ) {
-    logHandshakeKeyBinding({
-      source_function: 'processHandshakeCapsule:counterparty_ed25519_verify',
-      handshake_id: input.handshake_id,
-      local_role: handshakeRecord.local_role,
-      capsule_type: input.capsuleType,
-      old_counterparty: handshakeRecord.counterparty_public_key,
-      new_counterparty: handshakeRecord.counterparty_public_key,
-      sender_public_key: senderPublicKey,
-      record: handshakeRecord,
-    })
-    if (senderPublicKey !== handshakeRecord.counterparty_public_key) {
-      console.error('[HANDSHAKE] SIGNATURE_INVALID key mismatch:', {
-        capsuleType: input.capsuleType,
-        handshake_id: input.handshake_id,
-        senderPublicKey_first16: senderPublicKey?.slice(0, 16),
-        storedCounterparty_first16: handshakeRecord.counterparty_public_key?.slice(0, 16),
-        match: senderPublicKey === handshakeRecord.counterparty_public_key,
-      })
-      try {
-        insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.SIGNATURE_INVALID, 'signature_verification', 0))
-      } catch { /* audit must not mask */ }
-      return {
-        success: false,
-        reason: ReasonCode.SIGNATURE_INVALID,
-        failedStep: 'signature_verification',
-        pipelineDurationMs: Math.round(performance.now() - startTime),
-      }
-    }
-  }
-
-  // 0c. Canonical v3 envelope (Phase 2, version-gated wire) [VII.3, VII.6.1.3].
-  // Capsules carrying `wr_canonical_v3` verify the full-coverage canonical
-  // form FAIL-CLOSED on top of the legacy rules above; capsules without it
-  // verify under legacy rules alone and are marked 'legacy_v2' in evidence.
-  if (wireFormat === 'canonical_v3') {
-    const envelopeResult = verifyCanonicalEnvelope(capsuleObj, senderPublicKey)
-    if (!envelopeResult.ok) {
-      // Profile-dispatch refusals are fail-closed and NAME the profile
-      // [VII.4.2]; unknown critical entries name the namespace [VII.3.5].
-      const reason = envelopeResult.refusedNamespace
-        ? ReasonCode.UNKNOWN_CRITICAL_EXTENSION
-        : envelopeResult.refusedProfile
-          ? (envelopeResult.reason.startsWith('unknown_profile') ||
-             envelopeResult.reason.startsWith('unsupported_profile_version')
-              ? ReasonCode.UNKNOWN_PROFILE
-              : ReasonCode.PROFILE_SCHEMA_VIOLATION)
-          : ReasonCode.CANONICAL_ENVELOPE_INVALID
-      console.error('[HANDSHAKE] Canonical envelope refused:', {
-        handshake_id: input.handshake_id,
-        capsuleType: input.capsuleType,
-        reason: envelopeResult.reason,
-        refused_namespace: envelopeResult.refusedNamespace ?? null,
-        refused_profile: envelopeResult.refusedProfile ?? null,
-      })
-      try {
-        const entry = buildDenialAuditEntry(input, reason, 'canonical_envelope_verification', 0, wireFormat)
-        entry.metadata = {
-          ...entry.metadata,
-          envelope_reason: envelopeResult.reason,
-          ...(envelopeResult.refusedNamespace ? { refused_namespace: envelopeResult.refusedNamespace } : {}),
-          ...(envelopeResult.refusedProfile
-            ? { refused_profile: `${envelopeResult.refusedProfile.id}@${envelopeResult.refusedProfile.version}` }
-            : {}),
-        }
-        insertAuditLogEntry(db, entry)
-      } catch { /* audit must not mask */ }
-      return {
-        success: false,
-        reason,
-        failedStep: 'canonical_envelope_verification',
-        pipelineDurationMs: Math.round(performance.now() - startTime),
-      }
-    }
-
-    // Freshness/replay: a seen nonce arriving with a DIFFERENT capsule hash is
-    // a replayed core [VII.3.1]; identical redelivery falls through to the
-    // duplicate-capsule dedup step.
-    const nonceCheck = checkAndRecordNonce(db, WR_CORE_NONCE_SCOPE, input.nonce, input.capsule_hash)
-    if (!nonceCheck.ok) {
-      try {
-        insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.NONCE_REPLAY, 'core_nonce_replay', 0, wireFormat))
-      } catch { /* audit must not mask */ }
-      return {
-        success: false,
-        reason: ReasonCode.NONCE_REPLAY,
-        failedStep: 'core_nonce_replay',
-        pipelineDurationMs: Math.round(performance.now() - startTime),
-      }
-    }
-  }
-  } // end legacy (non-v4) verification
+  const wireFormat: WireFormatMarker = 'core_v4'
 
   // 1. Determine mode: create or update
 

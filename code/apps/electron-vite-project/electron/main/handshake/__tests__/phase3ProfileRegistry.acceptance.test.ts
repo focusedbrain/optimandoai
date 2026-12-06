@@ -179,22 +179,6 @@ describe('Phase 3 — acceptance 1: unknown-profile refusal [VII.4.2]', () => {
       expect(verdict.refusedProfile).toEqual({ id: 'private_personal', version: 42 })
     }
   })
-
-  it('pipeline: unknown profile dies pre-visibility with UNKNOWN_PROFILE and the profile in evidence', async () => {
-    const db = makeDb()
-    const { wire, handshakeId } = capsuleWithProfile({ profile: { id: 'conjured_profile', version: 1 } })
-
-    const result = await ingest(JSON.stringify(wire), db, bob)
-    expect(result.success).toBe(false)
-
-    const denial = auditDenial(db, handshakeId)
-    expect(denial).toBeTruthy()
-    expect(denial!.reason_code).toBe(ReasonCode.UNKNOWN_PROFILE)
-    expect(denial!.metadata.refused_profile).toBe('conjured_profile@1')
-
-    // No fallback path: the relationship never materialized.
-    expect(db.prepare('SELECT 1 FROM handshakes WHERE handshake_id = ?').get(handshakeId)).toBeUndefined()
-  })
 })
 
 describe('Phase 3 — acceptance 2: schema-level attestation rejection [VII.4.5]', () => {
@@ -228,21 +212,6 @@ describe('Phase 3 — acceptance 2: schema-level attestation rejection [VII.4.5]
     const verdict = verifyCanonicalEnvelope(wire, keypair.publicKey)
     expect(verdict.ok).toBe(false)
     if (!verdict.ok) expect(verdict.reason).toBe('attestation_missing_for_profile:pbeap_publisher')
-  })
-
-  it('pipeline: forbidden attestation maps to PROFILE_SCHEMA_VIOLATION pre-visibility', async () => {
-    const db = makeDb()
-    const { wire, handshakeId } = capsuleWithProfile({
-      profile: { id: 'private_personal', version: 1 },
-      extensions: [attestationEntry],
-    })
-    const result = await ingest(JSON.stringify(wire), db, bob)
-    expect(result.success).toBe(false)
-
-    const denial = auditDenial(db, handshakeId)
-    expect(denial).toBeTruthy()
-    expect(denial!.reason_code).toBe(ReasonCode.PROFILE_SCHEMA_VIOLATION)
-    expect(db.prepare('SELECT 1 FROM handshakes WHERE handshake_id = ?').get(handshakeId)).toBeUndefined()
   })
 })
 

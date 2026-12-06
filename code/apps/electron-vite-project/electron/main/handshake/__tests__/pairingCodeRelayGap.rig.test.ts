@@ -18,6 +18,9 @@
  *      relay accepts/routes the initiate (not the missing-routing-fields error),
  *      and the registry carries acceptor_device_id  → GREEN.
  *
+ * Handshake v4: the initiate crosses the relay as the signed {capsule_type, core, sig} wire;
+ * the relay reads the routing fields from the core.
+ *
  * Run under Electron's Node ABI: `pnpm test:native-db <thisFile>`.
  */
 
@@ -35,6 +38,7 @@ import { setOrchestratorMode } from '../../orchestrator/orchestratorModeStore'
 import { buildInitiateCapsuleWithContent } from '../capsuleBuilder'
 import { buildTestSession } from '../sessionFactory'
 import { resolvePairingCodeViaCoordination } from '../resolvePairingCode'
+import { signFirstContactV4 } from './v4TestSigner'
 
 // Same principal (internal handshake): both devices share one wrdesk_user_id.
 // COORD_TEST_MODE parses bearer `test-<userId>-<tier>` by splitting on '-', so the
@@ -60,6 +64,7 @@ function makeInitiatorDb(coordUrl: string): any {
 
 function buildInternalInitiate(opts: { withReceiverDeviceId: boolean }): {
   capsule: any
+  wire: any
   handshakeId: string
 } {
   const session = buildTestSession({ wrdesk_user_id: USER, sub: USER, email: `${USER}@dev.test` })
@@ -73,7 +78,8 @@ function buildInternalInitiate(opts: { withReceiverDeviceId: boolean }): {
     internalReceiverPairingCode: ACC_CODE,
     ...(opts.withReceiverDeviceId ? { internalReceiverDeviceId: ACC_INSTANCE } : {}),
   })
-  return { capsule, handshakeId }
+  // The signed v4 initiate the initiator's device sends (core = the built capsule's fields).
+  return { capsule, wire: signFirstContactV4(capsule).wire, handshakeId }
 }
 
 async function registerHandshake(
@@ -156,15 +162,16 @@ describe('pairing-code ↔ relay-device-id gap (real relay)', () => {
   })
 
   it('RED: without a resolved receiver_device_id the relay rejects the internal initiate', async () => {
-    const { capsule, handshakeId } = buildInternalInitiate({ withReceiverDeviceId: false })
+    const { capsule, wire, handshakeId } = buildInternalInitiate({ withReceiverDeviceId: false })
     expect(capsule.receiver_device_id).toBeUndefined() // exactly HEAD's pre-fix wire
+    expect(wire.core.receiver_device_id).toBeUndefined()
     const reg = await registerHandshake(relay, handshakeId, capsule.sender_device_id, ACC_INSTANCE)
     expect(reg.status).toBe(200)
 
     const res = await relay.request('POST', '/beap/capsule', {
       auth: TOKEN,
       contentType: 'application/json',
-      body: JSON.stringify(capsule),
+      body: JSON.stringify(wire),
     })
     expect(res.status).toBe(400)
     expect(res.body).toContain('initiate_missing_routing_fields')
@@ -172,8 +179,9 @@ describe('pairing-code ↔ relay-device-id gap (real relay)', () => {
   })
 
   it('GREEN: with the resolved receiver_device_id the relay routes the internal initiate', async () => {
-    const { capsule, handshakeId } = buildInternalInitiate({ withReceiverDeviceId: true })
+    const { capsule, wire, handshakeId } = buildInternalInitiate({ withReceiverDeviceId: true })
     expect(capsule.receiver_device_id).toBe(ACC_INSTANCE)
+    expect(wire.core.receiver_device_id).toBe(ACC_INSTANCE)
     expect(capsule.sender_device_id).not.toBe(ACC_INSTANCE) // distinct, per relay guard
 
     const reg = await registerHandshake(relay, handshakeId, capsule.sender_device_id, ACC_INSTANCE)
@@ -182,7 +190,7 @@ describe('pairing-code ↔ relay-device-id gap (real relay)', () => {
     const res = await relay.request('POST', '/beap/capsule', {
       auth: TOKEN,
       contentType: 'application/json',
-      body: JSON.stringify(capsule),
+      body: JSON.stringify(wire),
     })
     // Accepted (live 200) or stored offline (202) — but never the routing-fields defect.
     expect([200, 202]).toContain(res.status)

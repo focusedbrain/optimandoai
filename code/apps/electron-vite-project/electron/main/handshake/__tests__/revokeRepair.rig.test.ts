@@ -3,11 +3,12 @@
  * real handshake instances (separate sqlite DBs) over a REAL local coordination
  * relay (no mocks, no relay.wrdesk.com).
  *
- * What this proves end-to-end:
+ * What this proves end-to-end (handshake v4: every capsule is a signed wire):
  *   1. A NORMAL cross-principal handshake reaches ACTIVE on both DBs → the live
  *      send gate (`diagnoseHandshakeInactive`) reports ACTIVE (delivery allowed).
- *   2. The acceptor revokes (real `revokeHandshake`) → his record is REVOKED; a
- *      signed revoke capsule carried over the relay flips the initiator to REVOKED.
+ *   2. The acceptor revokes (real `handshake.initiateRevocation` RPC) → his record is
+ *      REVOKED and a signed v4 revoke is queued for the peer; carried over the relay,
+ *      it verifies against Bob's pinned key set and flips the initiator to REVOKED.
  *   3. The send gate now REFUSES on both sides (state REVOKED, not ACTIVE).
  *   4. After deleting the terminal REVOKED record and re-pairing, a NEW handshake
  *      reaches ACTIVE and the send gate allows delivery again.
@@ -16,21 +17,17 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
-import Database from 'better-sqlite3'
 
 import { startRelayHarness, type RelayHarness } from './rig/coordinationRelayHarness'
-import { driveCrossPrincipalToActive } from './rig/pairingFlow'
-import { migrateHandshakeTables, deleteHandshakeRecord } from '../db'
-import { migrateIngestionTables } from '../../ingestion/persistenceDb'
-import { handleIngestionRPC } from '../../ingestion/ipc'
+import { deleteHandshakeRecord, getHandshakeRecord } from '../db'
 import { installInMemoryConnectOffers, uninstallInMemoryConnectOffers } from './connectOfferConsentTestKit'
-import { setEmailSendFn, _resetEmailSendFn } from '../emailTransport'
-import { buildRevokeCapsule } from '../capsuleBuilder'
-import { revokeHandshake } from '../revocation'
+import { _resetEmailSendFn } from '../emailTransport'
+import { handleHandshakeRPC, setSSOSessionProvider, _resetSSOSessionProvider } from '../ipc'
 import { diagnoseHandshakeInactive } from '../enforcement'
 import { buildTestSession } from '../sessionFactory'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
+import { formActiveV4, makeRigDb, rigIngest, rigLastStored, rigRelayPost } from './v4RigHelpers'
 
 const ALICE = 'revalice'
 const BOB = 'revbob'
@@ -39,14 +36,6 @@ const BOB_TOKEN = `test-${BOB}-pro`
 
 function session(user: string): SSOSession {
   return buildTestSession({ wrdesk_user_id: user, sub: user, email: `${user}@dev.test` })
-}
-
-function makeDb(): any {
-  const db = new Database(':memory:')
-  db.pragma('foreign_keys = ON')
-  migrateHandshakeTables(db)
-  migrateIngestionTables(db)
-  return db
 }
 
 describe('revoke → refused → re-pair (two real instances, real relay)', () => {
@@ -63,81 +52,57 @@ describe('revoke → refused → re-pair (two real instances, real relay)', () =
   beforeEach(() => {
     relay.resetState()
     _resetEmailSendFn()
-    setEmailSendFn(vi.fn().mockResolvedValue({ success: true, messageId: 'm1' }))
-    // Phase 4 [IX.3.1]: pairingFlow drives initiates through the Connect-offer
-    // consent gate, which needs the in-memory staging store.
+    // Phase 4 [IX.3.1]: inbound initiates stage a Connect offer; the accept RPC consents.
     installInMemoryConnectOffers()
   })
 
-  afterEach(() => uninstallInMemoryConnectOffers())
-
-  function ingest(capsuleJson: string, db: any, asSession: SSOSession) {
-    return handleIngestionRPC(
-      'ingestion.ingest',
-      {
-        rawInput: { body: capsuleJson, mime_type: 'application/vnd.beap+json' },
-        sourceType: 'email',
-        transportMeta: { channel_id: 'relay:test', mime_type: 'application/vnd.beap+json' },
-      },
-      db,
-      asSession,
-    )
-  }
-
-  async function relayPost(capsule: any, senderToken: string): Promise<number> {
-    const res = await relay.request('POST', '/beap/capsule', { auth: senderToken, contentType: 'application/json', body: JSON.stringify(capsule) })
-    if (res.status >= 400) console.log('[RIG] relayPost', capsule.capsule_type, res.status, res.body.slice(0, 300))
-    return res.status
-  }
-
-  function pullFromRelayStore(handshakeId: string): string | undefined {
-    const row = relay
-      .db()
-      .prepare('SELECT capsule_json FROM coordination_capsules WHERE handshake_id = ? ORDER BY received_at DESC LIMIT 1')
-      .get(handshakeId) as { capsule_json: string } | undefined
-    return row?.capsule_json
-  }
+  afterEach(() => {
+    uninstallInMemoryConnectOffers()
+    _resetSSOSessionProvider()
+  })
 
   it('refuses delivery after revoke and restores it after re-pair', async () => {
     const alice = session(ALICE)
     const bob = session(BOB)
-    const aliceDb = makeDb()
-    const bobDb = makeDb()
+    const aliceDb = makeRigDb()
+    const bobDb = makeRigDb()
     const now = new Date()
+    const pair = { relay, alice, bob, aliceToken: ALICE_TOKEN, bobToken: BOB_TOKEN, aliceDb, bobDb }
 
     // 1. Pair to ACTIVE → send gate allows on both sides.
-    const { hsId, bobKeys } = await driveCrossPrincipalToActive({
-      relay, alice, bob, aliceToken: ALICE_TOKEN, bobToken: BOB_TOKEN, aliceDb, bobDb,
-    })
+    const { hsId } = await formActiveV4(pair)
     expect(diagnoseHandshakeInactive(aliceDb, hsId, now).active).toBe(true)
     expect(diagnoseHandshakeInactive(bobDb, hsId, now).active).toBe(true)
 
-    // 2a. Build Bob's signed revoke capsule from his current chain position, then
-    //     carry it over the real relay to Alice, who ingests it → REVOKED.
-    const bobRow = bobDb
-      .prepare('SELECT last_seq_sent, last_seq_received, last_capsule_hash_received FROM handshakes WHERE handshake_id=?')
-      .get(hsId) as { last_seq_sent: number; last_seq_received: number; last_capsule_hash_received: string }
-    const revokeCap = buildRevokeCapsule(bob, {
-      handshake_id: hsId,
-      counterpartyUserId: alice.wrdesk_user_id,
-      counterpartyEmail: alice.email,
-      last_seq_sent: bobRow.last_seq_sent ?? 1,
-      last_seq_received: bobRow.last_seq_received ?? 1,
-      last_capsule_hash_received: bobRow.last_capsule_hash_received,
-      local_public_key: bobKeys.publicKey,
-      local_private_key: bobKeys.privateKey,
-    })
-
-    // 2b. Bob revokes locally via the real production path.
-    await revokeHandshake(bobDb, hsId, 'local-user', bob.wrdesk_user_id)
+    // 2a. Bob revokes locally via the real production path; the signed revoke is queued for
+    //     Alice (the queue needs a target; the direct attempt fails, the relay carries it below).
+    bobDb.prepare('UPDATE handshakes SET p2p_endpoint = ? WHERE handshake_id = ?').run('http://127.0.0.1:9/beap/ingest', hsId)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('down', { status: 503 }))
+    try {
+      setSSOSessionProvider(() => bob)
+      const rev = (await handleHandshakeRPC('handshake.initiateRevocation', { handshakeId: hsId }, bobDb)) as any
+      expect(rev.success).toBe(true)
+      expect(rev.peer_notified, JSON.stringify(rev)).toBe(true)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+    expect(getHandshakeRecord(bobDb, hsId)!.state).toBe(HandshakeState.REVOKED)
     const bobDiag = diagnoseHandshakeInactive(bobDb, hsId, now)
     expect(bobDiag.active).toBe(false)
     expect((bobDiag as { reason: string }).reason).toContain('REVOKED')
 
-    expect([200, 202]).toContain(await relayPost(revokeCap, BOB_TOKEN))
-    const aliceRevoke = await ingest(pullFromRelayStore(hsId)!, aliceDb, alice)
-    expect(aliceRevoke.success).toBe(true)
-    expect(aliceDb.prepare('SELECT state FROM handshakes WHERE handshake_id=?').get(hsId)?.state).toBe(HandshakeState.REVOKED)
+    const row = bobDb
+      .prepare('SELECT capsule_json FROM outbound_capsule_queue WHERE handshake_id = ? ORDER BY id DESC LIMIT 1')
+      .get(hsId) as { capsule_json: string }
+    const revokeWire = JSON.parse(row.capsule_json)
+    expect(revokeWire.capsule_type).toBe('revoke')
+    expect(Object.keys(revokeWire).sort()).toEqual(['capsule_type', 'core', 'sig'])
+
+    // 2b. The relay carries the signed revoke to Alice, who verifies it → REVOKED.
+    expect([200, 202]).toContain(await rigRelayPost(relay, revokeWire, BOB_TOKEN))
+    const aliceRevoke = await rigIngest(rigLastStored(relay, hsId)!, aliceDb, alice)
+    expect(aliceRevoke.success, JSON.stringify(aliceRevoke.handshake_result ?? aliceRevoke)).toBe(true)
+    expect(getHandshakeRecord(aliceDb, hsId)!.state).toBe(HandshakeState.REVOKED)
 
     // 3. Delivery refused on both sides.
     const aliceDiag = diagnoseHandshakeInactive(aliceDb, hsId, now)
@@ -149,9 +114,7 @@ describe('revoke → refused → re-pair (two real instances, real relay)', () =
     expect(deleteHandshakeRecord(aliceDb, hsId).success).toBe(true)
     expect(deleteHandshakeRecord(bobDb, hsId).success).toBe(true)
 
-    const repair = await driveCrossPrincipalToActive({
-      relay, alice, bob, aliceToken: ALICE_TOKEN, bobToken: BOB_TOKEN, aliceDb, bobDb,
-    })
+    const repair = await formActiveV4(pair)
     expect(repair.hsId).not.toBe(hsId)
     expect(diagnoseHandshakeInactive(aliceDb, repair.hsId, now).active).toBe(true)
     expect(diagnoseHandshakeInactive(bobDb, repair.hsId, now).active).toBe(true)

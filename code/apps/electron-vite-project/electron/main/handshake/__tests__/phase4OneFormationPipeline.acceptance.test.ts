@@ -40,6 +40,9 @@ import {
 } from '../connectOfferStaging'
 import { buildFormationCore, CAPTURE_PROVENANCE_NS, type FormationMeta } from '../coreStore'
 import { buildActiveHandshakeRecord } from './helpers'
+import { signFirstContactV4 } from './v4TestSigner'
+import { buildInitiateCapsule } from '../capsuleBuilder'
+import { buildTestSession } from '../sessionFactory'
 
 // ── Shared source scanner ─────────────────────────────────────────────────────
 
@@ -102,11 +105,20 @@ const CAPSULE = {
   reciprocal_allowed: true,
 }
 
+// Staging verifies the v4 initiate (self-signed, hash = core hash); a real signed wire rides along.
+const SIGNED = signFirstContactV4(
+  buildInitiateCapsule(buildTestSession({ wrdesk_user_id: 'peer-user', email: 'peer@example.com' }), {
+    receiverUserId: 'me',
+    receiverEmail: 'me@example.com',
+  }),
+)
+const STAGED_CAPSULE = { ...CAPSULE, wire_v4: SIGNED.wire }
+
 function stage(overrides?: Partial<Parameters<typeof stageInboundInitiate>[0]>) {
   return stageInboundInitiate({
     handshake_id: 'hs-p4-01',
-    capsule: CAPSULE,
-    capsule_hash: 'hash-p4-01',
+    capsule: STAGED_CAPSULE,
+    capsule_hash: SIGNED.coreHash,
     sender_email: 'peer@example.com',
     sender_iss: 'https://auth.wrdesk.com',
     sender_sub: 'sub-peer',
@@ -346,7 +358,7 @@ describe('acceptance 6 — provenance + hash-pinned consent [IX.3.1 rule 5, IX.3
 
     expect(prep.consent.preview_hash).toMatch(/^[0-9a-f]{64}$/)
     expect(prep.consent.bound_definition_hash).toMatch(/^[0-9a-f]{64}$/)
-    expect(prep.consent.contract_state_hash).toBe('hash-p4-01')
+    expect(prep.consent.contract_state_hash).toBe(SIGNED.coreHash)
     expect(prep.consentRef.formation.capture_method).toBe('assisted_email')
     expect(prep.consentRef.formation.ingress_path).toBe('beap_invitation')
 
@@ -356,7 +368,7 @@ describe('acceptance 6 — provenance + hash-pinned consent [IX.3.1 rule 5, IX.3
     // … and INVALID the moment the staged material differs from the pin.
     stagingDb
       .prepare(`UPDATE wr_connect_offers SET capsule_json = ? WHERE offer_id = ?`)
-      .run(JSON.stringify({ ...CAPSULE, context_scopes: ['everything'] }), offerId)
+      .run(JSON.stringify({ ...STAGED_CAPSULE, context_scopes: ['everything'] }), offerId)
     const tampered = consentRecordResolves(stagingDb, prep.consent)
     expect(tampered.valid).toBe(false)
     if (!tampered.valid) expect(tampered.reason).toBe('preview_hash_mismatch')

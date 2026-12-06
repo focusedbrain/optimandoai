@@ -81,7 +81,7 @@ describe('handshake v4 initiate, receiving side', () => {
     expect(getHandshakeRecord(bobDb, handshakeId)).toBeNull()
   })
 
-  it('refuses an old-format capsule for a handshake that holds v4 pins (no downgrade)', async () => {
+  it('refuses an old-format capsule for a v4 handshake (v4 only, no downgrade)', async () => {
     const { alice, bob, built, handshakeId, keypair } = aliceInitiate()
     const bobDb = makeDb()
     const r = await submitCapsuleThroughConsentGate(JSON.stringify(built.wire), bobDb, bob)
@@ -95,9 +95,13 @@ describe('handshake v4 initiate, receiving side', () => {
       local_public_key: keypair.publicKey,
       local_private_key: keypair.privateKey,
     })
+    const before = getHandshakeRecord(bobDb, handshakeId)
     const r2 = await submitCapsuleThroughConsentGate(JSON.stringify(legacyRefresh), bobDb, bob)
     expect(r2.success).toBe(false)
-    expect(JSON.stringify(r2)).toContain('v4_downgrade')
+    expect(r2.error).toBe('Capsule rejected')
+    const after = getHandshakeRecord(bobDb, handshakeId)
+    expect(after?.last_seq_received).toBe(before?.last_seq_received)
+    expect(after?.last_capsule_hash_received).toBe(before?.last_capsule_hash_received)
   })
 
   it('.beap import stages only a verifying v4 initiate', async () => {

@@ -20,8 +20,8 @@ pnpm test:native-db apps/electron-vite-project/electron/main/internalInference/_
 Contents:
 - `coordinationRelayHarness.ts` — boots the real `packages/coordination-service`
   in-process; owns start / stop (relay-down) / restart (same port + same sqlite).
-- `pairingFlow.ts` — shared helper driving a cross-principal handshake to ACTIVE on
-  two DBs over the real relay (reused by the revoke/transport suites).
+- `../v4RigHelpers.ts` — shared helpers driving a cross-principal v4 handshake to ACTIVE on
+  two DBs over the real relay (reused by the pairing/revoke/transport suites).
 - `CROSS_MACHINE_RUNBOOK.md` — human-operated two-box session (Phase 2). Bootstrap:
   `cd code && pnpm session:start` (mini-PC: full build + relay + config); Windows:
   `pnpm session:build` + `pnpm session:configure-remote`; teardown: `pnpm session:stop`.

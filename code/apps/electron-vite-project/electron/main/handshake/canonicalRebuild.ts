@@ -24,18 +24,8 @@
 import { normalizeNFC, stripControlChars, isValidEmail } from './sanitize'
 import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 import { validateInternalEndpointPairDistinct } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
-import { parseCanonicalEnvelope, parseHandshakeV4Wire } from '@repo/ingestion-core'
+import { parseHandshakeV4Wire } from '@repo/ingestion-core'
 import { coreHashV4, viewFromCoreV4 } from './coreV4'
-import type { WrCanonicalEnvelope } from '@repo/ingestion-core'
-
-/**
- * Mirrors `SEALED_SERVICE_RPC_ENVELOPE_TYPE` / `SEALED_SERVICE_RPC_SCHEMA_VERSION`
- * (serviceRpc/sealedServiceRpc.ts). Duplicated as local literals — not imported — so Gate 2
- * never pulls in the crypto-backed sealing module (self-contained allowlist rebuild;
- * these two values are non-secret markers, not key material).
- */
-const SEALED_SERVICE_RPC_ENVELOPE_TYPE = 'sealed_service_rpc_v1' as const
-const SEALED_SERVICE_RPC_SCHEMA_VERSION = 1 as const
 
 // ── Max input size ──
 
@@ -106,9 +96,8 @@ export interface HandshakeCapsuleCanonical {
   readonly prev_hash?: string
   readonly context_block_proofs?: ReadonlyArray<ContextBlockProof>
   readonly context_blocks?: ReadonlyArray<CanonicalContextBlock>
-  /** context_sync only — E2E-sealed `context_blocks[].content` (ciphertext); see contextSyncSeal.ts */
-  /** v1 envelope (legacy path) or, from a v4 core, the WR-KEM/1 object {kem, nonce, ct}. */
-  readonly context_blocks_sealed?: CanonicalSealedContextBlocksEnvelope | CanonicalSealedContextV4
+  /** context_sync only: E2E-sealed `context_blocks[].content`, the WR-KEM/1 object {kem, nonce, ct}; see contextSyncSeal.ts */
+  readonly context_blocks_sealed?: CanonicalSealedContextV4
   readonly p2p_endpoint?: string | null
   readonly p2p_auth_token?: string | null
   /** Ed25519 public key (64-char hex) — envelope, not in capsule_hash */
@@ -135,12 +124,6 @@ export interface HandshakeCapsuleCanonical {
    * not part of capsule_hash / context_hash inputs (advisory routing field).
    */
   readonly receiver_pairing_code?: string
-  /**
-   * Canonical v3 signed core envelope (Phase 2) — preserve-unknown
-   * passthrough, verified fail-closed in enforcement.ts. Never stripped,
-   * never reordered [VII.3.4–3.6].
-   */
-  readonly wr_canonical_v3?: WrCanonicalEnvelope
 }
 
 export interface CanonicalContextBlock {
@@ -149,23 +132,6 @@ export interface CanonicalContextBlock {
   readonly scope_id: string | null
   readonly type: string
   readonly content: string | Record<string, unknown> | null
-}
-
-/**
- * Structural mirror of `SealedServiceRpcEnvelope` (serviceRpc/sealedServiceRpc.ts) —
- * duplicated here (not imported) so Gate 2 stays a self-contained allowlist rebuild
- * with no dependency on the crypto-backed sealing module.
- */
-export interface CanonicalSealedContextBlocksEnvelope {
-  readonly envelope_type: string
-  readonly schema_version: number
-  readonly handshake_id: string
-  readonly sender_device_id: string
-  readonly receiver_device_id: string
-  readonly sender_ephemeral_x25519_pub_b64: string
-  readonly salt_b64: string
-  readonly nonce_b64: string
-  readonly ciphertext_b64: string
 }
 
 // ── Denied fields — presence triggers immediate rejection ──
@@ -204,9 +170,8 @@ type FieldRule =
   | { type: 'string'; maxLength: number }
 
 const FIELD_RULES: Record<string, FieldRule> = {
-  schema_version: { type: 'enum', values: [1, 2] },
-  // v4: only reachable through rebuildFromWireV4 (the view of a v4 core), never from a flat capsule.
-  schema_version_v4: { type: 'enum', values: [4] },
+  // The view of a v4 core (rebuildFromWireV4) is the only input.
+  schema_version: { type: 'enum', values: [4] },
   capsule_type: { type: 'enum', values: ['initiate', 'accept', 'refresh', 'revoke', 'context_sync'] },
   handshake_id: { type: 'regex', pattern: /^hs-[a-f0-9-]{1,128}$/, maxLength: 136 },
   relationship_id: { type: 'regex', pattern: /^rel[-:][a-f0-9-]{1,128}$/, maxLength: 136 },
@@ -568,19 +533,24 @@ function rebuildFromWireV4(wire: unknown): RebuildResult {
   if (!parsed.ok) return { ok: false, reason: `Invalid v4 wire: ${parsed.reason}`, field: 'wire_v4' }
   const core = parsed.wire.core
   const view = viewFromCoreV4(core, coreHashV4(core as unknown as Record<string, unknown>))
-  const r = rebuildFlat(view, true)
+  const r = rebuildFlat(view)
   if (!r.ok) return r
   return { ok: true, capsule: { ...r.capsule, wire_v4: wire } as HandshakeCapsuleCanonical }
 }
 
+/**
+ * Only handshake v4 is accepted: the validator output must carry `wire_v4`. Flat capsules (the
+ * old unsigned-core formats) are refused here, before anything else looks at them.
+ */
 export function canonicalRebuild(raw: unknown): RebuildResult {
   if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'wire_v4' in raw) {
     return rebuildFromWireV4((raw as Record<string, unknown>).wire_v4)
   }
-  return rebuildFlat(raw, false)
+  return { ok: false, reason: 'Handshake capsules must use the v4 wire format', field: 'wire_v4' }
 }
 
-function rebuildFlat(raw: unknown, fromV4Core: boolean): RebuildResult {
+/** Allowlist rebuild of the view of a structurally valid v4 core (see rebuildFromWireV4). */
+function rebuildFlat(raw: unknown): RebuildResult {
   // Size check
   let serialized: string
   try {
@@ -621,7 +591,7 @@ function rebuildFlat(raw: unknown, fromV4Core: boolean): RebuildResult {
     if (!(fieldName in obj)) {
       return { ok: false, reason: `Missing required field: ${fieldName}`, field: fieldName }
     }
-    const rule = FIELD_RULES[fieldName === 'schema_version' && fromV4Core ? 'schema_version_v4' : fieldName]
+    const rule = FIELD_RULES[fieldName]
     if (!rule) {
       return { ok: false, reason: `No validation rule for required field: ${fieldName}`, field: fieldName }
     }
@@ -708,30 +678,6 @@ function rebuildFlat(raw: unknown, fromV4Core: boolean): RebuildResult {
     }
   }
 
-  // Validate signature envelope fields (optional — Ed25519 keys/signatures)
-  for (const sigField of ['sender_public_key', 'sender_signature', 'countersigned_hash'] as const) {
-    if (sigField in obj && obj[sigField] !== undefined && obj[sigField] !== null) {
-      const rule = FIELD_RULES[sigField]
-      const result = validateField(obj[sigField], rule)
-      if (!result.valid) {
-        return { ok: false, reason: `Invalid value for ${sigField}`, field: sigField }
-      }
-      canonical[sigField] = result.sanitized
-    }
-  }
-
-  // Validate key agreement fields (optional — X25519 and ML-KEM for qBEAP)
-  for (const keyField of ['sender_x25519_public_key_b64', 'sender_mlkem768_public_key_b64'] as const) {
-    if (keyField in obj && obj[keyField] !== undefined && obj[keyField] !== null) {
-      const rule = FIELD_RULES[keyField]
-      const result = validateField(obj[keyField], rule)
-      if (!result.valid) {
-        return { ok: false, reason: `Invalid value for ${keyField}`, field: keyField }
-      }
-      canonical[keyField] = result.sanitized
-    }
-  }
-
   // Internal / coordination routing (optional — preserved for relay + ledger).
   // `receiver_pairing_code` is included so the pairing-code initiate model
   // survives Gate-2 rebuild and reaches the formation pipeline /
@@ -805,39 +751,15 @@ function rebuildFlat(raw: unknown, fromV4Core: boolean): RebuildResult {
     }
   }
 
-  // Validate context_blocks_sealed (optional — context_sync only; ciphertext of
-  // context_blocks[].content, opened downstream via contextSyncSeal.ts).
+  // context_blocks_sealed (context_sync only): the WR-KEM/1 object {kem, nonce, ct}, opened
+  // downstream in contextSyncSeal.ts after the core signature is verified.
   if ('context_blocks_sealed' in obj && obj.context_blocks_sealed !== undefined && obj.context_blocks_sealed !== null) {
-    if (fromV4Core) {
-      if (obj.capsule_type !== 'context_sync') {
-        return { ok: false, reason: 'context_blocks_sealed only on context_sync', field: 'context_blocks_sealed' }
-      }
-      const v4 = rebuildSealedContextV4(obj.context_blocks_sealed)
-      if (!v4.ok) return v4
-      canonical.context_blocks_sealed = v4.sealed
-    } else {
-    const sealedResult = rebuildContextBlocksSealed(obj.context_blocks_sealed)
-    if (!sealedResult.ok) {
-      return sealedResult
+    if (obj.capsule_type !== 'context_sync') {
+      return { ok: false, reason: 'context_blocks_sealed only on context_sync', field: 'context_blocks_sealed' }
     }
-    canonical.context_blocks_sealed = sealedResult.envelope
-    }
-  }
-
-  // Canonical v3 envelope (Phase 2 — version-gated wire) [VII.3, VII.6.1.3].
-  // NEW FORMAT ≠ allowlist-strip: the envelope is structurally validated via
-  // the preserve-unknown parser and passed through BYTE-FAITHFULLY (original
-  // object, original container entries) so signature verification recomputes
-  // over exactly what the sender signed. Unknown container entries survive;
-  // criticality is enforced downstream in enforcement.ts, not here.
-  // A malformed envelope rejects the capsule (fail-closed) rather than being
-  // silently stripped — stripping would downgrade v3 capsules to legacy.
-  if ('wr_canonical_v3' in obj && obj.wr_canonical_v3 !== undefined && obj.wr_canonical_v3 !== null) {
-    const envelopeResult = parseCanonicalEnvelope(obj.wr_canonical_v3)
-    if (!envelopeResult.ok) {
-      return { ok: false, reason: `Invalid wr_canonical_v3 envelope: ${envelopeResult.reason}`, field: 'wr_canonical_v3' }
-    }
-    canonical.wr_canonical_v3 = obj.wr_canonical_v3
+    const v4 = rebuildSealedContextV4(obj.context_blocks_sealed)
+    if (!v4.ok) return v4
+    canonical.context_blocks_sealed = v4.sealed
   }
 
   return { ok: true, capsule: canonical as unknown as HandshakeCapsuleCanonical }
@@ -943,72 +865,5 @@ function rebuildSealedContextV4(raw: unknown): { ok: true; sealed: CanonicalSeal
   return {
     ok: true,
     sealed: { kem: { suite: k.suite, rkid: k.rkid as string, epk: k.epk as string, ct: k.ct as string }, nonce: o.nonce as string, ct: o.ct as string },
-  }
-}
-
-// ── Sealed context_blocks envelope structural validation ──
-// Mirrors serviceRpc/sealedServiceRpc.ts's SealedServiceRpcEnvelope shape. Only
-// structural/length checks here — AEAD open (and therefore real tamper/replay
-// detection) happens downstream in contextSyncSeal.ts, which has the key material.
-
-const MAX_SEALED_ID_LEN = 256
-const MAX_SEALED_B64_LEN = 96 * 1024 // generous; whole serialized capsule is already capped at MAX_INPUT_BYTES
-const B64_PATTERN = /^[A-Za-z0-9+/]+=*$/
-
-function rebuildContextBlocksSealed(
-  raw: unknown,
-): { ok: true; envelope: CanonicalSealedContextBlocksEnvelope } | { ok: false; reason: string; field: string } {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, reason: 'context_blocks_sealed must be a plain object', field: 'context_blocks_sealed' }
-  }
-  const e = raw as Record<string, unknown>
-
-  if (e.envelope_type !== SEALED_SERVICE_RPC_ENVELOPE_TYPE) {
-    return { ok: false, reason: `context_blocks_sealed.envelope_type must be ${SEALED_SERVICE_RPC_ENVELOPE_TYPE}`, field: 'context_blocks_sealed.envelope_type' }
-  }
-  if (e.schema_version !== SEALED_SERVICE_RPC_SCHEMA_VERSION) {
-    return { ok: false, reason: `context_blocks_sealed.schema_version must be ${SEALED_SERVICE_RPC_SCHEMA_VERSION}`, field: 'context_blocks_sealed.schema_version' }
-  }
-
-  const stringField = (name: string, maxLen: number, pattern?: RegExp): { ok: true; value: string } | { ok: false; reason: string; field: string } => {
-    const v = e[name]
-    if (typeof v !== 'string' || v.length === 0 || v.length > maxLen) {
-      return { ok: false, reason: `context_blocks_sealed.${name} must be a non-empty string (max ${maxLen})`, field: `context_blocks_sealed.${name}` }
-    }
-    const clean = sanitizeString(v)
-    if (pattern && !pattern.test(clean)) {
-      return { ok: false, reason: `context_blocks_sealed.${name} has invalid format`, field: `context_blocks_sealed.${name}` }
-    }
-    return { ok: true, value: clean }
-  }
-
-  const handshakeId = stringField('handshake_id', MAX_SEALED_ID_LEN)
-  if (!handshakeId.ok) return handshakeId
-  const senderDeviceId = stringField('sender_device_id', MAX_SEALED_ID_LEN)
-  if (!senderDeviceId.ok) return senderDeviceId
-  const receiverDeviceId = stringField('receiver_device_id', MAX_SEALED_ID_LEN)
-  if (!receiverDeviceId.ok) return receiverDeviceId
-  const senderEphemeralPub = stringField('sender_ephemeral_x25519_pub_b64', 128, B64_PATTERN)
-  if (!senderEphemeralPub.ok) return senderEphemeralPub
-  const salt = stringField('salt_b64', 128, B64_PATTERN)
-  if (!salt.ok) return salt
-  const nonce = stringField('nonce_b64', 128, B64_PATTERN)
-  if (!nonce.ok) return nonce
-  const ciphertext = stringField('ciphertext_b64', MAX_SEALED_B64_LEN, B64_PATTERN)
-  if (!ciphertext.ok) return ciphertext
-
-  return {
-    ok: true,
-    envelope: {
-      envelope_type: SEALED_SERVICE_RPC_ENVELOPE_TYPE,
-      schema_version: SEALED_SERVICE_RPC_SCHEMA_VERSION,
-      handshake_id: handshakeId.value,
-      sender_device_id: senderDeviceId.value,
-      receiver_device_id: receiverDeviceId.value,
-      sender_ephemeral_x25519_pub_b64: senderEphemeralPub.value,
-      salt_b64: salt.value,
-      nonce_b64: nonce.value,
-      ciphertext_b64: ciphertext.value,
-    },
   }
 }

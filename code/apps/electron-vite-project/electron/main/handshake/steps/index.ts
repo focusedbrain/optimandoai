@@ -12,7 +12,6 @@ import { verifySenderDomain } from './domain'
 import { verifyWrdeskPolicyAnchor } from './policyAnchor'
 import { verifyInputLimits } from './inputLimits'
 import { verifyCapsuleHash } from './verifyCapsuleHash'
-import { verifyContextHashStep } from './verifyContextHash'
 import { checkStateTransition } from './stateTransition'
 import { verifyInternalCapsuleRouting } from './internalRoutingCapsule'
 import { verifyChainIntegrity } from './chainIntegrity'
@@ -35,7 +34,6 @@ export const HANDSHAKE_PIPELINE: readonly PipelineStep[] = Object.freeze([
   verifyWrdeskPolicyAnchor,
   verifyInputLimits,
   verifyCapsuleHash,
-  verifyContextHashStep,
   checkStateTransition,
   verifyInternalCapsuleRouting,
   verifyChainIntegrity,
@@ -61,7 +59,6 @@ export {
   verifyWrdeskPolicyAnchor,
   verifyInputLimits,
   verifyCapsuleHash,
-  verifyContextHashStep,
   checkStateTransition,
   verifyInternalCapsuleRouting,
   verifyChainIntegrity,

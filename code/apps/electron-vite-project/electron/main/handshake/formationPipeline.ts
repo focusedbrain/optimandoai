@@ -178,17 +178,12 @@ export function ingressMappingForSource(sourceType: SourceType | string): { ingr
   return SOURCE_INGRESS_MAP[sourceType] ?? UNMAPPED_SOURCE_INGRESS
 }
 
-// ── Wire → profile mapping (compat boundary) ─────────────────────────────────
-// Legacy v2 capsules carry no profile. The signed canonical v3 core carries
-// one. This is the SINGLE place a legacy wire value maps to a profile id.
+// ── Wire → profile mapping ────────────────────────────────────────────────────
+// The v4 core carries no profile; the receiver assigns it locally. This is the
+// SINGLE place a wire value maps to a profile id.
 
 export function profileIdForWireCapsule(capsule: Record<string, unknown>): { id: string; version: number } {
-  const envelope = capsule?.wr_canonical_v3 as { core?: { profile?: { id?: string; version?: number } } } | undefined
-  const p = envelope?.core?.profile
-  if (p && typeof p.id === 'string' && typeof p.version === 'number') {
-    return { id: p.id, version: p.version }
-  }
-  // Legacy wire compat mapping (same-principal pairing → internal_device, Q9).
+  // Same-principal pairing → internal_device (Q9).
   if (wireDeclaresSamePrincipal(capsule as any)) return { id: 'internal_device', version: 1 }
   return { id: 'legacy_v0', version: 1 }
 }
@@ -222,12 +217,11 @@ export type StageInboundResult = { staged: true; offerId: string } | { staged: f
  * touches the relationship store.
  */
 /**
- * The staging verdict. A v4 initiate is verified here again (self-signed, kid bound, hash = core
- * hash); a failure stores a suppressed row. Legacy initiates only reach this from the enforcement
- * pipeline after its legacy checks (removed with the legacy format in 7e).
+ * The staging verdict. The v4 initiate is verified here again (self-signed, kid bound, hash = core
+ * hash); a failure, or a capsule without its v4 wire, stores a suppressed row.
  */
 function stagingVerification(capsule: Record<string, unknown>, capsuleHash: string): { ok: true } | { ok: false; reason: string } {
-  if (!capsule || !('wire_v4' in capsule)) return { ok: true }
+  if (!capsule || !('wire_v4' in capsule)) return { ok: false, reason: 'v4_required' }
   const v = verifyWireV4(capsule.wire_v4, null)
   if (!v.ok) return { ok: false, reason: `v4_${v.reason}` }
   if (v.coreHash !== capsuleHash) return { ok: false, reason: 'v4_core_hash' }

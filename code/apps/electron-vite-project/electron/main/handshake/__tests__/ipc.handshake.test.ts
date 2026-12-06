@@ -6,7 +6,7 @@
  */
 
 import { signFirstContactV4 } from './v4TestSigner'
-import { createHandshakeHybridKeys } from '../hybridKeyStore'
+import { getHandshakePins } from '../peerKeyPins'
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   handleHandshakeRPC,
@@ -400,45 +400,44 @@ describe('Handshake IPC — handshake.refresh', () => {
   async function createActiveHandshake(): Promise<string> {
     const sender = senderSession()
     const receiver = receiverSession()
+    setSSOSessionProvider(() => sender)
 
-    const initiate = buildInitiateCapsule(sender, {
+    // Sender side: the real initiate path (creates the record, emits and records the v4 initiate).
+    const init = (await handleHandshakeRPC('handshake.initiate', {
       receiverUserId: receiver.wrdesk_user_id,
       receiverEmail: receiver.email,
-      reciprocal_allowed: true,
-    })
-    await submitCapsuleThroughConsentGate(JSON.stringify(initiate), db, receiver, {
-      sourceType: 'internal',
-      channelId: 'test',
-    })
+      fromAccountId: 'acct-1',
+    }, db)) as any
+    const handshakeId = init.handshake_id as string
+    const initiateCoreHash = getHandshakePins(db, handshakeId)?.initiate_core_hash
+    expect(initiateCoreHash, 'initiate core hash recorded').toMatch(/^[0-9a-f]{64}$/)
 
+    // Receiver side (its own key store): a signed v4 accept, ingested by the sender.
     const { capsule: accept } = buildAcceptCapsule(receiver, {
-      handshake_id: initiate.handshake_id,
+      handshake_id: handshakeId,
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'reciprocal',
-      initiator_capsule_hash: initiate.capsule_hash,
+      initiator_capsule_hash: initiateCoreHash!,
     })
-    await handleIngestionRPC(
+    const acceptRes = await handleIngestionRPC(
       'ingestion.ingest',
       {
-        rawInput: { body: JSON.stringify(accept), mime_type: 'application/vnd.beap+json' },
+        rawInput: { body: signFirstContactV4(accept, { initiateCoreHash: initiateCoreHash! }).json, mime_type: 'application/vnd.beap+json' },
         sourceType: 'internal',
         transportMeta: { channel_id: 'test' },
       },
       db,
       sender,
     )
+    expect(acceptRes.success, JSON.stringify(acceptRes)).toBe(true)
 
-    // Per design: ACCEPTED → ACTIVE requires context_sync roundtrip.
-    // For this unit test we bypass by directly setting ACTIVE so handshake.refresh can run.
-    const record = getHandshakeRecord(db, initiate.handshake_id)
-    if (record && record.state === HandshakeState.ACCEPTED) {
-      // v4 emission chains from this side's last sent core; seed one for the bypassed record.
-      updateHandshakeRecord(db, { ...record, state: HandshakeState.ACTIVE, last_seq_received: 1, last_capsule_hash_sent: 'c'.repeat(64) })
-      createHandshakeHybridKeys(db, initiate.handshake_id)
-    }
-
-    return initiate.handshake_id
+    // Per design: ACCEPTED → ACTIVE requires the context_sync round trip. This unit test
+    // bypasses it by setting ACTIVE so handshake.refresh can run.
+    const record = getHandshakeRecord(db, handshakeId)
+    expect(record?.state).toBe(HandshakeState.ACCEPTED)
+    updateHandshakeRecord(db, { ...record!, state: HandshakeState.ACTIVE })
+    return handshakeId
   }
 
   test('T6: refresh loads active record, builds refresh with blocks, sends email', async () => {

@@ -1138,7 +1138,17 @@ export async function handleHandshakeRPC(
       if (existing) {
         return { success: false, error: 'Handshake already exists', reason: 'HANDSHAKE_ALREADY_EXISTS' }
       }
-      const rebuildResult = canonicalRebuild(distribution.validated_capsule.capsule)
+      // Handshake v4: the invitation is staged only after its signature verifies (self-signed
+      // initiate, kid bound to the published key set). Older formats are refused here.
+      const validatedCapsule = distribution.validated_capsule.capsule as unknown as Record<string, unknown>
+      if (!validatedCapsule || !('wire_v4' in validatedCapsule)) {
+        return {
+          success: false,
+          error: 'This invitation was created by an older WR Desk version. Ask the sender to update and send a new one.',
+          reason: 'UNSUPPORTED_CAPSULE_VERSION',
+        }
+      }
+      const rebuildResult = canonicalRebuild(validatedCapsule)
       if (!rebuildResult.ok) {
         return { success: false, error: rebuildResult.reason ?? 'Canonical rebuild failed', reason: 'CANONICAL_REBUILD_FAILED' }
       }
@@ -1147,15 +1157,6 @@ export async function handleHandshakeRPC(
       // lands in the Connect-offer staging store — never the relationship
       // store. The record is created only when the user consents (accept).
       const rebuilt = rebuildResult.capsule as Record<string, any>
-      // Handshake v4: the invitation is staged only after its signature verifies (self-signed
-      // initiate, kid bound to the published key set). Older formats are refused here.
-      if (!rebuilt?.wire_v4) {
-        return {
-          success: false,
-          error: 'This invitation was created by an older WR Desk version. Ask the sender to update and send a new one.',
-          reason: 'UNSUPPORTED_CAPSULE_VERSION',
-        }
-      }
       const v4 = verifyWireV4(rebuilt.wire_v4, null)
       if (!v4.ok || v4.coreHash !== rebuilt.capsule_hash) {
         return { success: false, error: 'The invitation signature does not verify.', reason: 'SIGNATURE_INVALID' }

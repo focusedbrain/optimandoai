@@ -6,7 +6,8 @@
  *
  * Uses mocked email transport (captures sent capsules) and processes them
  * through the real pipeline on two separate mock databases (simulating two
- * machines/users).
+ * machines/users). Handshake v4: every capsule is the signed wire the RPCs and
+ * emitHandshakeV4 produce; each side's chain is committed when it is sent.
  *
  * T18: Full initiate → accept → refresh round-trip (mocked email gateway)
  */
@@ -30,15 +31,14 @@ import {
   _resetEmailSendFn,
 } from '../emailTransport'
 import {
-  buildInitiateCapsuleWithKeypair,
-  buildAcceptCapsule,
-  buildContextSyncCapsule,
+  buildContextSyncCapsuleWithContent,
   buildRefreshCapsule,
 } from '../capsuleBuilder'
-import { mockKeypairFields } from './mockKeypair'
+import { MOCK_EXTENSION_X25519_PUBLIC_B64, mockKeypairFields } from './mockKeypair'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
-import { updateHandshakeSigningKeys, updateHandshakeCounterpartyKey, updateHandshakeContextSyncEnqueued } from '../db'
+import { getHandshakeRecord } from '../db'
+import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
 
 function aliceSession(): SSOSession {
   return buildTestSession({
@@ -89,180 +89,121 @@ describe('BEAP E2E Round-Trip — Two-Party Flow', () => {
     const bob = bobSession()
 
     // ═══════════════════════════════════════════════════════════════════
-    // STEP 1: Alice initiates a handshake with Bob
+    // STEP 1: Alice initiates (RPC): her row is formed locally, the signed
+    // v4 initiate is mailed to Bob.
     // ═══════════════════════════════════════════════════════════════════
-    const { capsule: initiate, keypair: aliceKeypair } = buildInitiateCapsuleWithKeypair(alice, {
-      receiverUserId: bob.wrdesk_user_id,
-      receiverEmail: bob.email,
-      reciprocal_allowed: true,
-    })
+    setSSOSessionProvider(() => alice)
+    const init = (await handleHandshakeRPC(
+      'handshake.initiate',
+      { receiverUserId: bob.wrdesk_user_id, receiverEmail: bob.email, fromAccountId: 'acct-alice-1' },
+      aliceDb,
+    )) as any
+    expect(init.success, JSON.stringify(init)).toBe(true)
+    const handshakeId: string = init.handshake_id
+    expect(sentEmails).toHaveLength(1)
+    expect(aliceDb.getHandshake(handshakeId)?.state).toBe(HandshakeState.PENDING_ACCEPT)
 
-    // Alice submits to her own pipeline (creates initiator record)
-    // Note: this will fail ownership check because sender === session.
-    // In real-world flow, the initiator's record is NOT created locally via pipeline;
-    // we simulate it by directly submitting the capsule to Bob's DB.
-
-    // Bob receives the initiate capsule via email
-    const bobInitResult = await submitCapsule(JSON.stringify(initiate), bobDb, bob)
+    // Bob receives the initiate via email
+    const bobInitResult = await submitCapsule(sentEmails[0].body, bobDb, bob)
     expect(bobInitResult.success).toBe(true)
     expect(bobInitResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.PENDING_REVIEW)
     expect(bobInitResult.handshake_result?.handshakeRecord?.local_role).toBe('acceptor')
 
     // ═══════════════════════════════════════════════════════════════════
-    // STEP 2: Bob accepts the handshake
+    // STEP 2: Bob accepts (RPC); Alice receives the signed accept.
     // ═══════════════════════════════════════════════════════════════════
-    const { capsule: accept, keypair: bobKeypair } = buildAcceptCapsule(bob, {
-      handshake_id: initiate.handshake_id,
-      initiatorUserId: alice.wrdesk_user_id,
-      initiatorEmail: alice.email,
-      sharing_mode: 'reciprocal',
-      initiator_capsule_hash: initiate.capsule_hash,
-    })
+    setSSOSessionProvider(() => bob)
+    const acc = (await handleHandshakeRPC(
+      'handshake.accept',
+      {
+        handshake_id: handshakeId,
+        sharing_mode: 'reciprocal',
+        fromAccountId: 'acct-bob-1',
+        senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
+      },
+      bobDb,
+    )) as any
+    expect(acc.success, JSON.stringify(acc)).toBe(true)
+    expect(sentEmails).toHaveLength(2)
+    expect(bobDb.getHandshake(handshakeId)?.state).toBe(HandshakeState.ACCEPTED)
 
-    // Alice receives the accept capsule via email
-    // First, Alice needs the initiate record — submit initiate to Alice's DB
-    // In production, Alice's record was created when she first initiated.
-    // Simulate: submit initiate to Alice's DB from Bob's perspective (as receiver session = alice)
-    // Actually, Alice's record needs to be created. Let's submit the initiate capsule
-    // to Alice's DB with Alice as the local user. The ownership step requires
-    // sender_wrdesk_user_id !== ssoSession.wrdesk_user_id. Since sender IS alice,
-    // this would fail. Instead, we need to submit the capsule as if Alice received
-    // it from herself — which is what submitCapsuleViaRpc does in handshake.initiate.
-    // For the test, we bypass this by directly creating a PENDING_ACCEPT record on Alice's side.
-
-    // Actually, in the real flow via handshake.initiate IPC:
-    // The IPC handler calls submitCapsuleViaRpc(capsule, db, session) which
-    // submits the capsule with the sender's own session. The pipeline then sees
-    // sender === local_user and the ownership check step will fail.
-    //
-    // This is by design: the initiator's record creation needs special handling.
-    // For now, let's simulate the two-party flow as intended:
-    // Alice's initiate is only for Bob. Alice needs to receive the ACCEPT back
-    // to create her record.
-
-    // Submit accept to Alice's DB — Alice doesn't have a record yet,
-    // but the accept capsule references the handshake_id. The pipeline
-    // will look for the handshake record and not find it.
-    // We need to first submit the initiate to ALICE's DB with a DIFFERENT session
-    // so the ownership step passes, effectively "pre-creating" the record.
-
-    // The cleanest approach: submit initiate to Alice's DB with bob's session
-    // (as if Bob received it — but really we're seeding Alice's DB)
-    // Then submit accept to Alice's DB with alice's session.
-
-    // Actually, in the two-machine model:
-    // Machine A (Alice): sends initiate → creates local record via local pipeline
-    // Machine B (Bob): receives initiate → PENDING_ACCEPT
-    // Machine B (Bob): sends accept → Alice receives → updates to ACTIVE
-
-    // The ownership check requires sender ≠ localUser. So Alice can't self-submit
-    // her own initiate. In practice, the IPC handler should handle this differently.
-    // For this test, let's simulate by having Bob also seed Alice's DB.
-
-    // Seed Alice's DB: submit initiate as if Bob received it (so Alice has a record too)
-    const aliceInitResult = await submitCapsule(JSON.stringify(initiate), aliceDb, bob)
-    expect(aliceInitResult.success).toBe(true)
-
-    // Now submit Bob's accept to Alice's DB
-    const aliceAcceptResult = await submitCapsule(JSON.stringify(accept), aliceDb, alice)
-    expect(aliceAcceptResult.success).toBe(true)
+    const aliceAcceptResult = await submitCapsule(sentEmails[1].body, aliceDb, alice)
+    expect(aliceAcceptResult.success, JSON.stringify(aliceAcceptResult.handshake_result ?? aliceAcceptResult)).toBe(true)
     // Per design: accept → ACCEPTED; ACTIVE only after context_sync roundtrip
     expect(aliceAcceptResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACCEPTED)
     expect(aliceAcceptResult.handshake_result?.handshakeRecord?.sharing_mode).toBe('reciprocal')
 
-    // Also submit accept to Bob's own DB so his record transitions too
-    const bobAcceptResult = await submitCapsule(JSON.stringify(accept), bobDb, alice)
-    // Bob already has a PENDING_ACCEPT record. Accept from bob (sender) processed
-    // with alice's session (local user ≠ sender) → ACCEPTED (ACTIVE after context_sync)
-    expect(bobAcceptResult.success).toBe(true)
-    expect(bobAcceptResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACCEPTED)
-
-    const handshakeId = initiate.handshake_id
-    updateHandshakeSigningKeys(aliceDb, handshakeId, { local_public_key: aliceKeypair.publicKey, local_private_key: aliceKeypair.privateKey })
-    updateHandshakeSigningKeys(bobDb, handshakeId, { local_public_key: bobKeypair.publicKey, local_private_key: bobKeypair.privateKey })
-    updateHandshakeCounterpartyKey(bobDb, handshakeId, aliceKeypair.publicKey)
-    // Phase B: Alice also needs Bob's key registered to verify Bob's context_sync.
-    updateHandshakeCounterpartyKey(aliceDb, handshakeId, bobKeypair.publicKey)
-
     // ═══════════════════════════════════════════════════════════════════
-    // STEP 3a: Both parties send context-sync (first post-activation required)
-    // Build both capsules from post-accept state (last_seq_received=0) so each
-    // has seq 1. Order of submission: Alice→Bob, then Bob→Alice.
+    // STEP 3a: Both parties send context_sync (seq 1 on each chain). Each
+    // side's own context_sync is sent first: ACCEPTED → ACTIVE needs
+    // last_seq_sent >= 1 on the receiving side.
     // ═══════════════════════════════════════════════════════════════════
-    const aliceRecordAfterAccept = aliceDb.getHandshake(initiate.handshake_id)
-    const bobRecordAfterAccept = bobDb.getHandshake(initiate.handshake_id)
-    expect(aliceRecordAfterAccept).toBeTruthy()
-    expect(bobRecordAfterAccept).toBeTruthy()
-
-    const aliceContextSync = buildContextSyncCapsule(alice, {
-      handshake_id: initiate.handshake_id,
-      counterpartyUserId: bob.wrdesk_user_id,
-      counterpartyEmail: bob.email,
-      last_seq_received: aliceRecordAfterAccept!.last_seq_received ?? 0,
-      last_capsule_hash_received: aliceRecordAfterAccept!.last_capsule_hash_received ?? '',
-      context_blocks: [],
-      local_public_key: aliceKeypair.publicKey,
-      local_private_key: aliceKeypair.privateKey,
-    })
-    const bobContextSync = buildContextSyncCapsule(bob, {
-      handshake_id: initiate.handshake_id,
-      counterpartyUserId: alice.wrdesk_user_id,
-      counterpartyEmail: alice.email,
-      last_seq_received: bobRecordAfterAccept!.last_seq_received ?? 0,
-      last_capsule_hash_received: bobRecordAfterAccept!.last_capsule_hash_received ?? '',
-      context_blocks: [],
-      local_public_key: bobKeypair.publicKey,
-      local_private_key: bobKeypair.privateKey,
-    })
-    expect(aliceContextSync.capsule_type).toBe('context_sync')
+    const contextSync = (db: any, who: SSOSession, peer: SSOSession) => {
+      const rec = getHandshakeRecord(db, handshakeId)!
+      const { capsule, sealBlocks } = buildContextSyncCapsuleWithContent(who, {
+        handshake_id: handshakeId,
+        counterpartyUserId: peer.wrdesk_user_id,
+        counterpartyEmail: peer.email,
+        last_seq_sent: rec.last_seq_sent ?? 0,
+        last_seq_received: rec.last_seq_received ?? 0,
+        last_capsule_hash_received: rec.last_capsule_hash_received,
+        context_blocks: [],
+        local_public_key: rec.local_public_key!,
+        local_private_key: rec.local_private_key!,
+      })
+      return emitHandshakeV4(db, capsule, { sealBlocks })
+    }
+    const aliceContextSync = contextSync(aliceDb, alice, bob)
+    commitSentV4(aliceDb, aliceContextSync)
+    const bobContextSync = contextSync(bobDb, bob, alice)
+    commitSentV4(bobDb, bobContextSync)
+    expect(aliceContextSync.wire.capsule_type).toBe('context_sync')
     expect(aliceContextSync.seq).toBe(1)
     expect(bobContextSync.seq).toBe(1)
 
-    // Phase B: ACCEPTED → ACTIVE requires last_seq_sent >= 1 on the receiving side.
-    // Register each party's outbound context_sync as "sent" before the peer processes it.
-    updateHandshakeContextSyncEnqueued(bobDb, handshakeId, 1, bobContextSync.capsule_hash)
-    const bobContextSyncResult = await submitCapsule(JSON.stringify(aliceContextSync), bobDb, bob)
-    expect(bobContextSyncResult.success).toBe(true)
+    const bobContextSyncResult = await submitCapsule(JSON.stringify(aliceContextSync.wire), bobDb, bob)
+    expect(bobContextSyncResult.success, JSON.stringify(bobContextSyncResult.handshake_result ?? bobContextSyncResult)).toBe(true)
     expect(bobContextSyncResult.handshake_result?.handshakeRecord?.last_seq_received).toBe(1)
     // context_sync (seq 1) received → ACCEPTED → ACTIVE
     expect(bobContextSyncResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
 
-    updateHandshakeContextSyncEnqueued(aliceDb, handshakeId, 1, aliceContextSync.capsule_hash)
-    const aliceContextSyncResult = await submitCapsule(JSON.stringify(bobContextSync), aliceDb, alice)
-    expect(aliceContextSyncResult.success).toBe(true)
+    const aliceContextSyncResult = await submitCapsule(JSON.stringify(bobContextSync.wire), aliceDb, alice)
+    expect(aliceContextSyncResult.success, JSON.stringify(aliceContextSyncResult.handshake_result ?? aliceContextSyncResult)).toBe(true)
     expect(aliceContextSyncResult.handshake_result?.handshakeRecord?.last_seq_received).toBe(1)
-    // context_sync (seq 1) received → ACCEPTED → ACTIVE
     expect(aliceContextSyncResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
 
     // ═══════════════════════════════════════════════════════════════════
-    // STEP 3c: Alice sends a refresh with context block proofs
-    // prev_hash must be the hash of the last capsule Bob received from Alice
-    // (= Alice's context-sync), not what Alice received from Bob.
+    // STEP 3c: Alice sends a refresh with context block proofs. Its
+    // prev_core_hash links to Alice's own context_sync (her chain).
     // ═══════════════════════════════════════════════════════════════════
-    const aliceRecord = aliceDb.getHandshake(initiate.handshake_id)
-    expect(aliceRecord).toBeTruthy()
+    const aliceRecord = getHandshakeRecord(aliceDb, handshakeId)!
+    const refresh = emitHandshakeV4(
+      aliceDb,
+      buildRefreshCapsule(alice, {
+        handshake_id: handshakeId,
+        counterpartyUserId: bob.wrdesk_user_id,
+        counterpartyEmail: bob.email,
+        last_seq_sent: aliceRecord.last_seq_sent ?? 0,
+        last_seq_received: aliceRecord.last_seq_received ?? 0,
+        last_capsule_hash_received: aliceRecord.last_capsule_hash_received,
+        context_block_proofs: [
+          { block_id: 'blk_aabb0011223344', block_hash: 'b'.repeat(64) },
+          { block_id: 'blk_ccdd5566778899', block_hash: 'c'.repeat(64) },
+        ],
+        local_public_key: aliceRecord.local_public_key!,
+        local_private_key: aliceRecord.local_private_key!,
+      }),
+    )
+    commitSentV4(aliceDb, refresh)
 
-    const refresh = buildRefreshCapsule(alice, {
-      handshake_id: initiate.handshake_id,
-      counterpartyUserId: bob.wrdesk_user_id,
-      counterpartyEmail: bob.email,
-      last_seq_received: aliceRecord!.last_seq_received ?? 0,
-      last_capsule_hash_received: aliceContextSync.capsule_hash,
-      context_block_proofs: [
-        { block_id: 'blk_aabb0011223344', block_hash: 'b'.repeat(64) },
-        { block_id: 'blk_ccdd5566778899', block_hash: 'c'.repeat(64) },
-      ],
-      local_public_key: aliceKeypair.publicKey,
-      local_private_key: aliceKeypair.privateKey,
-    })
-
-    expect(refresh.capsule_type).toBe('refresh')
-    expect(refresh.context_block_proofs).toHaveLength(2)
+    expect(refresh.wire.capsule_type).toBe('refresh')
+    expect(refresh.wire.core.context_block_proofs).toHaveLength(2)
     expect(refresh.seq).toBe(2)
+    expect(refresh.wire.core.prev_core_hash).toBe(aliceContextSync.coreHash)
 
     // Bob receives and processes the refresh
-    const bobRefreshResult = await submitCapsule(JSON.stringify(refresh), bobDb, bob)
-    expect(bobRefreshResult.success).toBe(true)
+    const bobRefreshResult = await submitCapsule(JSON.stringify(refresh.wire), bobDb, bob)
+    expect(bobRefreshResult.success, JSON.stringify(bobRefreshResult.handshake_result ?? bobRefreshResult)).toBe(true)
     expect(bobRefreshResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
     expect(bobRefreshResult.handshake_result?.blocksStored).toBe(2)
   })

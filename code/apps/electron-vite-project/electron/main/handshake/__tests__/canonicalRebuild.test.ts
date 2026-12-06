@@ -3,10 +3,20 @@
  *
  * Verifies allowlist enforcement, denied field rejection, proof validation,
  * sanitization, size limits, and correct canonical output construction.
+ *
+ * Handshake v4: canonicalRebuild only accepts `{ wire_v4 }` and rebuilds the view of the
+ * wire's core. These tests wrap their flat fixtures in a structurally valid v4 wire
+ * (random keys and signatures: Gate 2 checks structure, enforcement checks signatures).
  */
 
 import { describe, it, expect } from 'vitest'
 import { canonicalRebuild } from '../canonicalRebuild'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
+
+/** Gate 2 input for a flat test capsule: the validator output carrying its v4 wire. */
+function rebuild(flat: Record<string, unknown>) {
+  return canonicalRebuild({ wire_v4: toV4Wire(flat) })
+}
 
 function buildValidCapsule(overrides?: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -49,7 +59,7 @@ describe('canonicalRebuild', () => {
   // Test 1: Unknown field is silently ignored, capsule accepted
   it('should accept a valid capsule and ignore unknown fields', () => {
     const raw = buildValidCapsule({ evil: 'payload', extra_field: 42 })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect((result.capsule as any).evil).toBeUndefined()
@@ -64,7 +74,7 @@ describe('canonicalRebuild', () => {
     const raw = buildValidCapsule({
       context_blocks: [{ block_id: 'blk_abc', payload: 'secret data' }],
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toContain('context_blocks')
@@ -83,7 +93,7 @@ describe('canonicalRebuild', () => {
       }],
       context_commitment: 'b'.repeat(64),
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.capsule.context_blocks).toHaveLength(1)
@@ -95,7 +105,7 @@ describe('canonicalRebuild', () => {
   // Test 3: data (denied field) → REJECT
   it('should reject capsule with "data" field (denied field)', () => {
     const raw = buildValidCapsule({ data: 'malicious content' })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toBe('data')
@@ -106,7 +116,7 @@ describe('canonicalRebuild', () => {
   // Test 4: Invalid handshake_id format → REJECT
   it('should reject handshake_id with SQL injection attempt', () => {
     const raw = buildValidCapsule({ handshake_id: "hs-'; DROP TABLE" })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toBe('handshake_id')
@@ -116,7 +126,7 @@ describe('canonicalRebuild', () => {
   // Test 5: Null bytes in sender_id → stripped, then regex check
   it('should strip null bytes from sender_id and validate', () => {
     const raw = buildValidCapsule({ sender_id: 'user\u0000-001' })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.capsule.sender_id).toBe('user-001')
@@ -126,7 +136,7 @@ describe('canonicalRebuild', () => {
   // Test 6: 100MB capsule → REJECT at size limit
   it('should reject capsule exceeding 64KB size limit', () => {
     const raw = buildValidCapsule({ wrdesk_policy_hash: 'x'.repeat(200_000) })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.reason).toContain('byte limit')
@@ -136,10 +146,10 @@ describe('canonicalRebuild', () => {
   // Test 7: Valid capsule round-trip
   it('should produce a valid canonical capsule from a correct input', () => {
     const raw = buildValidCapsule()
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
-      expect(result.capsule.schema_version).toBe(2)
+      expect(result.capsule.schema_version).toBe(4)
       expect(result.capsule.capsule_type).toBe('initiate')
       expect(result.capsule.sender_id).toBe('user-001')
       expect(result.capsule.senderIdentity.email).toBe('alice@example.com')
@@ -158,7 +168,7 @@ describe('canonicalRebuild', () => {
     ]
     for (const field of deniedFields) {
       const raw = buildValidCapsule({ [field]: 'anything' })
-      const result = canonicalRebuild(raw)
+      const result = rebuild(raw)
       expect(result.ok).toBe(false)
       if (!result.ok) {
         expect(result.field).toBe(field)
@@ -174,7 +184,7 @@ describe('canonicalRebuild', () => {
         { block_id: 'blk_1234567890abcdef', block_hash: 'c'.repeat(64) },
       ],
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.capsule.context_block_proofs).toHaveLength(2)
@@ -189,7 +199,7 @@ describe('canonicalRebuild', () => {
         { block_id: 'blk_abc', block_hash: 'not-a-valid-hash' },
       ],
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toContain('context_block_proofs')
@@ -198,8 +208,9 @@ describe('canonicalRebuild', () => {
 
   // Test 11: Missing required fields rejected
   it('should reject capsule missing required fields', () => {
-    const raw = { schema_version: 1, capsule_type: 'initiate' }
-    const result = canonicalRebuild(raw)
+    const raw = buildValidCapsule()
+    delete raw.sender_email
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.reason).toContain('Missing required field')
@@ -212,7 +223,7 @@ describe('canonicalRebuild', () => {
       capsule_type: 'accept',
       sharing_mode: 'reciprocal',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.capsule.sharing_mode).toBe('reciprocal')
@@ -238,7 +249,7 @@ describe('canonicalRebuild', () => {
       sender_computer_name: 'StudioWorkstation',
       receiver_computer_name: 'IsolatedSandbox',
     })
-    const first = canonicalRebuild(raw)
+    const first = rebuild(raw)
     expect(first.ok).toBe(true)
     if (!first.ok) return
     expect(first.capsule.handshake_type).toBe('internal')
@@ -264,7 +275,7 @@ describe('canonicalRebuild', () => {
       sender_computer_name: 'H',
       receiver_computer_name: 'S',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toBe('receiver_pairing_code')
@@ -281,7 +292,7 @@ describe('canonicalRebuild', () => {
       sender_computer_name: 'StudioWorkstation',
       receiver_pairing_code: '482917',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.capsule.handshake_type).toBe('internal')
@@ -302,7 +313,7 @@ describe('canonicalRebuild', () => {
       sender_computer_name: 'StudioWorkstation',
       receiver_pairing_code: '12345',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toBe('receiver_pairing_code')
@@ -318,7 +329,7 @@ describe('canonicalRebuild', () => {
       sender_computer_name: 'StudioWorkstation',
       receiver_pairing_code: '482917',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toBe('receiver_device_id')
@@ -335,7 +346,7 @@ describe('canonicalRebuild', () => {
       sender_computer_name: 'BoxA',
       receiver_computer_name: 'BoxB',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toBe('handshake_type')
@@ -346,7 +357,7 @@ describe('canonicalRebuild', () => {
     const raw = buildValidCapsule({
       sender_device_id: 'optional-orchestrator-id',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.capsule.sender_device_id).toBe('optional-orchestrator-id')
@@ -360,8 +371,32 @@ describe('canonicalRebuild', () => {
       sender_device_id: 'x',
       receiver_device_id: 'y',
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(true)
+  })
+
+  it('refuses a flat capsule (no v4 wire)', () => {
+    const result = canonicalRebuild(buildValidCapsule())
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.field).toBe('wire_v4')
+  })
+
+  it('refuses a v4 wire whose core carries a legacy signature field', () => {
+    const wire = toV4Wire(buildValidCapsule()) as { core: Record<string, unknown> }
+    wire.core.sender_public_key = 'a'.repeat(64)
+    const result = canonicalRebuild({ wire_v4: wire })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.field).toBe('wire_v4')
+  })
+
+  it('rebuilds from the core only: members beside wire_v4 are ignored', () => {
+    const result = canonicalRebuild({ wire_v4: toV4Wire(buildValidCapsule()), evil: 'payload', capsule_hash: 'f'.repeat(64) })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect((result.capsule as any).evil).toBeUndefined()
+      expect(result.capsule.capsule_hash).not.toBe('f'.repeat(64))
+      expect(result.capsule.capsule_hash).toMatch(/^[0-9a-f]{64}$/)
+    }
   })
 
   // Test 15: Invalid email in senderIdentity
@@ -375,7 +410,7 @@ describe('canonicalRebuild', () => {
         wrdesk_user_id: 'user-001',
       },
     })
-    const result = canonicalRebuild(raw)
+    const result = rebuild(raw)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toContain('senderIdentity.email')

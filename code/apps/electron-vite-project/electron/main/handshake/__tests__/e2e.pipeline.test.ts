@@ -27,6 +27,7 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import {
   buildInitiateCapsule,
+  buildInitiateCapsuleWithKeypair,
   buildAcceptCapsule,
   buildRefreshCapsule,
   buildRevokeCapsule,
@@ -47,6 +48,10 @@ import {
   uninstallInMemoryConnectOffers,
   submitCapsuleThroughConsentGate,
 } from './connectOfferConsentTestKit'
+import { signFirstContactV4 } from './v4TestSigner'
+import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
+import { viewFromCoreV4 } from '../coreV4'
+import { formInitiatorRelationship } from '../formationPipeline'
 
 beforeEach(() => installInMemoryConnectOffers())
 afterEach(() => uninstallInMemoryConnectOffers())
@@ -79,6 +84,35 @@ async function submitCapsule(capsule: any, db: any, session: SSOSession) {
     sourceType: 'internal',
     channelId: 'test',
   })
+}
+
+/**
+ * Handshake v4, two machines: the initiator's row is formed on senderDb from the signed view
+ * (as handshake.initiate does), the receiver ingests the signed initiate on receiverDb.
+ */
+async function seedSignedInitiate(
+  sender: SSOSession,
+  receiver: SSOSession,
+  senderDb: any,
+  receiverDb: any,
+  opts: { reciprocal_allowed?: boolean } = {},
+) {
+  const { capsule: initiate, keypair } = buildInitiateCapsuleWithKeypair(sender, {
+    receiverUserId: receiver.wrdesk_user_id,
+    receiverEmail: receiver.email,
+    ...(opts.reciprocal_allowed !== undefined ? { reciprocal_allowed: opts.reciprocal_allowed } : {}),
+  })
+  const emitted = emitHandshakeV4(senderDb, initiate)
+  const signedView = { ...initiate, ...viewFromCoreV4(emitted.wire.core, emitted.coreHash) } as typeof initiate
+  const persisted = formInitiatorRelationship(senderDb, signedView, sender, [], keypair, {
+    capture_method: 'assisted_email',
+    ingress_path: 'beap_invitation',
+    source_reference: receiver.email,
+  })
+  expect(persisted.success).toBe(true)
+  commitSentV4(senderDb, emitted)
+  const initResult = await submitCapsule(emitted.wire, receiverDb, receiver)
+  return { initiate, initiateCoreHash: emitted.coreHash, initResult }
 }
 
 // ── Tests ──
@@ -147,7 +181,8 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
       receiverEmail: receiver.email,
     })
 
-    // Tamper: override seq to 1 (simulates incorrect builder behavior)
+    // Tamper: override seq to 1 (simulates incorrect builder behavior). A v4 initiate with seq 1
+    // cannot be built (the wire structure requires seq 0), so this one is refused before the pipeline.
     const tamperedCapsule = { ...capsule, seq: 1 }
 
     const result = await submitCapsule(tamperedCapsule, db, receiver)
@@ -180,7 +215,7 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     expect(capsule.sharing_mode).toBeUndefined()
     expect(capsule.prev_hash).toBeUndefined()
 
-    const result = await submitCapsule(capsule, db, receiver)
+    const result = await submitCapsule(signFirstContactV4(capsule).wire, db, receiver)
 
     expect(result.distribution_target).toBe('handshake_pipeline')
     expect(result.success).toBe(true)
@@ -195,13 +230,10 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     const sender = senderSession()
     const receiver = receiverSession()
 
-    // Step 1: initiate (received by receiver)
-    const initiate = buildInitiateCapsule(sender, {
-      receiverUserId: receiver.wrdesk_user_id,
-      receiverEmail: receiver.email,
-    })
-
-    const initResult = await submitCapsule(initiate, db, receiver)
+    // Step 1: initiate (sent from senderDb, received by receiver on db)
+    const senderDb = createHandshakeTestDb()
+    migrateIngestionTables(senderDb)
+    const { initiate, initiateCoreHash, initResult } = await seedSignedInitiate(sender, receiver, senderDb, db)
     expect(initResult.success).toBe(true)
     expect(initResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.PENDING_REVIEW)
 
@@ -219,7 +251,7 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     expect(accept.sharing_mode).toBe('receive-only')
     expect(accept.prev_hash).toBeUndefined()
 
-    const acceptResult = await submitCapsule(accept, db, sender)
+    const acceptResult = await submitCapsule(signFirstContactV4(accept, { initiateCoreHash }).wire, senderDb, sender)
 
     expect(acceptResult.success).toBe(true)
     const hs = acceptResult.handshake_result
@@ -233,12 +265,9 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     const receiver = receiverSession()
 
     // reciprocal_allowed: true on initiate allows the acceptor to choose reciprocal sharing
-    const initiate = buildInitiateCapsule(sender, {
-      receiverUserId: receiver.wrdesk_user_id,
-      receiverEmail: receiver.email,
-      reciprocal_allowed: true,
-    })
-    await submitCapsule(initiate, db, receiver)
+    const senderDb = createHandshakeTestDb()
+    migrateIngestionTables(senderDb)
+    const { initiate, initiateCoreHash } = await seedSignedInitiate(sender, receiver, senderDb, db, { reciprocal_allowed: true })
 
     const { capsule: accept } = buildAcceptCapsule(receiver, {
       handshake_id: initiate.handshake_id,
@@ -247,7 +276,7 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
       sharing_mode: 'reciprocal',
       initiator_capsule_hash: initiate.capsule_hash,
     })
-    const result = await submitCapsule(accept, db, sender)
+    const result = await submitCapsule(signFirstContactV4(accept, { initiateCoreHash }).wire, senderDb, sender)
 
     expect(result.success).toBe(true)
     // Per design: accept → ACCEPTED; ACTIVE only after context_sync roundtrip
@@ -259,7 +288,9 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
   test('P4: duplicate initiate capsule (same hash) is deduped by pipeline', async () => {
     const sender = senderSession()
     const receiver = receiverSession()
-    const initiate = buildInitiateCapsule(sender, { receiverUserId: receiver.wrdesk_user_id, receiverEmail: receiver.email })
+    const initiate = signFirstContactV4(
+      buildInitiateCapsule(sender, { receiverUserId: receiver.wrdesk_user_id, receiverEmail: receiver.email }),
+    ).wire
 
     const first = await submitCapsule(initiate, db, receiver)
     expect(first.success).toBe(true)
@@ -281,7 +312,7 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
 
     // No manual migrateHandshakeTables — ensureHandshakeMigration must run automatically
     const capsule = buildInitiateCapsule(sender, { receiverUserId: receiver.wrdesk_user_id, receiverEmail: receiver.email })
-    const result = await submitCapsule(capsule, freshDb, receiver)
+    const result = await submitCapsule(signFirstContactV4(capsule).wire, freshDb, receiver)
 
     // If migration didn't run the DB call would throw; success means tables existed
     expect(result.success).toBe(true)
@@ -294,7 +325,7 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     const receiver = receiverSession()
     const capsule = buildInitiateCapsule(sender, { receiverUserId: receiver.wrdesk_user_id, receiverEmail: receiver.email })
 
-    const result = await submitCapsuleViaRpc(capsule, db, receiver)
+    const result = await submitCapsuleViaRpc(signFirstContactV4(capsule).wire, db, receiver)
 
     expect(result.success).toBe(true)
     expect(result.distribution_target).toBe('handshake_pipeline')
@@ -312,7 +343,7 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     // Build capsule to a different user, but submit with same identity as sender
     const capsule = buildInitiateCapsule(sender, { receiverUserId: 'some-other-user', receiverEmail: 'other@example.com' })
 
-    const result = await submitCapsule(capsule, db, sender) // same as sender — ownership violation
+    const result = await submitCapsule(signFirstContactV4(capsule).wire, db, sender) // same as sender — ownership violation
 
     expect(result.success).toBe(false)
     if (result.handshake_result) {

@@ -14,6 +14,10 @@
  * from backoff timing, the test resets the row to 'pending' after restart to stand
  * in for the heal tick, then drains. The drain itself is the real production path.
  *
+ * Handshake v4: the capsules are signed {capsule_type, core, sig} context_sync wires (the relay
+ * refuses flat handshake capsules). Only the relay sees them here, so a throwaway sender key
+ * store signs them (signedRelayWireV4); the relay checks structure, the receiver the signature.
+ *
  * Run under Electron's Node ABI: `pnpm test:native-db <thisFile>`.
  */
 
@@ -26,6 +30,7 @@ import { migrateIngestionTables } from '../../ingestion/persistenceDb'
 import { upsertP2PConfig } from '../../p2p/p2pConfig'
 import { enqueueOutboundCapsule, processOutboundQueue } from '../outboundQueue'
 import { buildInitiateCapsuleWithKeypair, buildContextSyncCapsule } from '../capsuleBuilder'
+import { signedRelayWireV4 } from './v4RigHelpers'
 import { buildTestSession } from '../sessionFactory'
 import type { SSOSession } from '../types'
 
@@ -78,7 +83,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
     const hsId = initiate.handshake_id
     expect((await registerHs(relay, hsId, alice.email, bob.email)).status).toBe(200)
 
-    const cs1 = buildContextSyncCapsule(alice, {
+    const cs1Flat = buildContextSyncCapsule(alice, {
       handshake_id: hsId,
       counterpartyUserId: bob.wrdesk_user_id,
       counterpartyEmail: bob.email,
@@ -88,6 +93,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
       local_public_key: aliceKeys.publicKey,
       local_private_key: aliceKeys.privateKey,
     })
+    const cs1 = signedRelayWireV4(cs1Flat as unknown as Record<string, unknown>, 'a'.repeat(64))
     const before = await relay.request('POST', '/beap/capsule', { auth: ALICE_TOKEN, contentType: 'application/json', body: JSON.stringify(cs1) })
     expect([200, 202]).toContain(before.status)
 
@@ -138,7 +144,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
     const hsId = initiate.handshake_id
     expect((await registerHs(relay, hsId, alice.email, bob.email)).status).toBe(200)
 
-    const cs = buildContextSyncCapsule(alice, {
+    const csFlat = buildContextSyncCapsule(alice, {
       handshake_id: hsId,
       counterpartyUserId: bob.wrdesk_user_id,
       counterpartyEmail: bob.email,
@@ -148,6 +154,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
       local_public_key: aliceKeys.publicKey,
       local_private_key: aliceKeys.privateKey,
     })
+    const cs = signedRelayWireV4(csFlat as unknown as Record<string, unknown>, 'b'.repeat(64))
     const target = `${relay.baseUrl()}/beap/capsule`
     expect(enqueueOutboundCapsule(clientDb, hsId, target, cs).enqueued).toBe(true)
 

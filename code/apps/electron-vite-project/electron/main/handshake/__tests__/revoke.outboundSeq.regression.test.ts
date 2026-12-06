@@ -29,13 +29,16 @@ describe('Revoke outbound sequence', () => {
 
     expect(revoke.seq).toBe(2)
 
-    // Receiver state: they already ingested our context_sync at seq 1.
+    // Receiver state: they already ingested our context_sync at seq 1. In v4 the revoke's
+    // prev_core_hash is the hash of that context_sync core (our sent chain), which the
+    // receiver recorded as last_capsule_hash_received.
     const ctx = buildCtx({
       input: buildVerifiedCapsuleInput({
         capsuleType: 'handshake-revoke',
+        schema_version: 4,
         seq: revoke.seq,
         sender_wrdesk_user_id: 'sender-user-001',
-        prev_hash: undefined,
+        prev_hash: lastHash,
       }),
       handshakeRecord: buildActiveHandshakeRecord({
         last_seq_received: 1,

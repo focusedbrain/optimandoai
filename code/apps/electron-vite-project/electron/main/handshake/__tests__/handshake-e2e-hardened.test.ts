@@ -41,8 +41,16 @@ import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import { canonicalRebuild } from '../canonicalRebuild'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
-import { updateHandshakeSigningKeys } from '../db'
 import { signFirstContactV4 } from './v4TestSigner'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
+
+/**
+ * Gate 2 input for a flat capsule: the validator output carrying a structurally valid v4 wire
+ * (Gate 2 checks structure; enforcement checks signatures).
+ */
+function rebuildV4(flat: Record<string, unknown>) {
+  return canonicalRebuild({ wire_v4: toV4Wire(flat) })
+}
 
 function aliceSession(): SSOSession {
   return buildTestSession({
@@ -164,7 +172,7 @@ describe('Handshake E2E — Hardened', () => {
     const bob = bobSession()
 
     const capsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    const capsuleJson = JSON.stringify(capsule)
+    const capsuleJson = signFirstContactV4(capsule).json
 
     const result = await submitCapsule(capsuleJson, bobDb, bob)
     expect(result.success).toBe(true)
@@ -181,10 +189,8 @@ describe('Handshake E2E — Hardened', () => {
     const bob = bobSession()
 
     const capsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    const rawObj = JSON.parse(JSON.stringify(capsule))
-    rawObj.data = 'malicious data'
-
-    const result = await submitCapsule(JSON.stringify(rawObj), bobDb, bob)
+    // The denied field sits inside the signed core: the signature is valid, Gate 2 still refuses.
+    const result = await submitCapsule(signFirstContactV4({ ...capsule, data: 'malicious data' }).json, bobDb, bob)
     expect(result.success).toBe(false)
     // Gate 2 rejects denied fields; client receives generic "Capsule rejected"
     expect(result.error).toContain('Capsule rejected')
@@ -281,7 +287,7 @@ describe('Handshake E2E — Hardened', () => {
     rawObj.evil_field = 'should_be_removed'
     rawObj.another_unknown = { nested: true }
 
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect((result.capsule as any).evil_field).toBeUndefined()
@@ -298,10 +304,7 @@ describe('Handshake E2E — Hardened', () => {
     // Build a valid capsule then pad it past 64KB
     const alice = aliceSession()
     const capsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    const rawObj = JSON.parse(JSON.stringify(capsule))
-    rawObj._padding = 'x'.repeat(70_000)
-
-    const result = await submitCapsule(JSON.stringify(rawObj), bobDb, bob)
+    const result = await submitCapsule(signFirstContactV4({ ...capsule, _padding: 'x'.repeat(70_000) }).json, bobDb, bob)
     // Should fail — either at Gate 1 (size) or Gate 2 (size check)
     // The capsule will be rejected at some point in the pipeline
     expect(result.success).toBe(false)
@@ -320,7 +323,7 @@ describe('Handshake E2E — Hardened', () => {
     for (const field of deniedFields) {
       const rawObj = JSON.parse(JSON.stringify(baseCapsule))
       rawObj[field] = 'test'
-      const result = canonicalRebuild(rawObj)
+      const result = rebuildV4(rawObj)
       expect(result.ok).toBe(false)
       if (!result.ok) {
         expect(result.reason).toContain('Denied field')
@@ -334,52 +337,29 @@ describe('Handshake E2E — Hardened', () => {
     const baseCapsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
     const rawObj = JSON.parse(JSON.stringify(baseCapsule))
     rawObj.context_blocks = 'not-an-array'
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.field).toContain('context_blocks')
     }
   })
 
-  test('context_block_proofs: valid proofs accepted in refresh', async () => {
+  test('context_block_proofs: valid proofs accepted in refresh', () => {
     const alice = aliceSession()
-    const bob = bobSession()
 
-    // Set up ACTIVE handshake on Bob's side
     const { capsule: initCapsule, keypair: aliceKeypair } = buildInitiateCapsuleWithKeypair(alice, {
       receiverUserId: 'bob-001',
       receiverEmail: 'bob@partner.com',
       reciprocal_allowed: true,
     })
-    await submitCapsule(signFirstContactV4(initCapsule).json, bobDb, bob)
-    setSSOSessionProvider(() => bob)
-    await handleHandshakeRPC('handshake.accept', {
-      handshake_id: initCapsule.handshake_id,
-      sharing_mode: 'reciprocal',
-      fromAccountId: 'acct-bob-1',
-      senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
-    }, bobDb)
 
-    // Seed Alice's DB so she can build refresh capsule
-    await submitCapsule(JSON.stringify(initCapsule), aliceDb, bob)
-    const { capsule: acceptCapsule } = buildAcceptCapsule(bob, {
-      handshake_id: initCapsule.handshake_id,
-      initiatorUserId: 'alice-001',
-      initiatorEmail: 'alice@company.com',
-      sharing_mode: 'reciprocal',
-      initiator_capsule_hash: initCapsule.capsule_hash,
-    })
-    await submitCapsule(JSON.stringify(acceptCapsule), aliceDb, alice)
-    updateHandshakeSigningKeys(aliceDb, initCapsule.handshake_id, { local_public_key: aliceKeypair.publicKey, local_private_key: aliceKeypair.privateKey })
-
-    // Alice sends refresh with context_block_proofs
-    const aliceRecord = aliceDb.getHandshake(initCapsule.handshake_id)
+    // Alice builds a refresh with context_block_proofs
     const refresh = buildRefreshCapsule(alice, {
       handshake_id: initCapsule.handshake_id,
       counterpartyUserId: 'bob-001',
       counterpartyEmail: 'bob@partner.com',
-      last_seq_received: aliceRecord.last_seq_received ?? 0,
-      last_capsule_hash_received: aliceRecord.last_capsule_hash_received ?? '',
+      last_seq_received: 0,
+      last_capsule_hash_received: '',
       context_block_proofs: [
         { block_id: 'blk_aabb11223344', block_hash: 'a'.repeat(64) },
         { block_id: 'blk_ccdd55667788', block_hash: 'b'.repeat(64) },
@@ -391,8 +371,8 @@ describe('Handshake E2E — Hardened', () => {
     expect(refresh.context_block_proofs).toHaveLength(2)
     expect(refresh.context_block_proofs![0].block_id).toBe('blk_aabb11223344')
 
-    // Validate through canonical rebuild
-    const rebuildResult = canonicalRebuild(JSON.parse(JSON.stringify(refresh)))
+    // Validate through canonical rebuild (as the core of a v4 refresh)
+    const rebuildResult = rebuildV4(JSON.parse(JSON.stringify(refresh)))
     expect(rebuildResult.ok).toBe(true)
     if (rebuildResult.ok) {
       expect(rebuildResult.capsule.context_block_proofs).toHaveLength(2)
@@ -408,7 +388,7 @@ describe('Handshake E2E — Hardened', () => {
       { block_id: 'blk_abc123', block_hash: 'not-a-valid-sha256' },
     ]
 
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.reason).toContain('block_hash')
@@ -423,7 +403,7 @@ describe('Handshake E2E — Hardened', () => {
       { block_hash: 'a'.repeat(64) },
     ]
 
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.reason).toContain('block_id')
@@ -437,7 +417,7 @@ describe('Handshake E2E — Hardened', () => {
     // Inject a control character into sender_id
     rawObj.sender_id = 'alice\x00-001'
 
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     if (result.ok) {
       // Control char should be stripped
       expect((result.capsule as any).sender_id).not.toContain('\x00')
@@ -450,12 +430,12 @@ describe('Handshake E2E — Hardened', () => {
     const alice = aliceSession()
     const capsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
     const rawObj = JSON.parse(JSON.stringify(capsule))
-    delete rawObj.capsule_hash
+    delete rawObj.sender_email
 
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     expect(result.ok).toBe(false)
     if (!result.ok) {
-      expect(result.field).toBe('capsule_hash')
+      expect(result.field).toBe('sender_email')
     }
   })
 
@@ -465,17 +445,18 @@ describe('Handshake E2E — Hardened', () => {
     const rawObj = JSON.parse(JSON.stringify(capsule))
     rawObj.capsule_type = 'malicious'
 
-    const result = canonicalRebuild(rawObj)
+    const result = rebuildV4(rawObj)
     expect(result.ok).toBe(false)
   })
 
   test('unsupported schema_version rejected', () => {
     const alice = aliceSession()
     const capsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    const rawObj = JSON.parse(JSON.stringify(capsule))
-    rawObj.schema_version = 99
+    // v4: the version lives in the core.
+    const wire = toV4Wire(JSON.parse(JSON.stringify(capsule))) as { core: Record<string, unknown> }
+    wire.core.version = 99
 
-    const result = canonicalRebuild(rawObj)
+    const result = canonicalRebuild({ wire_v4: wire })
     expect(result.ok).toBe(false)
   })
 })
