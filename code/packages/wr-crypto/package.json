@@ -1,0 +1,24 @@
+{
+  "name": "@repo/wr-crypto",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Hybrid signature (Ed25519 + ML-DSA-65) and hybrid seal (X25519 + ML-KEM-768) used by every sender and receiver.",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.5.0"
+  }
+}
