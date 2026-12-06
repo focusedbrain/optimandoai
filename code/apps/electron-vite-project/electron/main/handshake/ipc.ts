@@ -36,7 +36,6 @@ import {
   buildAcceptCapsule,
   buildRefreshCapsule,
   buildRevokeCapsule,
-  buildContextSyncCapsuleWithContent,
 } from './capsuleBuilder'
 import { submitCapsuleViaRpc, deserializeCapsuleToRawInput } from './capsuleTransport'
 import {

@@ -211,7 +211,7 @@ export function tryEnqueueContextSync(
   try {
     console.log('[HANDSHAKE-DEBUG] Creating context_sync capsule', handshakeId)
     const lastSeq = opts.lastSeqReceived ?? 0
-    const contextSyncCapsule = buildContextSyncCapsuleWithContent(session, {
+    const { capsule: contextSyncCapsule, sealBlocks } = buildContextSyncCapsuleWithContent(session, {
       handshake_id: handshakeId,
       counterpartyUserId,
       counterpartyEmail,
@@ -228,7 +228,7 @@ export function tryEnqueueContextSync(
       ...(internalRelayWire ?? {}),
     })
     // Handshake v4: signed wire on this side's chain (seq = last_seq_sent + 1, prev = last sent core).
-    const v4Sync = emitHandshakeV4(db, contextSyncCapsule)
+    const v4Sync = emitHandshakeV4(db, contextSyncCapsule, { sealBlocks })
     const sentSeq = v4Sync.seq
     const sentHash = v4Sync.coreHash
     if (!Number.isFinite(sentSeq) || sentSeq < 1 || !sentHash) {

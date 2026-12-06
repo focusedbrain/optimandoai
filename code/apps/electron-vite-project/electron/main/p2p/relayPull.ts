@@ -369,7 +369,7 @@ export async function pullFromRelay(
                       )
                       return
                     }
-                    const contextSyncCapsule = buildContextSyncCapsuleWithContent(ssoSession, {
+                    const { capsule: contextSyncCapsule, sealBlocks } = buildContextSyncCapsuleWithContent(ssoSession, {
                       handshake_id: record.handshake_id,
                       counterpartyUserId,
                       counterpartyEmail,
@@ -384,7 +384,7 @@ export async function pullFromRelay(
                         record.local_role === 'initiator' ? record.acceptor : record.initiator,
                       ...(reverseInternalWire ?? {}),
                     })
-                    const v4Rev = emitHandshakeV4(db, contextSyncCapsule)
+                    const v4Rev = emitHandshakeV4(db, contextSyncCapsule, { sealBlocks })
                     const enqRev = enqueueOutboundCapsule(db, record.handshake_id, targetEndpoint.trim(), v4Rev.wire)
                     if (!enqRev.enqueued) {
                       console.warn('[Relay] Reverse context_sync enqueue blocked:', enqRev.message)

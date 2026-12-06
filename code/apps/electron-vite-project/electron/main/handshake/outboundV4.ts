@@ -23,6 +23,8 @@ import { getHandshakePins, setHandshakeV4Local } from './peerKeyPins'
 import { getHandshakeRecord } from './db'
 import { applyContextSyncInternalRoutingFromRecord } from './internalRelayOutboundGuards'
 import { getCanonicalRelayDeviceId } from '../p2p/relayDeviceBinding'
+import { sealContextSyncV4 } from './contextSyncSeal'
+import type { ContextBlockForCommitment } from './contextCommitment'
 
 export interface EmittedV4 extends BuiltWireV4 {
   seq: number
@@ -34,11 +36,16 @@ export interface EmittedV4 extends BuiltWireV4 {
 export interface EmitV4Options {
   /** refresh only: rotate this side's signing and/or KEM key set (design 3.3). */
   rotate?: { sig?: boolean; kem?: boolean }
+  /**
+   * context_sync only: content-bearing blocks, sealed here (WR-KEM/1 to the peer's pinned KEM
+   * set, bound to the final seq) into core.context_blocks_sealed (design 3.6).
+   */
+  sealBlocks?: ReadonlyArray<ContextBlockForCommitment>
 }
 
 export class HandshakeEmitError extends Error {
   constructor(
-    readonly code: 'NO_DB' | 'NO_RECORD' | 'NO_CHAIN_ANCHOR' | 'NO_INITIATE_HASH' | 'BAD_CAPSULE',
+    readonly code: 'NO_DB' | 'NO_RECORD' | 'NO_CHAIN_ANCHOR' | 'NO_INITIATE_HASH' | 'BAD_CAPSULE' | 'NO_PEER_KEM' | 'PLAINTEXT_CONTENT',
     message: string,
   ) {
     super(`${code}: ${message}`)
@@ -88,6 +95,22 @@ export function emitHandshakeV4(db: any, capsule: object, opts: EmitV4Options = 
     prevCoreHash = last
   }
   flat.seq = seq
+
+  // Plaintext context content never enters a context_sync core; it travels sealed only.
+  if (type === 'context_sync') {
+    delete flat.context_blocks_sealed
+    const blocks = Array.isArray(flat.context_blocks) ? (flat.context_blocks as Array<Record<string, unknown>>) : []
+    if (blocks.some((b) => b && b.content !== null && b.content !== undefined)) {
+      throw new HandshakeEmitError('PLAINTEXT_CONTENT', 'context_sync blocks must be proof-only; content goes in sealBlocks')
+    }
+    if (opts.sealBlocks && opts.sealBlocks.length > 0) {
+      const peerKem = getHandshakePins(db, handshakeId)?.peer_kem_keys
+      if (!peerKem) throw new HandshakeEmitError('NO_PEER_KEM', 'no pinned peer KEM key set to seal context to')
+      flat.context_blocks_sealed = sealContextSyncV4(peerKem, handshakeId, seq, opts.sealBlocks)
+    }
+  } else if (opts.sealBlocks && opts.sealBlocks.length > 0) {
+    throw new HandshakeEmitError('BAD_CAPSULE', 'only a context_sync carries sealed context')
+  }
 
   let rotation: PendingKeyRotation | undefined
   if (opts.rotate?.sig || opts.rotate?.kem) {

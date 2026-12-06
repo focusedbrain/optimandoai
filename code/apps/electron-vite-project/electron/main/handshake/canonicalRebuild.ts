@@ -107,7 +107,8 @@ export interface HandshakeCapsuleCanonical {
   readonly context_block_proofs?: ReadonlyArray<ContextBlockProof>
   readonly context_blocks?: ReadonlyArray<CanonicalContextBlock>
   /** context_sync only — E2E-sealed `context_blocks[].content` (ciphertext); see contextSyncSeal.ts */
-  readonly context_blocks_sealed?: CanonicalSealedContextBlocksEnvelope
+  /** v1 envelope (legacy path) or, from a v4 core, the WR-KEM/1 object {kem, nonce, ct}. */
+  readonly context_blocks_sealed?: CanonicalSealedContextBlocksEnvelope | CanonicalSealedContextV4
   readonly p2p_endpoint?: string | null
   readonly p2p_auth_token?: string | null
   /** Ed25519 public key (64-char hex) — envelope, not in capsule_hash */
@@ -807,11 +808,20 @@ function rebuildFlat(raw: unknown, fromV4Core: boolean): RebuildResult {
   // Validate context_blocks_sealed (optional — context_sync only; ciphertext of
   // context_blocks[].content, opened downstream via contextSyncSeal.ts).
   if ('context_blocks_sealed' in obj && obj.context_blocks_sealed !== undefined && obj.context_blocks_sealed !== null) {
+    if (fromV4Core) {
+      if (obj.capsule_type !== 'context_sync') {
+        return { ok: false, reason: 'context_blocks_sealed only on context_sync', field: 'context_blocks_sealed' }
+      }
+      const v4 = rebuildSealedContextV4(obj.context_blocks_sealed)
+      if (!v4.ok) return v4
+      canonical.context_blocks_sealed = v4.sealed
+    } else {
     const sealedResult = rebuildContextBlocksSealed(obj.context_blocks_sealed)
     if (!sealedResult.ok) {
       return sealedResult
     }
     canonical.context_blocks_sealed = sealedResult.envelope
+    }
   }
 
   // Canonical v3 envelope (Phase 2 — version-gated wire) [VII.3, VII.6.1.3].
@@ -906,6 +916,34 @@ function rebuildContextBlocks(raw: unknown): { ok: true; blocks: CanonicalContex
   }
 
   return { ok: true, blocks }
+}
+
+// ── v4 sealed context (design 3.6): {kem: WR-KEM/1 block, nonce, ct}, exact members ──
+export interface CanonicalSealedContextV4 {
+  readonly kem: { readonly suite: string; readonly rkid: string; readonly epk: string; readonly ct: string }
+  readonly nonce: string
+  readonly ct: string
+}
+
+const B64URL = /^[A-Za-z0-9_-]+$/
+const MAX_SEALED_CONTEXT_CT = 64 * 1024
+
+function rebuildSealedContextV4(raw: unknown): { ok: true; sealed: CanonicalSealedContextV4 } | { ok: false; reason: string; field: string } {
+  const bad = (field: string, reason = 'malformed') => ({ ok: false as const, reason: `context_blocks_sealed ${reason}`, field })
+  const exact = (o: unknown, keys: string[]) =>
+    !!o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).sort().join(',') === [...keys].sort().join(',')
+  if (!exact(raw, ['kem', 'nonce', 'ct'])) return bad('context_blocks_sealed', 'must be exactly {kem, nonce, ct}')
+  const o = raw as Record<string, unknown>
+  if (!exact(o.kem, ['suite', 'rkid', 'epk', 'ct'])) return bad('context_blocks_sealed.kem')
+  const k = o.kem as Record<string, unknown>
+  const str = (v: unknown, max: number) => typeof v === 'string' && v.length > 0 && v.length <= max && B64URL.test(v)
+  if (typeof k.suite !== 'string' || k.suite.length > 64) return bad('context_blocks_sealed.kem.suite')
+  if (!str(k.rkid, 128) || !str(k.epk, 64) || !str(k.ct, 2048)) return bad('context_blocks_sealed.kem')
+  if (!str(o.nonce, 32) || !str(o.ct, MAX_SEALED_CONTEXT_CT)) return bad('context_blocks_sealed.ct')
+  return {
+    ok: true,
+    sealed: { kem: { suite: k.suite, rkid: k.rkid as string, epk: k.epk as string, ct: k.ct as string }, nonce: o.nonce as string, ct: o.ct as string },
+  }
 }
 
 // ── Sealed context_blocks envelope structural validation ──

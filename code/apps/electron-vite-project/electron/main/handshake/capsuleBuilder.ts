@@ -41,7 +41,6 @@ import { deriveRelationshipId } from './relationshipId'
 import { generateSigningKeypair, signCapsuleHash, type SigningKeypair } from './signatureKeys'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { INTERNAL_ENDPOINT_ERROR_CODES } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
-import { sealContextSyncBlocks } from './contextSyncSeal'
 import type { SealedServiceRpcEnvelope } from '../serviceRpc/sealedServiceRpc'
 
 // ── Wire format types ──
@@ -1129,55 +1128,20 @@ export function buildContextSyncCapsule(
 /**
  * Build a `context_sync` handshake capsule WITH content for P2P delivery.
  *
- * `context_blocks[].content` is E2E-sealed to the peer (X25519 ECDH + HKDF +
- * AES-256-GCM, reusing `sealServiceRpcPayload` — see `contextSyncSeal.ts`) before
- * it ever reaches this function's return value: the outgoing `context_blocks`
- * field stays content-free (matches `buildContextSyncCapsule`'s stripped/proof-only
- * shape, which is what `capsule_hash`/`context_commitment` are already computed
- * over — unchanged), and the ciphertext is carried in a sibling
- * `context_blocks_sealed` field. No plaintext fallback: sealing failure throws.
+ * Handshake v4 (design 3.6): the returned capsule is proof-only (`context_blocks` without
+ * content, which is what `context_commitment` covers); the content-bearing blocks are returned
+ * separately as `sealBlocks` and sealed by emitHandshakeV4 (WR-KEM/1 to the peer's pinned KEM
+ * set, bound to the final seq) into the signed core. Plaintext content never sits on the capsule.
  *
  * Use for automatic context-sync delivery after accept.
  */
 export function buildContextSyncCapsuleWithContent(
   session: SSOSession,
   opts: ContextSyncOptions,
-): HandshakeCapsuleWire {
-  const base = buildContextSyncCapsule(session, opts)
-  const canonicalBlocks = canonicalizeBlockIds(opts.context_blocks ?? [], opts.handshake_id)
-  if (!canonicalBlocks || canonicalBlocks.length === 0) {
-    return base
-  }
-  const localRole = opts.localRole
-  if (!localRole) {
-    throw new Error('CONTEXT_SYNC_SEAL_FAILED: localRole is required to seal context_blocks[].content (no plaintext fallback)')
-  }
-  const sealed = sealContextSyncBlocks({
-    handshakeId: opts.handshake_id,
-    peerX25519PublicKeyB64: opts.peerX25519PublicKeyB64,
-    localRole,
-    blocks: canonicalBlocks,
-  })
-  if (!sealed.ok) {
-    throw new Error(`CONTEXT_SYNC_SEAL_FAILED: ${sealed.code}: ${sealed.message}`)
-  }
-  // Re-attach the canonical envelope so it covers context_blocks_sealed
-  // (full coverage — the envelope signed by buildContextSyncCapsule predates
-  // the sealed field and must not survive on the extended capsule).
-  const { wr_canonical_v3: _staleEnvelope, ...baseWithoutEnvelope } = base as HandshakeCapsuleWire & {
-    wr_canonical_v3?: unknown
-  }
-  const withSealed = {
-    ...(baseWithoutEnvelope as HandshakeCapsuleWire),
-    context_blocks_sealed: sealed.envelope,
-  }
-  return attachV3IfPossible(withSealed, {
-    session,
-    localRole,
-    counterpartyIdentity: opts.counterpartyIdentity ?? null,
-    privateKeyHex: opts.local_private_key,
-    publicKeyHex: opts.local_public_key,
-  })
+): { capsule: HandshakeCapsuleWire; sealBlocks: ContextBlockForCommitment[] } {
+  const capsule = buildContextSyncCapsule(session, opts)
+  const sealBlocks = canonicalizeBlockIds(opts.context_blocks ?? [], opts.handshake_id) ?? []
+  return { capsule, sealBlocks }
 }
 
 /**

@@ -23,7 +23,10 @@ import { handleIngestionRPC } from '../../ingestion/ipc'
 import { installInMemoryConnectOffers, uninstallInMemoryConnectOffers } from './connectOfferConsentTestKit'
 import { setEmailSendFn, _resetEmailSendFn } from '../emailTransport'
 import { handleHandshakeRPC, setSSOSessionProvider, _resetSSOSessionProvider } from '../ipc'
-import { buildContextSyncCapsule, buildRefreshCapsule } from '../capsuleBuilder'
+import { buildContextSyncCapsuleWithContent, buildRefreshCapsule } from '../capsuleBuilder'
+import { computeBlockHash, type ContextBlockForCommitment } from '../contextCommitment'
+import { canonicalRebuild } from '../canonicalRebuild'
+import { unsealContextSyncCapsuleIfNeeded } from '../contextSyncSeal'
 import { buildTestSession } from '../sessionFactory'
 import { getHandshakePins } from '../peerKeyPins'
 import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
@@ -99,25 +102,25 @@ describe('handshake v4 between two instances over the real relay', () => {
     return row?.capsule_json
   }
 
-  /** Context sync from `who` on its own chain, as tryEnqueueContextSync builds it. */
-  function contextSync(db: any, who: SSOSession, peer: SSOSession, hsId: string) {
+  /** Context sync from `who` on its own chain, as tryEnqueueContextSync builds it (content sealed). */
+  function contextSync(db: any, who: SSOSession, peer: SSOSession, hsId: string, blocks: ContextBlockForCommitment[] = []) {
     const rec = getHandshakeRecord(db, hsId)!
-    const flat = buildContextSyncCapsule(who, {
+    const { capsule, sealBlocks } = buildContextSyncCapsuleWithContent(who, {
       handshake_id: hsId,
       counterpartyUserId: peer.wrdesk_user_id,
       counterpartyEmail: peer.email,
       last_seq_sent: rec.last_seq_sent ?? 0,
       last_seq_received: rec.last_seq_received ?? 0,
       last_capsule_hash_received: rec.last_capsule_hash_received,
-      context_blocks: [],
+      context_blocks: blocks,
       local_public_key: rec.local_public_key!,
       local_private_key: rec.local_private_key!,
     })
-    return emitHandshakeV4(db, flat)
+    return emitHandshakeV4(db, capsule, { sealBlocks })
   }
 
   /** initiate → accept → bilateral context_sync over the relay, asserting each step; both ACTIVE. */
-  async function formActive() {
+  async function formActive(opts: { aliceBlocks?: ContextBlockForCommitment[] } = {}) {
     const alice = session(ALICE)
     const bob = session(BOB)
     const aliceDb = makeDb()
@@ -195,7 +198,7 @@ describe('handshake v4 between two instances over the real relay', () => {
     //    (the ACCEPTED → ACTIVE gate needs last_seq_sent >= 1 on the receiver). ──
     const bobCs = contextSync(bobDb, bob, alice, hsId)
     commitSentV4(bobDb, bobCs)
-    const aliceCs = contextSync(aliceDb, alice, bob, hsId)
+    const aliceCs = contextSync(aliceDb, alice, bob, hsId, opts.aliceBlocks)
     commitSentV4(aliceDb, aliceCs)
     expect(aliceCs.seq).toBe(1)
     expect(aliceCs.wire.core.prev_core_hash).toBe(alicePins0.initiate_core_hash)
@@ -367,5 +370,55 @@ describe('handshake v4 between two instances over the real relay', () => {
     const bobIn = await ingest(lastStored(hsId)!, bobDb, bob)
     expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
     expect(getHandshakeRecord(bobDb, hsId)!.state).toBe(HandshakeState.REVOKED)
+  })
+  it('context_sync content is sealed to the pinned KEM set, verified before it is opened, and bound to the proofs', async () => {
+    const content = JSON.stringify({ note: 'shared with bob only', n: 7 })
+    const blocks: ContextBlockForCommitment[] = [{ block_id: 'ctx-rig-001', block_hash: computeBlockHash(content), type: 'text', content }]
+    const { alice, bob, aliceDb, bobDb, hsId, aliceCs } = await formActive({ aliceBlocks: blocks })
+
+    // On the wire: proof-only blocks, the content only as WR-KEM/1 ciphertext inside the signed core.
+    const core = aliceCs.wire.core as Record<string, any>
+    expect(JSON.stringify(aliceCs.wire)).not.toContain('shared with bob only')
+    expect(Object.keys(core.context_blocks_sealed).sort()).toEqual(['ct', 'kem', 'nonce'])
+    expect(core.context_blocks_sealed.kem.rkid).toBe(getHandshakePins(aliceDb, hsId)!.peer_kem_kid)
+    expect(core.context_blocks.every((b: any) => b.content === undefined || b.content === null)).toBe(true)
+
+    // Bob stored the opened content (received side).
+    const stored = bobDb
+      .prepare("SELECT payload FROM context_blocks WHERE handshake_id = ? AND source = 'received'")
+      .all(hsId) as Array<{ payload: string }>
+    expect(stored.map((r) => r.payload).join(' ')).toContain('shared with bob only')
+
+    const unseal = (wire: unknown) => {
+      const rebuilt = canonicalRebuild({ wire_v4: wire })
+      expect(rebuilt.ok, JSON.stringify(rebuilt)).toBe(true)
+      return unsealContextSyncCapsuleIfNeeded(bobDb, getHandshakeRecord, (rebuilt as any).capsule)
+    }
+
+    // A changed ciphertext breaks the signature: nothing is opened.
+    const tampered = JSON.parse(JSON.stringify(aliceCs.wire))
+    const ct: string = tampered.core.context_blocks_sealed.ct
+    tampered.core.context_blocks_sealed.ct = (ct[0] === 'A' ? 'B' : 'A') + ct.slice(1)
+    const t = await unseal(tampered)
+    expect(t.ok).toBe(false)
+    expect((t as any).message).toMatch(/signature not verified/)
+
+    // Signed by Alice, but the sealed content does not match the signed proof: refused after opening.
+    const rec = getHandshakeRecord(aliceDb, hsId)!
+    const { capsule, sealBlocks } = buildContextSyncCapsuleWithContent(alice, {
+      handshake_id: hsId,
+      counterpartyUserId: bob.wrdesk_user_id,
+      counterpartyEmail: bob.email,
+      last_seq_sent: rec.last_seq_sent ?? 0,
+      last_seq_received: rec.last_seq_received ?? 0,
+      last_capsule_hash_received: rec.last_capsule_hash_received,
+      context_blocks: blocks,
+      local_public_key: rec.local_public_key!,
+      local_private_key: rec.local_private_key!,
+    })
+    const swapped = emitHandshakeV4(aliceDb, capsule, { sealBlocks: [{ ...sealBlocks[0], content: 'something else' }] })
+    const m = await unseal(swapped.wire)
+    expect(m.ok).toBe(false)
+    expect((m as any).message).toMatch(/does not match its proof/)
   })
 })
