@@ -34,17 +34,20 @@ if (typeof electronBin !== 'string') {
 
 const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
 
-// Preflight: tell the user early if the native database binding does not load under Electron.
-const probe = spawnSync(electronBin, ['-e', "require('better-sqlite3')(':memory:').close()"], {
-  cwd: root,
-  env,
-  encoding: 'utf8',
-})
-if (probe.status !== 0) {
-  const first = String(probe.stderr || probe.stdout || '').split('\n').find((l) => l.trim()) || 'unknown error'
-  console.warn('[vitest-electron] WARNING: better-sqlite3 does not load under Electron: ' + first.trim())
-  console.warn('[vitest-electron] Database-backed suites will fail or skip. Fix with:')
-  console.warn('[vitest-electron]   pnpm --filter ./apps/electron-vite-project run rebuild:native')
+// Preflight: tell the user early if a native database binding does not load under Electron.
+// better-sqlite3-multiple-ciphers is the app's driver; stock better-sqlite3 is used by test fixtures.
+for (const mod of ['better-sqlite3-multiple-ciphers', 'better-sqlite3']) {
+  const probe = spawnSync(electronBin, ['-e', `require(${JSON.stringify(mod)})(':memory:').close()`], {
+    cwd: root,
+    env,
+    encoding: 'utf8',
+  })
+  if (probe.status !== 0) {
+    const first = String(probe.stderr || probe.stdout || '').split('\n').find((l) => l.trim()) || 'unknown error'
+    console.warn(`[vitest-electron] WARNING: ${mod} does not load under Electron: ` + first.trim())
+    console.warn('[vitest-electron] Database-backed suites will fail or skip. Fix with:')
+    console.warn('[vitest-electron]   pnpm --filter ./apps/electron-vite-project run rebuild:native')
+  }
 }
 
 const vitestEntry = path.join(path.dirname(require.resolve('vitest/package.json', { paths: [root] })), 'vitest.mjs')

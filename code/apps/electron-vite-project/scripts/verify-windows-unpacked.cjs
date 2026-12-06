@@ -169,6 +169,22 @@ if (mz[0] !== 0x4d || mz[1] !== 0x5a) {
   process.exit(1)
 }
 
+/** The encrypted SQLite driver (db/sqlite.ts) must be packaged unpacked; without it no database opens. */
+const sqliteBinary = path.join(
+  winUnpackedDir,
+  'resources',
+  'app.asar.unpacked',
+  'node_modules',
+  'better-sqlite3-multiple-ciphers',
+  'build',
+  'Release',
+  'better_sqlite3.node',
+)
+if (!fs.existsSync(sqliteBinary)) {
+  console.error('[verify-win-unpacked] MISSING encrypted SQLite driver binary:', sqliteBinary)
+  process.exit(1)
+}
+
 console.log('[verify-win-unpacked] OK:', exePath, `size=${st.size}`)
 console.log(
   '[verify-win-unpacked] The desktop EXE is inside win-unpacked (not the git repo root). ' +

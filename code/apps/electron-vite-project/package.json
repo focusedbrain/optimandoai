@@ -19,7 +19,7 @@
     "clean": "node scripts/clean.cjs",
     "clear-caches": "node scripts/clear-build-caches.cjs",
     "kill": "node scripts/kill-wr-desk.cjs",
-    "build:clean": "node scripts/clean.cjs && electron-rebuild -f -w better-sqlite3,keytar,canvas && vite build && node scripts/verify-wrc-build-flavor.cjs && node scripts/smoke-pdfjs-parser.cjs && node scripts/clean-windows-build-output.cjs && node scripts/run-electron-builder.cjs && node scripts/verify-windows-unpacked.cjs",
+    "build:clean": "node scripts/clean.cjs && electron-rebuild -f -w better-sqlite3,keytar,canvas && node ../../scripts/install-sqlite-ciphers.cjs --strict && vite build && node scripts/verify-wrc-build-flavor.cjs && node scripts/smoke-pdfjs-parser.cjs && node scripts/clean-windows-build-output.cjs && node scripts/run-electron-builder.cjs && node scripts/verify-windows-unpacked.cjs",
     "build:portable": "node scripts/dist-clean-artifacts.cjs && vite build && node scripts/verify-wrc-build-flavor.cjs && node scripts/smoke-pdfjs-parser.cjs && node scripts/clean-windows-build-output.cjs && node scripts/run-electron-builder.cjs --win dir portable && node scripts/verify-windows-unpacked.cjs",
     "build:nsis": "node scripts/kill-wr-desk.cjs && node scripts/dist-clean-artifacts.cjs && node scripts/copy-pnpm-transitive-deps.cjs && vite build && node scripts/verify-wrc-build-flavor.cjs && node scripts/smoke-pdfjs-parser.cjs && node scripts/clean-windows-build-output.cjs && node scripts/run-electron-builder.cjs --win nsis && node scripts/verify-windows-unpacked.cjs",
     "test:installer-win-role": "vitest run --config ../../vitest.config.ts scripts/installer/__tests__/winRoleInstaller.test.ts",
@@ -30,7 +30,7 @@
     "diagnose": "node scripts/diagnose-websocket.js",
     "restart": "bash scripts/restart.sh",
     "postinstall": "node scripts/postinstall-native.cjs",
-    "rebuild:native": "electron-rebuild -f -w better-sqlite3,keytar,canvas"
+    "rebuild:native": "electron-rebuild -f -w better-sqlite3,keytar,canvas && node ../../scripts/install-sqlite-ciphers.cjs --strict"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",
@@ -43,7 +43,7 @@
     "@types/mailparser": "^3.4.6",
     "@types/nodemailer": "^7.0.4",
     "@types/ws": "^8.18.1",
-    "better-sqlite3": "^11.10.0",
+    "better-sqlite3-multiple-ciphers": "12.11.1",
     "body-parser": "^2.2.0",
     "bufferutil": "^4.1.0",
     "canvas": "3.2.0",
@@ -84,6 +84,7 @@
     "@typescript-eslint/eslint-plugin": "^7.1.1",
     "@typescript-eslint/parser": "^7.1.1",
     "@vitejs/plugin-react": "^4.2.1",
+    "better-sqlite3": "^11.10.0",
     "electron": "^30.5.1",
     "electron-builder": "^24.13.3",
     "electron-rebuild": "^3.2.9",

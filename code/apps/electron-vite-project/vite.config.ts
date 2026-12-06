@@ -179,6 +179,8 @@ export default defineConfig({
                 'bufferutil',
                 'utf-8-validate',
                 'better-sqlite3',
+                /** The desktop SQLite driver (encrypted databases, electron/main/db/sqlite.ts). */
+                'better-sqlite3-multiple-ciphers',
                 'keytar',
                 'tesseract.js',
                 'pg',

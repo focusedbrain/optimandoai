@@ -83,17 +83,17 @@ export default defineConfig({
       deps: {
         // Node built-ins are marked external so vite-electron-renderer does not replace them
         // with CJS-shim .mjs files that break in Node's native ESM test environment.
-        external: ['ws', 'better-sqlite3', 'fs', 'path', 'os', 'crypto', 'child_process', 'http', 'https', 'url', 'net', 'stream', 'util', 'events', 'buffer', 'tls', 'zlib'],
+        external: ['ws', 'better-sqlite3', 'better-sqlite3-multiple-ciphers', 'fs', 'path', 'os', 'crypto', 'child_process', 'http', 'https', 'url', 'net', 'stream', 'util', 'events', 'buffer', 'tls', 'zlib'],
       },
     },
   },
   ssr: {
-    external: ['ws', 'better-sqlite3'],
+    external: ['ws', 'better-sqlite3', 'better-sqlite3-multiple-ciphers'],
   },
   deps: {
     optimizer: {
       ssr: {
-        exclude: ['ws', 'better-sqlite3'],
+        exclude: ['ws', 'better-sqlite3', 'better-sqlite3-multiple-ciphers'],
       },
     },
   },

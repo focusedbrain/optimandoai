@@ -30,5 +30,8 @@ if (eb !== 0) {
   )
 }
 
+// better-sqlite3 (stock) is rebuilt for the test suites only; the app itself uses
+// better-sqlite3-multiple-ciphers, installed from its Electron prebuild (no node-gyp).
 const rebuild = run('npx', ['electron-rebuild', '-f', '-w', 'better-sqlite3,keytar,canvas'])
-process.exit(rebuild === 0 ? 0 : rebuild)
+const ciphers = run('node', [path.join(appRoot, '..', '..', 'scripts', 'install-sqlite-ciphers.cjs')])
+process.exit(rebuild !== 0 ? rebuild : ciphers)
