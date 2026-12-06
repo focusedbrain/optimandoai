@@ -36,7 +36,8 @@ describe('the build flavor', () => {
     const vite = read('vite.config.ts')
     expect(vite).toContain("find: /^\\.\\/wrcTestRegistry$/")
     expect(vite).toContain("'electron/main/wrc/wrcTestRegistry.release-stub.ts'")
-    expect(vite).toMatch(/resolve: \{\s*alias: WRC_TEST_REGISTRY_ALIAS,/)
+    // The main bundle's alias is the stub alias itself or a list that spreads it first.
+    expect(vite).toMatch(/resolve: \{\s*alias: (?:WRC_TEST_REGISTRY_ALIAS,|\[\s*\.\.\.WRC_TEST_REGISTRY_ALIAS,)/)
   })
 
   it('is dev only in an unbundled run', () => {
