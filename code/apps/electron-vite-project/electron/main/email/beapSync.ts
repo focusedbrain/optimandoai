@@ -16,7 +16,7 @@
 import { processBeapPackageInline } from './beapEmailIngestion'
 import type { SSOSession } from '../handshake/types'
 import { handleIngestionRPC } from '../ingestion/ipc'
-import { isHandshakeV4Wire } from '@repo/ingestion-core'
+import { beapV3HandshakeId, isBeapV3Package, isHandshakeV4Wire } from '@repo/ingestion-core'
 import type { SanitizedMessage, SanitizedMessageDetail, AttachmentMeta, ExtractedAttachmentText } from './types'
 import { plainEmailToBeapMessage, enrichWithAttachments } from './plainEmailConverter'
 
@@ -109,6 +109,14 @@ export function detectBeapInBody(bodyText: string): { detected: boolean; capsule
  * Check if text is a qBEAP/pBEAP message package (header + metadata + envelope/payload).
  * Unlike handshake capsules, message packages have no capsule_type.
  */
+/** Handshake of a message package: v3 from its header (or handshake signer), legacy from the top level. */
+function packageHandshakeId(packageJson: string): string {
+  const parsed = JSON.parse(packageJson) as Record<string, unknown>
+  if (isBeapV3Package(parsed)) return beapV3HandshakeId(parsed) ?? '__email_import__'
+  const id = parsed?.handshake_id
+  return (typeof id === 'string' && id.trim()) || '__email_import__'
+}
+
 export function detectBeapMessagePackage(text: string): { detected: boolean; packageJson?: string } {
   if (!text || typeof text !== 'string') return { detected: false }
 
@@ -117,6 +125,7 @@ export function detectBeapMessagePackage(text: string): { detected: boolean; pac
 
   try {
     const parsed = JSON.parse(trimmed)
+    if (isBeapV3Package(parsed)) return { detected: true, packageJson: trimmed }
     if (
       typeof parsed === 'object' &&
       parsed !== null &&
@@ -239,7 +248,7 @@ export async function processEmailForBeap(
         messageId: message.id,
       })
       const handshakeId = (() => {
-        try { return (JSON.parse(msgPkgDetection.packageJson) as any)?.handshake_id?.trim() || '__email_import__' } catch { return '__email_import__' }
+        try { return packageHandshakeId(msgPkgDetection.packageJson) } catch { return '__email_import__' }
       })()
       await processBeapPackageInline(db, msgPkgDetection.packageJson, handshakeId, {
         session: ssoSession,
@@ -322,7 +331,7 @@ export async function processEmailForBeap(
               messageId: message.id,
             })
             const handshakeId = (() => {
-              try { return (JSON.parse(msgPkgDetection.packageJson) as any)?.handshake_id?.trim() || '__email_import__' } catch { return '__email_import__' }
+              try { return packageHandshakeId(msgPkgDetection.packageJson) } catch { return '__email_import__' }
             })()
             await processBeapPackageInline(db, msgPkgDetection.packageJson, handshakeId, {
               session: ssoSession,

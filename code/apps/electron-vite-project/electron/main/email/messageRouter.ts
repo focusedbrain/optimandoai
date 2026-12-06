@@ -37,6 +37,9 @@ import { emailGateway } from './gateway'
 import { extractPdfText, isPdfFile, resolveInboxPdfExtractionStatus } from './pdf-extractor'
 import { writeEncryptedAttachmentFile } from './attachmentBlobCrypto'
 import { decryptQBeapPackage } from '../beap/decryptQBeapPackage'
+import { beapV3RowMetadata, receiveBeapV3 } from '../beap/receiveBeapV3'
+import { MAX_WIRE_BYTES } from '../beap/beapV3'
+import { isBeapV3Package } from '@repo/ingestion-core'
 import { classifyLivePbeapTrust, pbeapTrustMetadata } from '../depackaging-microvm/livePbeapTrust'
 import {
   channelProvenanceContentHash,
@@ -146,6 +149,8 @@ function detectBeapMessagePackage(text: string): { detected: boolean; packageJso
   if (!trimmed.startsWith('{')) return { detected: false }
   try {
     const parsed = JSON.parse(trimmed)
+    // BEAP v3 (qBEAP / pBEAP): checked by the v3 receiver (beap/receiveBeapV3.ts).
+    if (isBeapV3Package(parsed)) return { detected: true, packageJson: trimmed }
     if (
       typeof parsed === 'object' &&
       parsed !== null &&
@@ -165,6 +170,7 @@ function detectBeapInJson(parsed: unknown): boolean {
   if (!parsed || typeof parsed !== 'object') return false
   const p = parsed as Record<string, unknown>
   if (p.capsule_type && typeof p.schema_version === 'number') return true
+  if (isBeapV3Package(p)) return true
   if (p.header && typeof p.header === 'object' && (p.envelope != null || p.payload != null)) return true
   return false
 }
@@ -193,8 +199,14 @@ function extractHandshakeId(parsed: Record<string, unknown>): string | null {
     if (typeof rb?.handshake_id === 'string') return rb.handshake_id
   }
   if (typeof parsed.handshake_id === 'string') return parsed.handshake_id
+  // pBEAP v3 signed by a handshake key.
+  const s = h?.signer as Record<string, unknown> | undefined
+  if (s && s.kind === 'handshake' && typeof s.handshake_id === 'string') return s.handshake_id
   return null
 }
+
+/** A BEAP carrier (attachment or JSON) is read up to the v3 wire limit (was 64 KB, which skipped real packages). */
+const MAX_BEAP_CARRIER_CHARS = MAX_WIRE_BYTES
 
 /**
  * Primary key for `inbox_attachments.id`. Provider attachment ids are only unique per remote
@@ -407,7 +419,7 @@ function detectBeapPackageFromMessage(
     const content = att.content
     if (!content || content.length === 0) continue
     const text = content.toString('utf-8')
-    if (text.length > 65536) continue
+    if (text.length > MAX_BEAP_CARRIER_CHARS) continue
     const capsule = detectBeapCapsule(text)
     if (capsule.detected && capsule.capsuleJson) {
       let handshakeId: string
@@ -442,7 +454,7 @@ function detectBeapPackageFromMessage(
     const content = att.content
     if (!content || content.length === 0) continue
     const text = content.toString('utf-8')
-    if (text.length > 65536) continue
+    if (text.length > MAX_BEAP_CARRIER_CHARS) continue
     try {
       const parsed = JSON.parse(text)
       if (detectBeapInJson(parsed)) {
@@ -651,6 +663,7 @@ export async function detectAndRouteMessageInline(
       try { return JSON.parse(beapPackageJson) as Record<string, unknown> } catch { return null }
     })()
     const encoding = (packageObj?.header as Record<string, unknown> | null)?.encoding
+    const isV3 = isBeapV3Package(packageObj)
 
     let canonicalJson: string | null = null
     let depackageError: string | null = null
@@ -672,7 +685,7 @@ export async function detectAndRouteMessageInline(
       const { admitInboundDelivery } = await import('../handshake/ingressAdmission')
       const admission = admitInboundDelivery(db, {
         handshakeId,
-        kind: encoding === 'qBEAP' ? 'beap_message' : 'handshake_capsule',
+        kind: isV3 || encoding === 'qBEAP' ? 'beap_message' : 'handshake_capsule',
         source: 'email',
       })
       if (!admission.admitted) {
@@ -687,6 +700,36 @@ export async function detectAndRouteMessageInline(
     // ── Inline depackage ──
     if (ingressBlocked) {
       // canonicalJson stays null → quarantine containment path below.
+    } else if (isV3) {
+      // BEAP v3: verified against the pinned peer key, then opened (crypto-design section 6).
+      const rv = await receiveBeapV3(db, beapPackageJson, handshakeId ?? '')
+      if (!rv.ok) {
+        depackageError = `${rv.code}: ${rv.reason}`
+      } else {
+        canonicalJson = rv.received.depackagedJson
+        pbeapTrustMetaJson = JSON.stringify(beapV3RowMetadata(rv.received, 'email', now))
+        // The decrypted attachments are stored next to the carrier attachments; their hashes are
+        // in the sealed depackaged JSON (received_artefacts).
+        for (const a of rv.received.attachments) {
+          const buf = Buffer.from(a.bytes)
+          const attId = randomUUID()
+          const w = writeEncryptedAttachmentFile(inboxMessageId, attId, a.filename, buf)
+          attMetas.push({
+            attId,
+            storagePath: w.storagePath,
+            encKey: w.encryptionKeyStored,
+            encIv: w.ivB64,
+            encTag: w.tagB64,
+            storageEncrypted: 1,
+            contentSha256: createHash('sha256').update(buf).digest('hex'),
+            extractedText: null,
+            extractionStatus: null,
+            extractionError: null,
+            extractedTextSha256: null,
+            att: { filename: a.filename, contentType: a.mime, size: buf.length, contentId: a.content_id ?? undefined } as (typeof attachments)[number],
+          })
+        }
+      }
     } else if (encoding === 'qBEAP') {
       try {
         const decrypted = await decryptQBeapPackage(beapPackageJson, handshakeId ?? '', db, {
@@ -970,8 +1013,8 @@ export async function detectAndRouteMessageInline(
     beapPackageJson,
     writePayload.depackagedJson,
     writePayload.kind === 'inbox' ? (writePayload.depackagedMetadata ?? null) : null,
-    hasAttachments ? 1 : 0,
-    attachments.length,
+    attMetas.length > 0 ? 1 : 0,
+    attMetas.length,
     receivedAt,
     now,
     imapRemoteMailbox,
