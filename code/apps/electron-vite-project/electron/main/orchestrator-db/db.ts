@@ -1,80 +1,20 @@
 /**
- * Orchestrator database management with encrypted SQLite
- * Uses better-sqlite3 with SQLCipher (same as vault)
+ * Orchestrator database management with encrypted SQLite (db/sqlite.ts: SQLCipher v4 scheme,
+ * raw 256-bit key).
  *
- * DEK is a random 32-byte key generated on first open, encrypted with
- * electron.safeStorage (OS keychain / DPAPI / Keychain), and persisted to
- * `orchestrator.key` alongside the database file.
+ * DEK is a random 32-byte key generated on first open, wrapped with electron.safeStorage
+ * (OS keychain / DPAPI / Keychain; Linux basic_text refused) and persisted to
+ * `orchestrator.key` alongside the database file. The same DEK keys wrc-security.db.
  *
- * Migration: on first run with this code the DB still uses the old hardcoded
- * DEK ("123" / fixed salt). We open it with the old key, PRAGMA rekey to the
- * new random key, then persist `orchestrator.key`.
+ * There is no legacy key and no rekey migration: a plain SQLite file from before encryption
+ * was real is set aside, and so is an encrypted file whose key file is gone.
  */
 
 import { join } from 'path'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { randomBytes } from 'crypto'
-import { createRequire } from 'module'
+import { existsSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
-import { safeStorage } from 'electron'
-
-const require = createRequire(import.meta.url)
-
-// ── Lazy-load better-sqlite3 ──────────────────────────────────────────────────
-
-let DatabaseConstructor: any = null
-
-async function loadSQLCipher(): Promise<any> {
-  if (!DatabaseConstructor) {
-    try {
-      let sqlite3: any = null
-
-      try {
-        sqlite3 = require('better-sqlite3')
-        console.log('[ORCHESTRATOR DB] better-sqlite3 loaded via standard require')
-      } catch (e1: any) {
-        console.log('[ORCHESTRATOR DB] Standard require failed, trying fallback paths...')
-        try {
-          const path = require('path')
-          const { app } = require('electron')
-          const resourcesPath = path.dirname(app.getAppPath())
-          const unpackedPath = path.join(resourcesPath, 'app.asar.unpacked', 'node_modules', 'better-sqlite3')
-          console.log('[ORCHESTRATOR DB] Trying unpacked path:', unpackedPath)
-          sqlite3 = require(unpackedPath)
-          console.log('[ORCHESTRATOR DB] better-sqlite3 loaded from unpacked directory')
-        } catch (e2: any) {
-          console.log('[ORCHESTRATOR DB] Unpacked path failed:', e2?.message)
-          try {
-            const path = require('path')
-            const { app } = require('electron')
-            const resourcesPath = path.dirname(app.getAppPath())
-            const nodeModulesPath = path.join(resourcesPath, 'node_modules', 'better-sqlite3')
-            console.log('[ORCHESTRATOR DB] Trying node_modules path:', nodeModulesPath)
-            sqlite3 = require(nodeModulesPath)
-            console.log('[ORCHESTRATOR DB] better-sqlite3 loaded from node_modules')
-          } catch (e3: any) {
-            console.error('[ORCHESTRATOR DB] All better-sqlite3 load attempts failed')
-            console.error('[ORCHESTRATOR DB] Attempt 1 (require):', e1?.message)
-            console.error('[ORCHESTRATOR DB] Attempt 2 (unpacked):', e2?.message)
-            console.error('[ORCHESTRATOR DB] Attempt 3 (node_modules):', e3?.message)
-            throw e1
-          }
-        }
-      }
-
-      DatabaseConstructor = sqlite3
-      if (!DatabaseConstructor || typeof DatabaseConstructor !== 'function') {
-        console.error('[ORCHESTRATOR DB] better-sqlite3 exports:', Object.keys(sqlite3))
-        throw new Error('Could not find Database constructor in better-sqlite3')
-      }
-      console.log('[ORCHESTRATOR DB] better-sqlite3 loaded successfully')
-    } catch (error: any) {
-      console.error('[ORCHESTRATOR DB] Failed to load better-sqlite3:', error)
-      throw new Error(`better-sqlite3 module not available: ${error?.message || error}`)
-    }
-  }
-  return DatabaseConstructor
-}
+import { EncryptedDbError, openEncrypted, setAsideDb } from '../db/sqlite'
+import { SecureStorageUnavailableError, createWrappedKey, loadWrappedKey } from '../db/wrappedKey'
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
@@ -88,7 +28,7 @@ export function getOrchestratorDBPath(): string {
   return join(getElectronDataDir(), 'orchestrator.db')
 }
 
-function getOrchestratorKeyPath(): string {
+export function getOrchestratorKeyPath(): string {
   return join(getElectronDataDir(), 'orchestrator.key')
 }
 
@@ -99,166 +39,52 @@ export function orchestratorDBExists(): boolean {
 // ── DEK management via safeStorage ───────────────────────────────────────────
 
 /**
- * Thrown when OS secure storage is unavailable.
- * Callers must fail closed — do NOT fall back to a plaintext key.
+ * Thrown when OS secure storage cannot protect the key. Callers must fail closed — do NOT fall
+ * back to a plaintext key.
  */
 export class OrchestratorSecureStorageUnavailableError extends Error {
   readonly code = 'ORCHESTRATOR_SECURE_STORAGE_UNAVAILABLE' as const
-  constructor() {
+  constructor(detail?: string) {
     super(
       'OS secure storage (safeStorage) is not available. ' +
-      'Cannot safely open the orchestrator database.',
+      'Cannot safely open the orchestrator database.' + (detail ? ` (${detail})` : ''),
     )
     this.name = 'OrchestratorSecureStorageUnavailableError'
   }
 }
 
-function assertSafeStorageAvailable(): void {
-  if (!safeStorage.isEncryptionAvailable()) {
-    throw new OrchestratorSecureStorageUnavailableError()
-  }
-}
-
 /**
- * Derive the legacy (hardcoded) DEK used by the old code.
- * Required only for the one-time migration rekey.
+ * The orchestrator DEK (also keys wrc-security.db). Created on first use. An existing DB without
+ * a key file can never be opened again, so it is set aside before a new key is made.
  */
-async function deriveLegacyDEK(): Promise<Buffer> {
-  const { scrypt } = await import('crypto')
-  const { promisify } = await import('util')
-  const scryptAsync = promisify(scrypt) as (
-    password: string | Buffer,
-    salt: string | Buffer,
-    keylen: number,
-    options: { N: number; r: number; p: number },
-  ) => Promise<Buffer>
-  const salt = Buffer.from('opengiraffe-orchestrator-temp-salt-123')
-  return scryptAsync('123', salt, 32, { N: 16384, r: 8, p: 1 })
-}
-
-/**
- * Load the DEK from `orchestrator.key` (decrypting via safeStorage).
- * Returns null if the key file does not exist.
- */
-function loadDEKFromKeyFile(): Buffer | null {
-  const keyPath = getOrchestratorKeyPath()
-  if (!existsSync(keyPath)) return null
-  assertSafeStorageAvailable()
-  const encrypted = readFileSync(keyPath)
-  const hexDek = safeStorage.decryptString(encrypted)
-  if (hexDek.length !== 64) {
-    throw new Error(
-      `[ORCHESTRATOR DB] orchestrator.key decrypted to unexpected length ${hexDek.length} (expected 64 hex chars). ` +
-      'The key file may be corrupted. Delete orchestrator.key and orchestrator.db to start fresh.',
-    )
-  }
-  return Buffer.from(hexDek, 'hex')
-}
-
-/**
- * Generate a new random DEK, encrypt it via safeStorage, and persist it.
- */
-function generateAndPersistDEK(): Buffer {
-  assertSafeStorageAvailable()
-  const dek = randomBytes(32)
-  const hexDek = dek.toString('hex')
-  const encrypted = safeStorage.encryptString(hexDek)
-  writeFileSync(getOrchestratorKeyPath(), encrypted)
-  console.log('[ORCHESTRATOR DB] Generated and persisted new safeStorage-backed DEK')
-  return dek
-}
-
-// ── SQLCipher configuration helpers ──────────────────────────────────────────
-
-function applySQLCipherKey(db: any, dek: Buffer): void {
-  const hexKey = dek.toString('hex')
-  db.pragma(`key = "x'${hexKey}'"`)
-  // Wipe local reference immediately
-  hexKey.length // keep reference alive just past pragma
-}
-
-function applySQLCipherConfig(db: any): void {
-  db.pragma('cipher_page_size = 4096')
-  db.pragma('kdf_iter = 64000')
-  db.pragma('cipher_hmac_algorithm = HMAC_SHA512')
-  db.pragma('cipher_kdf_algorithm = PBKDF2_HMAC_SHA512')
-  db.pragma('journal_mode = WAL')
-  db.pragma('synchronous = NORMAL')
-  db.pragma('foreign_keys = ON')
-  db.pragma('cache_size = -8000')
-  db.pragma('temp_store = MEMORY')
-  db.pragma('mmap_size = 0')
-}
-
-function verifyDBReadable(db: any): void {
+export function getOrchestratorDbKey(): Buffer {
   try {
-    db.prepare('SELECT count(*) FROM sqlite_master').get()
-  } catch {
-    db.close()
-    throw new Error('Failed to decrypt orchestrator database — key mismatch or corruption')
+    const existing = loadWrappedKey(getOrchestratorKeyPath())
+    if (existing) return existing
+    const dbPath = getOrchestratorDBPath()
+    if (existsSync(dbPath)) setAsideDb(dbPath, 'nokey')
+    const key = createWrappedKey(getOrchestratorKeyPath())
+    console.log('[ORCHESTRATOR DB] Generated and persisted new safeStorage-wrapped DEK')
+    return key
+  } catch (e: any) {
+    if (e instanceof SecureStorageUnavailableError) throw new OrchestratorSecureStorageUnavailableError(e.message)
+    throw e
   }
 }
 
-// ── Migration: rekey from legacy DEK to new safeStorage-backed DEK ───────────
-
-/**
- * One-time migration: open DB with the old hardcoded DEK, rekey to `newDek`,
- * then persist `orchestrator.key`.
- *
- * Crash safety: we write `orchestrator.key` to a temp file BEFORE issuing
- * `PRAGMA rekey`. If the process crashes after the write but before rekey,
- * the DB is still on the old key; next startup sees the key file and tries
- * to open with the new DEK — which fails. We detect this by catching the
- * open failure and falling back to re-attempting the migration.
- *
- * If the process crashes AFTER rekey but before the rename, the temp file
- * remains and the DB uses the new key. We detect this by trying the new
- * key first if the temp file exists.
- *
- * Called when `orchestrator.db` exists but `orchestrator.key` does not.
- */
-async function migrateToSafeStorageDEK(Database: any): Promise<Buffer> {
+function openWithKey(dek: Buffer): any {
   const dbPath = getOrchestratorDBPath()
-  const keyPath = getOrchestratorKeyPath()
-  const keyPathTmp = keyPath + '.tmp'
-  console.log('[ORCHESTRATOR DB] Migrating DEK from hardcoded legacy key to safeStorage-backed key...')
-
-  assertSafeStorageAvailable()
-  const legacyDek = await deriveLegacyDEK()
-  const newDek = randomBytes(32)
-
-  // Write the new key to a temp file BEFORE rekeying.
-  // If we crash after this but before PRAGMA rekey, next open will try the
-  // legacy DEK path again (orchestrator.key still absent → migration re-runs).
-  // If we crash after PRAGMA rekey but before rename, the tmp file survives
-  // and lets us complete the rename on next startup.
-  const hexDek = newDek.toString('hex')
-  const encrypted = safeStorage.encryptString(hexDek)
-  writeFileSync(keyPathTmp, encrypted)
-
-  const db = new Database(dbPath)
   try {
-    applySQLCipherKey(db, legacyDek)
-    applySQLCipherConfig(db)
-    verifyDBReadable(db)
-
-    // SQLCipher PRAGMA rekey changes the encryption key in-place
-    const newHex = newDek.toString('hex')
-    db.pragma(`rekey = "x'${newHex}'"`)
-    console.log('[ORCHESTRATOR DB] PRAGMA rekey completed — database now uses new DEK')
-  } finally {
-    db.close()
+    return openEncrypted(dbPath, dek)
+  } catch (e: any) {
+    if (e instanceof EncryptedDbError && e.code === 'PLAINTEXT_FILE') {
+      setAsideDb(dbPath, 'plaintext')
+      const db = openEncrypted(dbPath, dek)
+      createSchema(db)
+      return db
+    }
+    throw e
   }
-
-  // Atomic rename: temp → final. If we crashed before this, the tmp file
-  // exists and the DB is on the new key. Next open attempt will:
-  //   1. See orchestrator.key absent → enter migration path
-  //   2. Find orchestrator.key.tmp → rename it and return newDek
-  const { renameSync } = await import('fs')
-  renameSync(keyPathTmp, keyPath)
-  console.log('[ORCHESTRATOR DB] orchestrator.key written — migration complete')
-
-  return newDek
 }
 
 // ── Public open/create functions ──────────────────────────────────────────────
@@ -267,76 +93,38 @@ async function migrateToSafeStorageDEK(Database: any): Promise<Buffer> {
  * Create a new encrypted orchestrator database with a safeStorage-backed DEK.
  */
 export async function createOrchestratorDB(): Promise<any> {
-  const dbPath = getOrchestratorDBPath()
-  const Database = await loadSQLCipher()
-
-  const dek = generateAndPersistDEK()
-
+  const dek = getOrchestratorDbKey()
   try {
-    const db = new Database(dbPath)
-    applySQLCipherKey(db, dek)
-    applySQLCipherConfig(db)
-    verifyDBReadable(db)
+    const db = openWithKey(dek)
     createSchema(db)
-    console.log('[ORCHESTRATOR DB] Created new encrypted database at:', dbPath)
+    console.log('[ORCHESTRATOR DB] Created new encrypted database at:', getOrchestratorDBPath())
     return db
   } catch (error: any) {
-    console.error('[ORCHESTRATOR DB] Failed to create database:', error)
+    console.error('[ORCHESTRATOR DB] Failed to create database:', error?.message)
     throw new Error(`Failed to create orchestrator database: ${error?.message || error}`)
   }
 }
 
 /**
- * Open an existing orchestrator database.
- *
- * Migration path:
- * - If `orchestrator.key` is absent but `orchestrator.db` exists: old hardcoded DEK
- *   → rekey to new random DEK → persist `orchestrator.key`.
- * - If both exist: decrypt DEK from `orchestrator.key` and open normally.
+ * Open an existing orchestrator database. A wrong key fails closed (the file is kept).
  */
 export async function openOrchestratorDB(): Promise<any> {
   const dbPath = getOrchestratorDBPath()
   if (!existsSync(dbPath)) {
     throw new Error('Orchestrator database does not exist')
   }
-
-  const Database = await loadSQLCipher()
-
-  let dek: Buffer
-
-  const keyPath = getOrchestratorKeyPath()
-  const keyPathTmp = keyPath + '.tmp'
-
-  if (!existsSync(keyPath)) {
-    if (existsSync(keyPathTmp)) {
-      // Recovery: PRAGMA rekey completed but rename did not. Complete it now.
-      console.log('[ORCHESTRATOR DB] Detected incomplete rekey migration (tmp key file exists) — completing rename')
-      const { renameSync } = await import('fs')
-      renameSync(keyPathTmp, keyPath)
-      const loaded = loadDEKFromKeyFile()
-      if (!loaded) throw new Error('Failed to load orchestrator DEK after tmp recovery')
-      dek = loaded
-    } else {
-      // First run with new code — migrate from legacy hardcoded DEK
-      dek = await migrateToSafeStorageDEK(Database)
-    }
-  } else {
-    const loaded = loadDEKFromKeyFile()
-    if (!loaded) throw new Error('Failed to load orchestrator DEK from key file')
-    dek = loaded
+  const dek = getOrchestratorDbKey()
+  if (!existsSync(dbPath)) {
+    // The DB had no key file and was set aside: start a new one.
+    return createOrchestratorDB()
   }
-
   try {
-    const db = new Database(dbPath)
-    applySQLCipherKey(db, dek)
-    applySQLCipherConfig(db)
-    verifyDBReadable(db)
-    // Apply any pending schema migrations (idempotent)
+    const db = openWithKey(dek)
     migrateSchema(db)
     console.log('[ORCHESTRATOR DB] Opened encrypted database')
     return db
   } catch (error: any) {
-    console.error('[ORCHESTRATOR DB] Failed to open database:', error)
+    console.error('[ORCHESTRATOR DB] Failed to open database:', error?.message)
     throw error
   }
 }

@@ -37,6 +37,9 @@ import {
 } from '../wrcRuntime'
 import { buildPublisherFixture, createMultiFixtureTransport, makeKeyPair } from './wrcFixtures'
 
+/** Fixed test key for the encrypted WRC security DB. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const _require = createRequire(import.meta.url)
 let Database: unknown = null
 try {
@@ -134,7 +137,7 @@ beforeEach(() => {
   if (!Database) return
   dir = mkdtempSync(join(tmpdir(), 'wrc-accept-'))
   dbPath = join(dir, 'wrc-security.db')
-  db = openWrcSecurityDb(dbPath)
+  db = openWrcSecurityDb(dbPath, TEST_DB_KEY)
   compose(db)
   clearWrcPendingAcceptancesForTests()
 })
@@ -235,7 +238,7 @@ describe.skipIf(!Database)('explicit acceptance boundary [XVI.8.4 consume_at = a
 
     // Restart: reopen the file, recompose, drop all process state.
     db.close()
-    db = openWrcSecurityDb(dbPath)
+    db = openWrcSecurityDb(dbPath, TEST_DB_KEY)
     compose(db)
     clearWrcPendingAcceptancesForTests()
 

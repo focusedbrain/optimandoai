@@ -6,86 +6,14 @@
 import { join, dirname } from 'path'
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { createRequire } from 'module'
-import { fileURLToPath } from 'url'
 import { homedir } from 'os'
 import type { SessionUserInfo } from '../../../src/auth/session'
+import { EncryptedDbError, openEncrypted, setAsidePlaintextDb } from '../db/sqlite'
 import { hasVaultOwnerMetadata, vaultOwnerMatchesSession, type VaultOwnerRecord } from './vaultOwnerIdentity'
 
 const require = createRequire(import.meta.url)
 
-const moduleDir = dirname(fileURLToPath(import.meta.url))
-
-// Lazy-load better-sqlite3 to avoid module loading issues
-let DatabaseConstructor: any = null
-
-async function loadSQLCipher(): Promise<any> {
-  if (!DatabaseConstructor) {
-    try {
-      // Load better-sqlite3 (works in dev and production)
-      let sqlite3: any = null
-      
-      // First try: standard require (works in dev with flat node_modules)
-      try {
-        sqlite3 = require('better-sqlite3')
-        console.log('[VAULT DB] better-sqlite3 loaded via standard require')
-      } catch (e1: any) {
-        console.log('[VAULT DB] Standard require failed, trying fallback paths...')
-
-        // Second try: app-local node_modules (pnpm workspace — module not in flat node_modules)
-        if (!sqlite3) try {
-          const path = require('path')
-          const appNodeModules = path.join(moduleDir, '..', 'node_modules', 'better-sqlite3')
-          console.log('[VAULT DB] Trying app node_modules path:', appNodeModules)
-          sqlite3 = require(appNodeModules)
-          console.log('[VAULT DB] better-sqlite3 loaded from app node_modules')
-        } catch (e1b: any) {
-          console.log('[VAULT DB] App node_modules failed:', e1b?.message)
-        }
-
-        // Third try: from app.asar.unpacked (works in production)
-        if (!sqlite3) try {
-          const path = require('path')
-          const { app } = require('electron')
-          const resourcesPath = path.dirname(app.getAppPath())
-          const unpackedPath = path.join(resourcesPath, 'app.asar.unpacked', 'node_modules', 'better-sqlite3')
-          console.log('[VAULT DB] Trying unpacked path:', unpackedPath)
-          sqlite3 = require(unpackedPath)
-          console.log('[VAULT DB] better-sqlite3 loaded from unpacked directory')
-        } catch (e2: any) {
-          console.log('[VAULT DB] Unpacked path failed:', e2?.message)
-        }
-
-        // Fourth try: from node_modules relative to app resources
-        if (!sqlite3) try {
-          const path = require('path')
-          const { app } = require('electron')
-          const resourcesPath = path.dirname(app.getAppPath())
-          const nodeModulesPath = path.join(resourcesPath, 'node_modules', 'better-sqlite3')
-          console.log('[VAULT DB] Trying node_modules path:', nodeModulesPath)
-          sqlite3 = require(nodeModulesPath)
-          console.log('[VAULT DB] better-sqlite3 loaded from node_modules')
-        } catch (e3: any) {
-          console.error('[VAULT DB] All better-sqlite3 load attempts failed')
-          console.error('[VAULT DB] Attempt 1 (require):', e1?.message)
-          throw e1
-        }
-      }
-      
-      // better-sqlite3 exports Database as default export
-      DatabaseConstructor = sqlite3
-      if (!DatabaseConstructor || typeof DatabaseConstructor !== 'function') {
-        console.error('[VAULT DB] better-sqlite3 exports:', Object.keys(sqlite3))
-        throw new Error('Could not find Database constructor in better-sqlite3')
-      }
-      console.log('[VAULT DB] better-sqlite3 loaded successfully, constructor type:', typeof DatabaseConstructor)
-    } catch (error: any) {
-      console.error('[VAULT DB] Failed to load better-sqlite3:', error)
-      console.error('[VAULT DB] Error details:', error.message, error.stack)
-      throw new Error(`better-sqlite3 module not available: ${error?.message || error}`)
-    }
-  }
-  return DatabaseConstructor
-}
+// SQLite driver and encryption: one loader and one keying routine for every desktop DB.
 
 /**
  * Get vault database file path
@@ -382,47 +310,13 @@ export async function createVaultDB(dek: Buffer, vaultId: string = 'default'): P
   const vaultPath = getVaultPath(vaultId)
   
   try {
-    const Database = await loadSQLCipher()
-    
-    // Create database with better-sqlite3
-    const db = new Database(vaultPath)
-    
-    // Set SQLCipher key using raw hex format (better-sqlite3 compatible).
-    // The hex string is ephemeral — used only for the pragma call, then
-    // the local variable falls out of scope.  We cannot zeroize JS strings,
-    // but we keep the scope as tight as possible.
-    {
-      const hexKey = dek.toString('hex')
-      db.pragma(`key = "x'${hexKey}'"`)
-      // hexKey falls out of scope here — shortest possible lifetime
-    }
-    
-    // SQLCipher 4 configuration for security and compatibility
-    db.pragma('cipher_page_size = 4096')
-    db.pragma('kdf_iter = 64000') // SQLCipher 4 default
-    db.pragma('cipher_hmac_algorithm = HMAC_SHA512')
-    db.pragma('cipher_kdf_algorithm = PBKDF2_HMAC_SHA512')
-    
-    // Performance and durability settings
-    db.pragma('journal_mode = WAL')
-    db.pragma('synchronous = NORMAL')
-    db.pragma('foreign_keys = ON')
-    db.pragma('cache_size = -8000') // 8MB cache
-    db.pragma('temp_store = MEMORY')
-    db.pragma('mmap_size = 0')
-    
-    // Verify encryption is working
-    try {
-      db.prepare('SELECT count(*) as count FROM sqlite_master').get()
-    } catch (error) {
-      db.close()
-      throw new Error('Failed to initialize encrypted database - SQLCipher key may be invalid')
-    }
+    // Encrypted (SQLCipher v4 scheme, raw 256-bit DEK); fails closed on any keying problem.
+    const db = openEncrypted(vaultPath, dek)
     
     // Create schema
     createSchema(db)
     
-    console.log('[VAULT DB] Created new better-sqlite3 vault database at:', vaultPath)
+    console.log('[VAULT DB] Created new encrypted vault database at:', vaultPath)
     return db
   } catch (error: any) {
     console.error('[VAULT DB] Failed to create vault database:', error)
@@ -440,38 +334,25 @@ export async function openVaultDB(dek: Buffer, vaultId: string = 'default'): Pro
     throw new Error(`Vault does not exist: ${vaultId}`)
   }
   
-  const Database = await loadSQLCipher()
-  
+  let db: any
   try {
-    const db = new Database(vaultPath)
-    
-    // Set SQLCipher key — scoped to minimize hex string lifetime
-    {
-      const hexKey = dek.toString('hex')
-      db.pragma(`key = "x'${hexKey}'"`)
-    }
-    
-    // SQLCipher 4 configuration
-    db.pragma('cipher_page_size = 4096')
-    db.pragma('kdf_iter = 64000')
-    db.pragma('cipher_hmac_algorithm = HMAC_SHA512')
-    db.pragma('cipher_kdf_algorithm = PBKDF2_HMAC_SHA512')
-    
-    // Performance settings
-    db.pragma('journal_mode = WAL')
-    db.pragma('synchronous = NORMAL')
-    db.pragma('foreign_keys = ON')
-    db.pragma('cache_size = -8000')
-    db.pragma('temp_store = MEMORY')
-    db.pragma('mmap_size = 0')
-    
-    // Test that the key is correct by running a query
-    try {
-      db.prepare('SELECT count(*) FROM sqlite_master').get()
-    } catch (error) {
-      db.close()
+    db = openEncrypted(vaultPath, dek, { fileMustExist: true })
+  } catch (error: any) {
+    if (error instanceof EncryptedDbError && error.code === 'WRONG_KEY') {
       throw new Error('Failed to decrypt vault - incorrect password')
     }
+    if (error instanceof EncryptedDbError && error.code === 'PLAINTEXT_FILE') {
+      // A vault written by the old driver (PRAGMA key was ignored, so it is plain SQLite).
+      // No conversion: set it aside and start an empty encrypted vault under the same DEK.
+      setAsidePlaintextDb(vaultPath)
+      const fresh = await createVaultDB(dek, vaultId)
+      fresh.close()
+      return openVaultDB(dek, vaultId)
+    }
+    throw error
+  }
+
+  try {
     
     // Run additive migration for envelope columns (safe on every open)
     migrateEnvelopeColumns(db)
@@ -498,11 +379,13 @@ export async function openVaultDB(dek: Buffer, vaultId: string = 'default'): Pro
     // Run additive migration for HS Context Profile tables (safe on every open)
     migrateHsContextProfileTables(db)
 
-    console.log('[VAULT DB] Opened better-sqlite3 vault database')
+    console.log('[VAULT DB] Opened encrypted vault database')
     return db
   } catch (error) {
-    console.error('[VAULT DB] Failed to open vault:', error)
-    throw new Error('Failed to decrypt vault - incorrect password')
+    // The key was correct (checked above); this is a migration failure, not a password problem.
+    try { db.close() } catch { /* ignore */ }
+    console.error('[VAULT DB] Vault opened but schema migration failed:', error)
+    throw error
   }
 }
 

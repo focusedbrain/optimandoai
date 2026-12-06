@@ -19,6 +19,9 @@ import {
   type WrcSecurityDb,
 } from '../wrcSecurityDb'
 
+/** Fixed test key for the encrypted WRC security DB. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const _require = createRequire(import.meta.url)
 let Database: unknown = null
 try {
@@ -40,7 +43,7 @@ let db: WrcSecurityDb
 beforeEach(() => {
   if (!Database) return
   dir = mkdtempSync(join(tmpdir(), 'wrc-maint-'))
-  db = openWrcSecurityDb(join(dir, 'wrc-security.db'))
+  db = openWrcSecurityDb(join(dir, 'wrc-security.db'), TEST_DB_KEY)
 })
 
 afterEach(() => {
@@ -198,7 +201,7 @@ describe.skipIf(!Database)('maintenance: boundedness and idempotency', () => {
   it('the v4 migration is idempotent across reopen (indexes only, rows intact)', () => {
     insertAdmissionLedger('req-keep', NOW - 10)
     db.close()
-    db = openWrcSecurityDb(join(dir, 'wrc-security.db'))
+    db = openWrcSecurityDb(join(dir, 'wrc-security.db'), TEST_DB_KEY)
     expect(count('wrc_admission_request_ledger')).toBe(1)
     const version = db
       .prepare('SELECT MAX(version) AS v FROM wrc_schema_migrations')

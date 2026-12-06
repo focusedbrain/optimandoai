@@ -56,6 +56,9 @@ import {
   type WrcPublisherFixture,
 } from './wrcFixtures'
 
+/** Fixed test key for the encrypted WRC security DB. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const NOW = 1_754_650_100
 const PART = 'WR7X4K'
 
@@ -77,7 +80,7 @@ beforeEach(() => {
   if (!Database) return
   dir = mkdtempSync(join(tmpdir(), 'wrc-sec-'))
   dbPath = join(dir, 'wrc-security.db')
-  db = openWrcSecurityDb(dbPath)
+  db = openWrcSecurityDb(dbPath, TEST_DB_KEY)
 })
 
 afterEach(() => {
@@ -93,7 +96,7 @@ afterEach(() => {
 /** "Restart": close the handle, reopen the same file. */
 function restart(): WrcSecurityDb {
   db.close()
-  db = openWrcSecurityDb(dbPath)
+  db = openWrcSecurityDb(dbPath, TEST_DB_KEY)
   return db
 }
 

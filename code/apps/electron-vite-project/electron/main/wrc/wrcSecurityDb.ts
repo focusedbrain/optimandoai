@@ -27,15 +27,11 @@
  * visibly, per the Run-5 order.
  */
 
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import type { WrcGenerationFloorStore } from './namespaceDirectory'
-
-const _require = createRequire(import.meta.url)
-const moduleDir = dirname(fileURLToPath(import.meta.url))
+import { EncryptedDbError, openEncrypted, setAsideDb } from '../db/sqlite'
 
 /** Minimal handle shape shared with the other wrc store modules. */
 export interface WrcSecurityDb {
@@ -49,41 +45,6 @@ export interface WrcSecurityDb {
   close(): void
 }
 
-// ── SQLite loader (same resolution chain as the handshake ledger) ─────────────
-
-let _DatabaseConstructor: (new (path: string) => WrcSecurityDb) | null = null
-
-function loadSQLite(): new (path: string) => WrcSecurityDb {
-  if (_DatabaseConstructor) return _DatabaseConstructor
-  try {
-    try {
-      _DatabaseConstructor = _require('better-sqlite3')
-    } catch {
-      const path = _require('path') as typeof import('node:path')
-      try {
-        _DatabaseConstructor = _require(path.join(moduleDir, '..', '..', 'node_modules', 'better-sqlite3'))
-      } catch {
-        const { app } = _require('electron') as typeof import('electron')
-        const resourcesPath = path.dirname(app.getAppPath())
-        try {
-          _DatabaseConstructor = _require(
-            path.join(resourcesPath, 'app.asar.unpacked', 'node_modules', 'better-sqlite3'),
-          )
-        } catch {
-          _DatabaseConstructor = _require(path.join(resourcesPath, 'node_modules', 'better-sqlite3'))
-        }
-      }
-    }
-    if (typeof _DatabaseConstructor !== 'function') {
-      throw new Error('Could not find Database constructor in better-sqlite3')
-    }
-    return _DatabaseConstructor
-  } catch (err) {
-    throw new Error(
-      `[WRC-SECURITY-DB] better-sqlite3 not available: ${err instanceof Error ? err.message : err}`,
-    )
-  }
-}
 
 // ── Migration chain (additive only) ───────────────────────────────────────────
 
@@ -258,17 +219,22 @@ export function defaultWrcSecurityDbPath(): string {
 }
 
 /**
- * Open (creating if absent) and migrate the security DB. THROWS on any
- * failure — the caller must treat that as "resolution unavailable", never as
- * "start with an empty memory store".
+ * Open (creating if absent) and migrate the security DB, encrypted with `key` (production: the
+ * orchestrator DEK, see wrcRuntime.ts). THROWS on any failure — the caller must treat that as
+ * "resolution unavailable", never as "start with an empty memory store". A plain SQLite file
+ * from before encryption was real is set aside and a new encrypted file is started.
  */
-export function openWrcSecurityDb(path?: string): WrcSecurityDb {
-  const Database = loadSQLite()
-  const db = new Database(path ?? defaultWrcSecurityDbPath())
+export function openWrcSecurityDb(path: string, key: Uint8Array): WrcSecurityDb {
+  let db: WrcSecurityDb
   try {
-    db.pragma('journal_mode = WAL')
+    db = openEncrypted(path, key) as unknown as WrcSecurityDb
+  } catch (e) {
+    if (!(e instanceof EncryptedDbError) || e.code !== 'PLAINTEXT_FILE') throw e
+    setAsideDb(path, 'plaintext')
+    db = openEncrypted(path, key) as unknown as WrcSecurityDb
+  }
+  try {
     db.pragma('busy_timeout = 5000')
-    db.pragma('foreign_keys = ON')
     migrateWrcSecuritySchema(db)
   } catch (e) {
     // Fail closed WITHOUT leaking the native handle (an open handle keeps the

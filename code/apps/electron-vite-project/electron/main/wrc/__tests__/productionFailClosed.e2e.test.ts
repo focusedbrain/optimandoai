@@ -38,6 +38,9 @@ import {
 } from '../wrcRuntime'
 import { buildPublisherFixture, createMultiFixtureTransport, makeKeyPair } from './wrcFixtures'
 
+/** Fixed test key for the encrypted WRC security DB. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const _require = createRequire(import.meta.url)
 let Database: unknown = null
 try {
@@ -98,18 +101,18 @@ afterEach(() => {
 
 describe.skipIf(!Database)('fail-closed persistence [Run 5 Slice 10]', () => {
   it('a security DB path that cannot be opened THROWS — no silent empty store', () => {
-    expect(() => openWrcSecurityDb(join(dir, 'no-such-dir', 'deeper', 'wrc-security.db'))).toThrow()
+    expect(() => openWrcSecurityDb(join(dir, 'no-such-dir', 'deeper', 'wrc-security.db'), TEST_DB_KEY)).toThrow()
   })
 
   it('a corrupted security DB file THROWS at open/migrate time', () => {
     const path = join(dir, 'wrc-security.db')
     writeFileSync(path, 'this is not a sqlite database, and never will be')
-    expect(() => openWrcSecurityDb(path)).toThrow()
+    expect(() => openWrcSecurityDb(path, TEST_DB_KEY)).toThrow()
   })
 
   it('a security DB that dies under a running composition refuses submissions — never admits from empty volatile state', async () => {
     const path = join(dir, 'wrc-security.db')
-    const db: WrcSecurityDb = openWrcSecurityDb(path)
+    const db: WrcSecurityDb = openWrcSecurityDb(path, TEST_DB_KEY)
 
     const transport = createMultiFixtureTransport([tenantFx])
     setWrcClientForTests(

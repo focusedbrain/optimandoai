@@ -28,6 +28,9 @@ try {
   Database = null
 }
 
+/** Fixed test key: the real orchestrator key file is never touched. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const ENV = {
   WRDESK_WRC_REGISTRY_URL: 'https://rogue.example',
   WRDESK_WRC_INGEST_PUBKEY: 'cm9ndWUtaW5nZXN0LWtleS0zMi1ieXRlcy1wYWQtcGFkLXA',
@@ -45,7 +48,12 @@ describe.skipIf(!Database)('WRC composition root per build flavor', () => {
     Object.assign(process.env, ENV, { WRDESK_WRC_SECURITY_DB: dbPath })
   })
 
-  afterAll(() => {
+  beforeAll(async () => {
+    ;(await import('../wrcRuntime')).setWrcSecurityDbKeyForTests(TEST_DB_KEY)
+  })
+
+  afterAll(async () => {
+    ;(await import('../wrcRuntime')).setWrcSecurityDbKeyForTests(null)
     setWrcBuildFlavorForTests(null)
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k]

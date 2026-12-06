@@ -60,6 +60,9 @@ import {
   signPrincipalDelegation,
 } from './wrcFixtures'
 
+/** Fixed test key for the encrypted WRC security DB. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const _require = createRequire(import.meta.url)
 let Database: unknown = null
 try {
@@ -250,7 +253,7 @@ function compose(handle: WrcSecurityDb) {
 beforeEach(() => {
   if (!Database) return
   dir = mkdtempSync(join(tmpdir(), 'wrc-fullpath-'))
-  db = openWrcSecurityDb(join(dir, 'wrc-security.db'))
+  db = openWrcSecurityDb(join(dir, 'wrc-security.db'), TEST_DB_KEY)
   compose(db)
 })
 

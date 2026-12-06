@@ -56,6 +56,9 @@ import {
   signPrincipalDelegation,
 } from './wrcFixtures'
 
+/** Fixed test key for the encrypted WRC security DB. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
+
 const _require = createRequire(import.meta.url)
 let Database: unknown = null
 try {
@@ -226,7 +229,7 @@ beforeEach(() => {
   releaseCalls = 0
   dir = mkdtempSync(join(tmpdir(), 'wrc-prod-'))
   dbPath = join(dir, 'wrc-security.db')
-  db = openWrcSecurityDb(dbPath)
+  db = openWrcSecurityDb(dbPath, TEST_DB_KEY)
   compose(db)
 })
 
@@ -250,7 +253,7 @@ afterEach(() => {
 /** Restart: close the handle, reopen the file, recompose everything. */
 function restartAndRecompose() {
   db.close()
-  db = openWrcSecurityDb(dbPath)
+  db = openWrcSecurityDb(dbPath, TEST_DB_KEY)
   compose(db)
 }
 

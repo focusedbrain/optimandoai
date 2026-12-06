@@ -10,6 +10,10 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { openEncrypted } from '../../db/sqlite'
+
+/** Fixed test key: the real orchestrator key file is never touched. */
+const TEST_DB_KEY = Buffer.alloc(32, 7)
 
 const _require = createRequire(import.meta.url)
 let Database: any = null
@@ -25,12 +29,14 @@ describe.skipIf(!Database)('initWrcClient — production composition root', () =
   const dbPath = join(dir, 'wrc-security.db')
   let previous: string | undefined
 
-  beforeAll(() => {
+  beforeAll(async () => {
     previous = process.env.WRDESK_WRC_SECURITY_DB
     process.env.WRDESK_WRC_SECURITY_DB = dbPath
+    ;(await import('../wrcRuntime')).setWrcSecurityDbKeyForTests(TEST_DB_KEY)
   })
 
-  afterAll(() => {
+  afterAll(async () => {
+    ;(await import('../wrcRuntime')).setWrcSecurityDbKeyForTests(null)
     if (previous === undefined) delete process.env.WRDESK_WRC_SECURITY_DB
     else process.env.WRDESK_WRC_SECURITY_DB = previous
     try {
@@ -50,7 +56,7 @@ describe.skipIf(!Database)('initWrcClient — production composition root', () =
     })
     expect(existsSync(dbPath)).toBe(true)
 
-    const db = new Database(dbPath, { readonly: true })
+    const db = openEncrypted(dbPath, TEST_DB_KEY, { readonly: true })
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
       (r) => r.name,
     )

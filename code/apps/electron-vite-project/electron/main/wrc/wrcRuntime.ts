@@ -70,6 +70,7 @@ import { createDbAdmissionReplayStore, type WrcAdmissionReplayStore } from './ca
 import { readRuntimeIdentityFromEnvironment, type WrcRuntimeIdentity } from './wrcIdentity'
 import { createDbDeviceRegistry, type WrcDeviceRegistry } from './deviceRegistry'
 import { createDbRelay, type WrcRelayClient } from './relayRelease'
+import { getOrchestratorDbKey } from '../orchestrator-db/db'
 
 export interface WrcRuntimeConfig {
   /** Registry origin, e.g. `https://wrc.example.com`. Absent ⇒ unconfigured. */
@@ -181,10 +182,12 @@ function userDataDir(): string {
  * memory — that path is deliberately gone.
  */
 let _securityDb: WrcSecurityDb | null = null
+let _securityDbKey: Uint8Array | null = null
 
 function resolveSecurityDb(): WrcSecurityDb {
   if (_securityDb) return _securityDb
-  _securityDb = openWrcSecurityDb(flavoredPath(defaultWrcSecurityDbPath(), '.db'))
+  // Encrypted with the orchestrator DEK (safeStorage-wrapped; fails closed without secure storage).
+  _securityDb = openWrcSecurityDb(flavoredPath(defaultWrcSecurityDbPath(), '.db'), _securityDbKey ?? getOrchestratorDbKey())
   // Slice 13 — bounded lazy maintenance, once per process at first use. Only
   // prunes rows past their security relevance (see maintainWrcSecurityDb);
   // a maintenance failure never blocks resolution — pruning less is safe,
@@ -195,6 +198,14 @@ function resolveSecurityDb(): WrcSecurityDb {
     console.warn('[WRC] security-DB maintenance skipped:', e instanceof Error ? e.message : e)
   }
   return _securityDb
+}
+
+/**
+ * Test seam: the key the default-path security DB opens with (null restores the orchestrator DEK).
+ * Keeps tests away from the real safeStorage-wrapped key file in the user's data directory.
+ */
+export function setWrcSecurityDbKeyForTests(key: Uint8Array | null): void {
+  _securityDbKey = key
 }
 
 /** Test seam: inject a security DB handle (null restores the default path). */
