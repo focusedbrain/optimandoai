@@ -15,6 +15,7 @@ import {
   SANDBOX_CONTEXT_SYNC_MAX_BYTES,
   createSandboxContextSyncRateLimiter,
   handshakeRoutingView,
+  relayHandshakeWireCheck,
 } from '@repo/ingestion-core'
 import type { CoordinationConfig } from './config.js'
 import { createStore } from './store.js'
@@ -714,6 +715,13 @@ function createRequestHandler(
           handshakeId = typeof route?.handshake_id === 'string' ? route.handshake_id : ''
         } catch {
           sendError(res, 400)
+          return
+        }
+
+        // Handshake v4 only (step 7e): a handshake-type capsule must be a structurally valid v4 wire.
+        const hsWire = relayHandshakeWireCheck(parsed)
+        if (!hsWire.ok) {
+          sendError(res, 400, { error: 'handshake_v4_required', code: 'handshake_v4_required', detail: hsWire.reason })
           return
         }
 

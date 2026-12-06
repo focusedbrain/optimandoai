@@ -6,6 +6,7 @@ import type { RelayConfig } from '../src/config.js'
 import { initStore, closeStore, getDb } from '../src/store.js'
 import { createServer } from '../src/server.js'
 import { resetRateLimitsForTests } from '../src/rateLimiter.js'
+import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
 
 /**
  * P2 — relay ingress backstop (POST /beap/ingest).
@@ -101,7 +102,8 @@ function lifecycleCapsule(
   senderDeviceId: string,
   extra: Record<string, unknown> = {},
 ): string {
-  return JSON.stringify({
+  // Handshake v4 only at the relay: the flat fields travel inside a well-formed v4 wire.
+  return toV4WireJson(JSON.stringify({
     schema_version: 1,
     capsule_type: capsuleType,
     handshake_id: handshakeId,
@@ -114,7 +116,7 @@ function lifecycleCapsule(
     sender_public_key: 'c'.repeat(64),
     sender_signature: 'd'.repeat(128),
     ...extra,
-  })
+  }))
 }
 
 describe('relay /beap/ingest — sandbox egress backstop (P2)', () => {

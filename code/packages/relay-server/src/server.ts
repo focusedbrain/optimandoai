@@ -24,6 +24,7 @@ import {
   createSandboxContextSyncRateLimiter,
   SANDBOX_CONTEXT_SYNC_MAX_BYTES,
   handshakeRoutingView,
+  relayHandshakeWireCheck,
 } from '@repo/ingestion-core'
 import type { RelayConfig } from './config.js'
 import {
@@ -230,6 +231,19 @@ export function createRequestHandler(config: RelayConfig): (req: http.IncomingMe
         if (!ok) {
           sendError(res, 413, ip)
           return
+        }
+        // Handshake v4 only (step 7e): a handshake-type capsule must be a structurally valid v4 wire.
+        {
+          let parsedBody: unknown = null
+          try {
+            parsedBody = JSON.parse(body)
+          } catch {
+            parsedBody = null
+          }
+          if (!relayHandshakeWireCheck(parsedBody).ok) {
+            sendError(res, 400, ip)
+            return
+          }
         }
         let handshakeId = parseHandshakeId(body)
         if (!handshakeId?.trim()) {

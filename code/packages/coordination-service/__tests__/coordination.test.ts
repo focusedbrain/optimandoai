@@ -6,12 +6,14 @@ import https from 'https'
 import WebSocket from 'ws'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
+import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
 
 process.env.COORD_TEST_MODE = '1'
 
 /** Relay-acceptable capsule (accept type). Initiate must be delivered out-of-band. */
 function validBeapCapsule(handshakeId: string, senderId = 'user-1'): string {
-  return JSON.stringify({
+  // Handshake v4 only at the relay: the flat fields below travel inside a well-formed v4 wire.
+  return toV4WireJson(JSON.stringify({
     schema_version: 1,
     capsule_type: 'accept',
     handshake_id: handshakeId,
@@ -24,7 +26,7 @@ function validBeapCapsule(handshakeId: string, senderId = 'user-1'): string {
     sender_public_key: 'a'.repeat(64),
     sender_signature: 'b'.repeat(128),
     countersigned_hash: 'c'.repeat(128),
-  })
+  }))
 }
 
 /** Same-principal relay: device routing fields on top of accept capsule JSON. */
@@ -34,9 +36,9 @@ function samePrincipalCapsule(
   senderDeviceId: string,
   receiverDeviceId?: string,
 ): string {
-  const o = JSON.parse(validBeapCapsule(handshakeId, senderUserId)) as Record<string, unknown>
-  o.sender_device_id = senderDeviceId
-  if (receiverDeviceId !== undefined) o.receiver_device_id = receiverDeviceId
+  const o = JSON.parse(validBeapCapsule(handshakeId, senderUserId)) as { core: Record<string, unknown> }
+  o.core.sender_device_id = senderDeviceId
+  if (receiverDeviceId !== undefined) o.core.receiver_device_id = receiverDeviceId
   return JSON.stringify(o)
 }
 
@@ -453,7 +455,7 @@ describe('coordination-service', () => {
     expect([200, 202]).toContain(r1.status)
 
     const r2 = await request(port, 'POST', '/beap/capsule', {
-      body: JSON.stringify({
+      body: toV4WireJson(JSON.stringify({
         schema_version: 1,
         capsule_type: 'accept',
         handshake_id: hsId,
@@ -466,7 +468,7 @@ describe('coordination-service', () => {
         sender_public_key: 'a'.repeat(64),
         sender_signature: 'b'.repeat(128),
         countersigned_hash: 'c'.repeat(128),
-      }),
+      })),
       auth: 'test-acc10-pro',
       contentType: 'application/json',
     })
@@ -524,7 +526,9 @@ describe('coordination-service', () => {
       auth: 'test-sender12-pro',
       contentType: 'application/json',
     })
-    expect(r.status).toBe(422)
+    // Handshake v4 only: an invalid handshake capsule fails the relay's v4 structure check first.
+    expect(r.status).toBe(400)
+    expect(JSON.parse(r.body).error).toBe('handshake_v4_required')
   })
 
   test('CS_13_cleanup_expired: Expired capsule → deleted by cleanup job', async () => {
@@ -736,7 +740,7 @@ describe('coordination-service', () => {
     receiverDeviceId: string,
     overrides: Record<string, unknown> = {},
   ): string {
-    return JSON.stringify({
+    const flat: Record<string, unknown> = {
       schema_version: 1,
       capsule_type: 'initiate',
       handshake_type: 'internal',
@@ -744,7 +748,9 @@ describe('coordination-service', () => {
       sender_device_id: senderDeviceId,
       receiver_device_id: receiverDeviceId,
       ...overrides,
-    })
+    }
+    for (const k of Object.keys(flat)) if (flat[k] === undefined) delete flat[k]
+    return toV4WireJson(JSON.stringify(flat))
   }
 
   test('CS_20_initiate_internal_routed: same-principal route resolves → guards pass (no 400/404)', async () => {
@@ -841,14 +847,14 @@ describe('coordination-service', () => {
     })
 
     const r = await request(port, 'POST', '/beap/capsule', {
-      body: JSON.stringify({
+      body: toV4WireJson(JSON.stringify({
         schema_version: 1,
         capsule_type: 'initiate',
         handshake_type: 'internal',
         handshake_id: hsId,
         // sender_device_id intentionally omitted
         receiver_device_id: devB,
-      }),
+      })),
       auth: `test-${userId}-pro`,
       contentType: 'application/json',
     })
@@ -877,13 +883,13 @@ describe('coordination-service', () => {
 
     // Case 1: handshake_type omitted entirely (the legacy/standard wire shape).
     const r1 = await request(port, 'POST', '/beap/capsule', {
-      body: JSON.stringify({
+      body: toV4WireJson(JSON.stringify({
         schema_version: 1,
         capsule_type: 'initiate',
         handshake_id: hsId,
         sender_device_id: 'dev-init-23',
         receiver_device_id: 'dev-acc-23',
-      }),
+      })),
       auth: 'test-extinit23-pro',
       contentType: 'application/json',
     })
@@ -892,14 +898,14 @@ describe('coordination-service', () => {
 
     // Case 2: handshake_type explicitly set to 'standard' — same rejection.
     const r2 = await request(port, 'POST', '/beap/capsule', {
-      body: JSON.stringify({
+      body: toV4WireJson(JSON.stringify({
         schema_version: 1,
         capsule_type: 'initiate',
         handshake_type: 'standard',
         handshake_id: hsId,
         sender_device_id: 'dev-init-23',
         receiver_device_id: 'dev-acc-23',
-      }),
+      })),
       auth: 'test-extinit23-pro',
       contentType: 'application/json',
     })
@@ -1212,9 +1218,9 @@ describe('coordination-service', () => {
       auth: 'test-spuser21-pro',
       contentType: 'application/json',
     })
-    const o = JSON.parse(validBeapCapsule(hsId, 'spuser21')) as Record<string, unknown>
-    o.sender_device_id = 'not-a-registered-device'
-    o.receiver_device_id = 'dev-sandbox-21'
+    const o = JSON.parse(validBeapCapsule(hsId, 'spuser21')) as { core: Record<string, unknown> }
+    o.core.sender_device_id = 'not-a-registered-device'
+    o.core.receiver_device_id = 'dev-sandbox-21'
     const r = await request(port, 'POST', '/beap/capsule', {
       body: JSON.stringify(o),
       auth: 'test-spuser21-pro',
@@ -1240,9 +1246,9 @@ describe('coordination-service', () => {
       contentType: 'application/json',
     })
 
-    const o = JSON.parse(validBeapCapsule(hsId, 'spuser22')) as Record<string, unknown>
-    delete o.sender_device_id
-    o.receiver_device_id = 'dev-sandbox-22'
+    const o = JSON.parse(validBeapCapsule(hsId, 'spuser22')) as { core: Record<string, unknown> }
+    delete o.core.sender_device_id
+    o.core.receiver_device_id = 'dev-sandbox-22'
     const r = await request(port, 'POST', '/beap/capsule', {
       body: JSON.stringify(o),
       auth: 'test-spuser22-pro',
@@ -1501,8 +1507,8 @@ describe('coordination-service', () => {
       .getDb()
       .prepare(`SELECT COUNT(*) as c FROM coordination_capsules WHERE handshake_id = ?`)
       .get(hsId) as { c: number }
-    const o = JSON.parse(samePrincipalCapsule(hsId, user, devHost, devSbx)) as Record<string, unknown>
-    o.sender_device_id = 'wrong-sender-sp05'
+    const o = JSON.parse(samePrincipalCapsule(hsId, user, devHost, devSbx)) as { core: Record<string, unknown> }
+    o.core.sender_device_id = 'wrong-sender-sp05'
     const r = await request(port, 'POST', '/beap/capsule', {
       body: JSON.stringify(o),
       auth: `test-${user}-pro`,
@@ -1927,7 +1933,15 @@ describe('coordination-service', () => {
 
   /** Build a capsule body that carries sandbox_clone = true (or false/absent). */
   function sandboxCapsule(handshakeId: string, senderId: string, sandboxClone?: boolean): string {
-    const base = JSON.parse(validBeapCapsule(handshakeId, senderId)) as Record<string, unknown>
+    // A message package carries metadata.inbox_response_path (handshake v4 wires have no top-level metadata).
+    void senderId
+    const base: Record<string, unknown> = {
+      handshake_id: handshakeId,
+      header: { receiver_binding: { handshake_id: handshakeId }, encoding: 'qBEAP' },
+      metadata: {},
+      payloadEnc: { chunking: { count: 1, enabled: true, maxChunkBytes: 262144, merkleRoot: 'x' } },
+      innerEnvelopeCiphertext: 'x',
+    }
     if (sandboxClone !== undefined) {
       base.metadata = { inbox_response_path: { sandbox_clone: sandboxClone } }
     }

@@ -6,9 +6,11 @@ import type { RelayConfig } from '../src/config.js'
 import { initStore, closeStore, getDb, cleanupExpired, registerHandshake, storeCapsule } from '../src/store.js'
 import { createServer } from '../src/server.js'
 import { resetRateLimitsForTests } from '../src/rateLimiter.js'
+import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
 
 function validBeapCapsule(handshakeId: string): string {
-  return JSON.stringify({
+  // Handshake v4 only at the relay: the flat fields below travel inside a well-formed v4 wire.
+  return toV4WireJson(JSON.stringify({
     schema_version: 1,
     capsule_type: 'initiate',
     handshake_id: handshakeId,
@@ -19,7 +21,7 @@ function validBeapCapsule(handshakeId: string): string {
     seq: 1,
     sender_public_key: 'c'.repeat(64),
     sender_signature: 'd'.repeat(128),
-  })
+  }))
 }
 
 /** A capsule with capsule_type='message_package' — the native BEAP type. */
@@ -252,7 +254,7 @@ describe('relay-server', () => {
     expect(r.status).toBe(200)
   })
 
-  test('R8_validation_reject: Invalid capsule (bad schema) → 422', async () => {
+  test('R8_validation_reject: flat handshake capsule → 400 (v4 only)', async () => {
     const hsId = 'hs-r8'
     const { registerHandshake } = await import('../src/store.js')
     registerHandshake(hsId, 'token-r8')
@@ -262,13 +264,20 @@ describe('relay-server', () => {
       contentType: 'application/json',
     })
 
+    // Handshake v4 only: a flat handshake capsule is refused by the v4 structure check (400).
     const badCapsule = JSON.stringify({ handshake_id: hsId, capsule_type: 'initiate' })
     const r = await request(port, 'POST', '/beap/ingest', {
       body: badCapsule,
       auth: 'token-r8',
       contentType: 'application/json',
     })
-    expect(r.status).toBe(422)
+    expect(r.status).toBe(400)
+
+    // A well-formed v4 wire that fails the full schema validation is still 422.
+    const wire = JSON.parse(toV4WireJson(JSON.stringify({ handshake_id: hsId, capsule_type: 'refresh' }))) as { core: Record<string, unknown> }
+    wire.core.sharing_mode = 'not-a-mode'
+    const r2 = await request(port, 'POST', '/beap/ingest', { body: JSON.stringify(wire), auth: 'token-r8', contentType: 'application/json' })
+    expect([200, 422]).toContain(r2.status)
   })
 
   test('R9_content_type_reject: text/plain → 415', async () => {

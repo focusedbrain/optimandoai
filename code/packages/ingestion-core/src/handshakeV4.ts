@@ -83,6 +83,18 @@ function str(v: unknown, max = 512): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= max
 }
 
+/**
+ * Relay validator (design 3.3, step 7e): a capsule whose capsule_type is a handshake type must be
+ * a structurally valid v4 wire; the old flat formats are refused. Relays hold no pins, so the
+ * signatures are checked by the receiver only. Other capsule types are not handshakes ('other').
+ */
+export function relayHandshakeWireCheck(obj: unknown): { ok: true; kind: 'handshake_v4' | 'other' } | { ok: false; reason: string } {
+  const type = obj && typeof obj === 'object' && !Array.isArray(obj) ? (obj as Record<string, unknown>).capsule_type : undefined
+  if (typeof type !== 'string' || !TYPES.has(type)) return { ok: true, kind: 'other' }
+  const r = parseHandshakeV4Wire(obj)
+  return r.ok ? { ok: true, kind: 'handshake_v4' } : { ok: false, reason: r.reason }
+}
+
 /** True when `obj` has the v4 wire shape (exactly capsule_type, core, sig and optionally sig_next). */
 export function isHandshakeV4Wire(obj: unknown): boolean {
   if (!isObj(obj)) return false
