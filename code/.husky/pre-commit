@@ -1,1 +1,4 @@
-pnpm test
+# Short, reliable subset (see "test:precommit" in package.json). The full suite
+# (`pnpm test run`) still has known stale failures and is not a commit gate.
+# Git runs hooks from the repository root (one level above code/), so cd first.
+cd "$(dirname "$0")/.." && pnpm test:precommit

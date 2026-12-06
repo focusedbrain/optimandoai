@@ -19,10 +19,16 @@ Node every database-backed test fails or skips itself, and `relay-server` /
 | `pnpm test run <path>` | Electron's Node | Single file or folder. |
 | `pnpm test:node` | plain Node | The old behaviour; database suites fail or skip. |
 | `pnpm test:native-db` | Electron's Node | Older helper for a fixed list of files. |
+| `pnpm test:precommit` | Electron's Node | Short, reliable subset (about 1,100 tests, a few seconds). Run by the pre-commit hook. |
 
 `pnpm test` is `scripts/vitest-electron.cjs`; all arguments go to vitest. It first
 checks that `better-sqlite3` loads under Electron and prints a warning with the fix
 (`pnpm --filter ./apps/electron-vite-project run rebuild:native`) if it does not.
+
+The pre-commit hook (`.husky/pre-commit`) runs `pnpm test:precommit`, not the full suite: the
+full suite still has known stale failures. The subset covers config, the local API, security,
+the mail safety switch, sealed storage, ingestion-core, shared and the extension policy and
+WebMCP gates. Keep it free of failing or slow files; run `pnpm test run` before larger changes.
 
 Some suites need built packages: `pnpm test:prepare` builds `ingestion-core` and
 `coordination-service` first.

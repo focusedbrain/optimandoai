@@ -34,6 +34,7 @@ ops/**/bin/*          text eol=lf
 *.py                  text eol=lf
 Containerfile*        text eol=lf
 Dockerfile*           text eol=lf
+.husky/*              text eol=lf
 
 # Files the unit tests read with fs.readFileSync and match as text
 # (source, manifests, HTML/CSS, env samples, docs).
