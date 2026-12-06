@@ -4,6 +4,15 @@ import { loginWithKeycloak, prepareLoginUrl, setUrlOpener } from '../src/auth/lo
 import { saveRefreshToken, clearRefreshToken } from '../src/auth/tokenStore'
 import { ensureSession, updateSessionFromTokens, clearSession, getCachedUserInfo, getAccessToken } from '../src/auth/session'
 import {
+  LocalApiPairing,
+  createFilePairingStore,
+  createLocalApiVerifyClient,
+  parseConfiguredOrigins,
+  LOCAL_API_ALLOWED_ORIGINS_ENV,
+  LOCAL_API_PAIRING_FILE_ENV,
+  LOCAL_API_PAIRING_FILE_NAME,
+} from './main/localApi/wsPairing'
+import {
   resolveTier,
   UNKNOWN_TIER,
   type Tier
@@ -536,7 +545,8 @@ async function openDashboardWindow(): Promise<void> {
       }
       // Open DevTools AFTER showing â€” never during createWindow() because
       // docked DevTools can make a hidden BrowserWindow visible on Windows.
-      if (win && !win.isDestroyed()) {
+      // Dev builds only (not packaged); WRDESK_OPEN_DEVTOOLS=0 turns it off in dev too.
+      if (win && !win.isDestroyed() && !app.isPackaged && process.env.WRDESK_OPEN_DEVTOOLS !== '0') {
         win.webContents.openDevTools({ mode: 'detach' })
       }
     }
@@ -658,7 +668,8 @@ const HTTP_PORT = 51248
 // Generated once at process start.  Never persisted to disk.
 // Required in the X-Launch-Secret header on every HTTP request
 // (except /api/health).  Distributed to the extension background
-// script via the WebSocket handshake message.
+// script via the WebSocket handshake message — only to sockets whose
+// Origin is allowlisted or paired (see main/localApi/wsPairing.ts).
 //
 // This is the primary defense against Attack Chain 1: even if an
 // attacker somehow bypasses CORS (proxy, browser bug, etc.), they
@@ -5998,10 +6009,40 @@ async function runDeviceKeyMigration(
     console.log('[MAIN] WebSocketServer available:', !!WebSocketServer)
     if (WebSocketServer) {
       console.log('[MAIN] Creating WebSocket server on 127.0.0.1:', WS_PORT)
+      const localApiPairing = new LocalApiPairing({
+        store: createFilePairingStore(
+          process.env[LOCAL_API_PAIRING_FILE_ENV]?.trim() ||
+            path.join(app.getPath('userData'), LOCAL_API_PAIRING_FILE_NAME),
+        ),
+        configuredOrigins: parseConfiguredOrigins(process.env[LOCAL_API_ALLOWED_ORIGINS_ENV]),
+        prompt: async (origin: string) => {
+          const parent = win && !win.isDestroyed() ? win : undefined
+          const opts = {
+            type: 'question' as const,
+            buttons: ['Allow', 'Deny'],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+            title: 'Connect browser extension?',
+            message: 'A browser extension wants to connect to WR Desk.',
+            detail:
+              `Origin: ${origin}\n\n` +
+              'Allow only if this is the WR Desk extension you installed in this browser. ' +
+              'Once allowed, it can use the local WR Desk API (vault, local model, mail). ' +
+              'If you did not expect this, choose Deny.',
+          }
+          const r = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
+          return r.response === 0
+        },
+        log: (m: string) => console.log(m),
+      })
       const wss = new WebSocketServer({
         host: '127.0.0.1',
         port: WS_PORT,
         maxPayload: 100 * 1024 * 1024,
+        // Origin allowlist: only allowlisted / paired origins, or a browser-extension origin that
+        // may ask to pair. Web pages (http/https/null/no Origin) are rejected with 403.
+        verifyClient: createLocalApiVerifyClient(localApiPairing, WS_PORT),
       })
       console.log('[MAIN] WebSocket server created!')
       console.log('[MAIN] WebSocket server listening and ready for connections')
@@ -6013,11 +6054,18 @@ async function runDeviceKeyMigration(
           if (msg.includes('EADDRINUSE')) { try { wss.close() } catch {} }
         } catch {}
       })
-      wss.on('connection', (socket: any) => {
+      wss.on('connection', (socket: any, req: any) => {
         console.log('[MAIN] ===== NEW WEBSOCKET CONNECTION =====')
         console.log('[MAIN] Socket readyState:', socket.readyState)
+        const socketOrigin: string | undefined = req?.headers?.origin
+        socket.__wrPaired = false
+
+        /** Runs only for allowlisted / paired origins: registers the client and sends the secret. */
+        const completePairedConnection = () => {
+        if (socket.readyState !== 1 /* OPEN */) return
+        socket.__wrPaired = true
         try { wsClients.push(socket) } catch {}
-        
+
         // Retry deferred device key migration now that an extension client is connected
         if ((globalThis as any).__og_device_key_migration_pending__) {
           ;(globalThis as any).__og_device_key_migration_pending__ = false
@@ -6046,12 +6094,37 @@ async function runDeviceKeyMigration(
         } catch (testErr) {
           console.error('[MAIN] âŒ Failed to send handshake:', testErr)
         }
-        
+        }
+
+        if (localApiPairing.isAllowed(socketOrigin)) {
+          completePairedConnection()
+        } else {
+          // Browser-extension origin that is not paired yet: no secret, no message handling,
+          // until the user approves it in the desktop app.
+          try {
+            socket.send(JSON.stringify({
+              type: 'ELECTRON_PAIRING_REQUIRED',
+              message: 'Approve this extension in the WR Desk window to connect.',
+            }))
+          } catch {}
+          void localApiPairing.requestPairing(socketOrigin).then((ok) => {
+            if (ok) completePairedConnection()
+            else {
+              try { socket.close(4003, 'pairing denied') } catch {}
+            }
+          })
+        }
+
         socket.on('close', () => { console.log('[MAIN] WebSocket connection closed'); wsVsbtBindings.delete(socket); try { wsClients = wsClients.filter(s => s !== socket) } catch {} })
         socket.on('error', (err: any) => {
           console.error('[MAIN] WebSocket error:', err)
         })
         socket.on('message', async (raw: any) => {
+          if (!socket.__wrPaired) {
+            // Not allowlisted / paired yet: ignore everything.
+            try { socket.send(JSON.stringify({ type: 'ELECTRON_PAIRING_REQUIRED' })) } catch {}
+            return
+          }
           try {
             const rawStr = String(raw)
             console.log('[MAIN] ===== RAW WEBSOCKET MESSAGE RECEIVED =====')
@@ -7364,6 +7437,11 @@ async function runDeviceKeyMigration(
     // POST /api/dashboard/open - Open and focus the Analysis Dashboard window
     httpApp.post('/api/dashboard/open', async (_req, res) => {
       try {
+        const dashSession = await ensureSession()
+        if (!dashSession.accessToken) {
+          res.status(401).json({ ok: false, error: 'Authentication required — no valid session' })
+          return
+        }
         console.log('[AUTH] POST /api/dashboard/open - Opening dashboard via openDashboardWindow()')
         await openDashboardWindow()
         res.json({ ok: true })

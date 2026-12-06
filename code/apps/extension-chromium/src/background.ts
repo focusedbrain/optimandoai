@@ -1525,6 +1525,10 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
               }
               if (data.message) {
               }
+            } else if (data.type === 'ELECTRON_PAIRING_REQUIRED') {
+              // WR Desk has not paired this extension yet: the user must click "Allow" in the
+              // desktop app. The launch secret arrives as ELECTRON_HANDSHAKE on this socket afterwards.
+              console.warn('[BG] WR Desk: approve this extension in the desktop app to connect')
             } else if (data.type === 'ELECTRON_LOG') {
               try { chrome.runtime.sendMessage({ type: 'ELECTRON_LOG', data }) } catch {}
             } else if (data.type === 'SELECTION_RESULT' || data.type === 'SELECTION_RESULT_IMAGE' || data.type === 'SELECTION_RESULT_VIDEO') {
