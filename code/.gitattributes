@@ -1,0 +1,85 @@
+# Line endings
+#
+# Windows checkouts default to core.autocrlf=true, which turns LF into CRLF in the
+# working tree. That breaks shell and Python scripts copied into Linux container
+# images (mail-edge, relay-server) and tests that read source files as text and
+# match multi-line strings. The rules below force LF in the working tree for those
+# files on every platform, whatever core.autocrlf says.
+
+# Deployment code under ops/ (mail-edge and friends): everything that is text is LF.
+ops/**                text=auto eol=lf
+ops/**/*.sh           text eol=lf
+ops/**/*.py           text eol=lf
+ops/**/Containerfile* text eol=lf
+ops/**/Dockerfile*    text eol=lf
+ops/**/*.env          text eol=lf
+ops/**/*.env.*        text eol=lf
+ops/**/*.conf         text eol=lf
+ops/**/*.cf           text eol=lf
+ops/**/*.cfg          text eol=lf
+ops/**/*.ini          text eol=lf
+ops/**/*.toml         text eol=lf
+ops/**/*.yml          text eol=lf
+ops/**/*.yaml         text eol=lf
+ops/**/*.json         text eol=lf
+ops/**/*.service      text eol=lf
+ops/**/*.timer        text eol=lf
+ops/**/*.lua          text eol=lf
+ops/**/*.sieve        text eol=lf
+ops/**/bin/*          text eol=lf
+
+# Shell scripts and container files anywhere in the workspace.
+*.sh                  text eol=lf
+*.bash                text eol=lf
+*.py                  text eol=lf
+Containerfile*        text eol=lf
+Dockerfile*           text eol=lf
+
+# Files the unit tests read with fs.readFileSync and match as text
+# (source, manifests, HTML/CSS, env samples, docs).
+*.ts                  text eol=lf
+*.tsx                 text eol=lf
+*.js                  text eol=lf
+*.cjs                 text eol=lf
+*.mjs                 text eol=lf
+*.json                text eol=lf
+*.html                text eol=lf
+*.css                 text eol=lf
+*.md                  text eol=lf
+*.yml                 text eol=lf
+*.yaml                text eol=lf
+*.env                 text eol=lf
+*.env.example         text eol=lf
+
+# Windows-only scripts keep CRLF.
+*.ps1                 text eol=crlf
+*.cmd                 text eol=crlf
+*.bat                 text eol=crlf
+
+# Binary assets: never convert.
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.ico    binary
+*.icns   binary
+*.pdf    binary
+*.woff   binary
+*.woff2  binary
+*.ttf    binary
+*.wasm   binary
+*.node   binary
+*.traineddata binary
+*.ots    binary
+*.zip    binary
+*.gz     binary
+
+# These three files contain doubled carriage returns (CR CR LF) in the repository.
+# Converting them would change template-literal content, so they are kept byte-for-byte
+# until someone cleans them up deliberately.
+apps/electron-vite-project/electron/main/email/ingestionPollTrigger/__tests__/sealedServiceRpcRelayDispatch.test.ts -text
+apps/electron-vite-project/electron/main/email/ingestionPollTrigger/hostTrigger.ts -text
+apps/extension-chromium/src/ui/components/addModeWizard/steps/StepModel.tsx -text
+
+# This file itself.
+.gitattributes text eol=lf
