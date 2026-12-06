@@ -5,6 +5,7 @@
  * These handlers expose email operations to the renderer process.
  */
 
+import { isRemoteMailChangesEnabled } from './mailSafetySwitch'
 import { ipcMain, BrowserWindow, shell, dialog, app } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import {
@@ -255,6 +256,7 @@ import {
   purgeImapRemoteQueueRows,
   ensureOrchestratorRemoteDrainWatchdog,
   processOrchestratorRemoteQueueBatch,
+  logHeldOrchestratorQueueRows,
   setOrchestratorDrainProgressReporter,
   setSimpleOrchestratorRemoteDrainPrimary,
   BATCH as ORCHESTRATOR_REMOTE_QUEUE_BATCH,
@@ -2097,6 +2099,11 @@ Rules:
             .all(SIMPLE_DRAIN_MAX_ATTEMPTS, SIMPLE_DRAIN_FETCH_CAP) as SimpleDrainQueueRow[]
 
           if (rows.length === 0) return
+
+          if (!isRemoteMailChangesEnabled()) {
+            logHeldOrchestratorQueueRows(db, 'simple_drain')
+            return
+          }
 
           /* API / OAuth accounts first; cap IMAP moves per tick for conservative provider-friendly draining. */
           const sortedRows: SimpleDrainQueueRow[] = [...rows].sort((a, b) => {

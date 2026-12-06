@@ -18,6 +18,7 @@
  *   `processing`), clears attempts/last_error — compatible with supersede (other ops are already closed).
  */
 
+import { isRemoteMailChangesEnabled, logHeldRemoteMailChange } from './mailSafetySwitch'
 import { randomUUID } from 'crypto'
 import { prepareSealedOperationalUpdate } from '../sealed-storage/index'
 import type {
@@ -399,11 +400,47 @@ export interface ProcessOrchestratorRemoteBatchResult {
   pendingRemaining: number
   /** Rows not touched because a Pull was active for that account (remain `pending` for a later batch). */
   deferredDueToPull?: number
+  /**
+   * Rows left `pending` because the mail safety switch is off. Not counted in `pendingRemaining`,
+   * so drain chains stop instead of re-polling; they resume when the switch is turned on.
+   */
+  heldBySafetySwitch?: number
 }
 
 /**
  * Process up to `limit` queue rows (pending or retryable failed).
  */
+/**
+ * Mail safety switch OFF: log the pending queue rows (what would be sent) without touching them.
+ * Rows stay `pending`; they are sent once the switch is turned on. Returns the pending count.
+ */
+export function logHeldOrchestratorQueueRows(db: any, site: string, limit: number = 200): number {
+  try {
+    const pending = db
+      .prepare(`SELECT COUNT(*) as c FROM remote_orchestrator_mutation_queue WHERE status = 'pending'`)
+      .get() as { c: number } | undefined
+    const rows = db
+      .prepare(
+        `SELECT id, message_id, account_id, operation, provider_type
+         FROM remote_orchestrator_mutation_queue WHERE status = 'pending'
+         ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(limit) as Array<{ id: string; message_id: string; account_id: string; operation: string; provider_type?: string }>
+    for (const r of rows) {
+      logHeldRemoteMailChange(site, r.id, {
+        operation: r.operation,
+        account: r.account_id,
+        message: r.message_id,
+        provider: r.provider_type ?? null,
+      })
+    }
+    return pending?.c ?? rows.length
+  } catch (e: any) {
+    console.warn('[MAIL_SAFETY] could not list held queue rows:', e?.message ?? e)
+    return 0
+  }
+}
+
 export async function processOrchestratorRemoteQueueBatch(
   db: any,
   limit: number = BATCH,
@@ -418,6 +455,11 @@ export async function processOrchestratorRemoteQueueBatch(
 
   if (!thisNodeMayPerformRemoteProviderMutations()) {
     console.log('[DRAIN_BATCH] skipped — sandbox node (remote mutations host-only policy)')
+    return result
+  }
+
+  if (!isRemoteMailChangesEnabled()) {
+    result.heldBySafetySwitch = logHeldOrchestratorQueueRows(db, 'orchestrator_drain_batch')
     return result
   }
 
@@ -1262,6 +1304,12 @@ export async function drainOrchestratorRemoteQueueBounded(
     return { processedTotal: 0, failedTotal: 0, pendingRemaining: countPending(), timedOut: false }
   }
 
+  if (!isRemoteMailChangesEnabled()) {
+    // Mail safety switch off: log what is queued, send nothing, do not schedule a follow-up drain.
+    logHeldOrchestratorQueueRows(db, 'orchestrator_drain_bounded')
+    return { processedTotal: 0, failedTotal: 0, pendingRemaining: countPending(), timedOut: false }
+  }
+
   while (batches < maxBatches) {
     if (Date.now() - start > maxMs) {
       timedOut = true
@@ -1344,6 +1392,10 @@ export function scheduleOrchestratorRemoteDrain(getDb: () => Promise<any> | any)
   }
   if (!thisNodeMayPerformRemoteProviderMutations()) {
     console.log('[DRAIN] schedule skipped — sandbox node (remote mutations host-only policy)')
+    return
+  }
+  if (!isRemoteMailChangesEnabled()) {
+    console.log('[DRAIN] schedule skipped — mail safety switch off (queued remote changes are held, not sent)')
     return
   }
   console.log(`[DRAIN] schedule called, chainScheduled=${drainChainScheduled}`)

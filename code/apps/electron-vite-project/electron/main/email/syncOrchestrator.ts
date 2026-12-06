@@ -12,6 +12,7 @@
  * @version 1.1.0
  */
 
+import { isRemoteMailChangesEnabled } from './mailSafetySwitch'
 import { processPendingP2PBeapEmails } from './beapEmailIngestion'
 import { notifyBeapInboxDashboard } from './beapInboxDashboardNotify'
 // processPendingPlainEmails removed — plain_email_inbox was dropped in schema
@@ -231,6 +232,8 @@ function getOldestInboxReceivedAtIso(db: any, accountId: string): string | null 
  * One-time per account: move messages out of legacy WRDesk-* / typo lifecycle folders into canonical names.
  * Sets `email_sync_state.imap_folders_consolidated` after a successful run (connect + consolidate).
  */
+const consolidationDryRunDone = new Set<string>()
+
 async function maybeRunImapLegacyFolderConsolidation(db: any, accountId: string): Promise<void> {
   if (!db) return
   try {
@@ -244,6 +247,26 @@ async function maybeRunImapLegacyFolderConsolidation(db: any, accountId: string)
 
   const cfg = emailGateway.getAccountConfig(accountId)
   if (!cfg || cfg.provider !== 'imap') return
+
+  if (!isRemoteMailChangesEnabled()) {
+    // Mail safety switch off: compute and log the moves once per run; do not mark as consolidated.
+    if (consolidationDryRunDone.has(accountId)) return
+    consolidationDryRunDone.add(accountId)
+    const dry = new ImapProvider()
+    try {
+      await dry.connect(cfg)
+      await dry.consolidateLifecycleFolders({ dryRun: true })
+    } catch (e: any) {
+      console.warn('[SyncOrchestrator] IMAP consolidation dry run failed:', e?.message || e)
+    } finally {
+      try {
+        await dry.disconnect()
+      } catch {
+        /* ignore */
+      }
+    }
+    return
+  }
 
   const p = new ImapProvider()
   try {

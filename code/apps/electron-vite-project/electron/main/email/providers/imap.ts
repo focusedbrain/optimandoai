@@ -5,6 +5,7 @@
  * Supports WEB.DE, GMX, Yahoo, iCloud, AOL, and custom IMAP servers.
  */
 
+import { isRemoteMailChangesEnabled, logHeldRemoteMailChange, MAIL_SAFETY_SWITCH_OFF_MESSAGE } from '../mailSafetySwitch'
 import * as ImapMod from 'imap'
 import * as nodemailer from 'nodemailer'
 import type ImapApi from 'imap'
@@ -1261,10 +1262,11 @@ export class ImapProvider extends BaseEmailProvider {
    * canonical mailboxes from `resolveOrchestratorRemoteNames`. Does **not** DELETE legacy folders — only
    * empties them when moves succeed. Safe to call multiple times (idempotent for empty legacies).
    */
-  async consolidateLifecycleFolders(): Promise<void> {
+  async consolidateLifecycleFolders(options?: { dryRun?: boolean }): Promise<void> {
     if (!this.client || !this.config) {
       throw new Error('Not connected')
     }
+    const dryRun = options?.dryRun === true || !isRemoteMailChangesEnabled()
     const names = resolveOrchestratorRemoteNames(this.config)
     const folders = await this.listFolders()
 
@@ -1279,7 +1281,14 @@ export class ImapProvider extends BaseEmailProvider {
     for (const [canonicalLogical, legacies] of Object.entries(legacyByCanonical)) {
       const canonicalResolved = await this.imapResolveMailboxPath(canonicalLogical.trim())
       try {
-        await this.imapEnsureMailbox(canonicalLogical.trim())
+        if (dryRun) {
+          logHeldRemoteMailChange('imap_consolidation', `create:${canonicalResolved}`, {
+            operation: 'ensure_folder',
+            folder: canonicalResolved,
+          })
+        } else {
+          await this.imapEnsureMailbox(canonicalLogical.trim())
+        }
       } catch (e: any) {
         console.warn(
           `[IMAP] Consolidation: could not ensure canonical folder "${canonicalLogical}" (${canonicalResolved}):`,
@@ -1300,7 +1309,11 @@ export class ImapProvider extends BaseEmailProvider {
             `[IMAP] Consolidation: migrating messages from legacy folder "${sourcePath}" → canonical "${canonicalResolved}" (role: ${canonicalLogical})`,
           )
           try {
-            await this.imapMoveAllMessagesFromLegacyToCanonical(sourcePath, canonicalResolved)
+            if (dryRun) {
+              await this.imapCountLegacyMessagesForDryRun(sourcePath, canonicalResolved)
+            } else {
+              await this.imapMoveAllMessagesFromLegacyToCanonical(sourcePath, canonicalResolved)
+            }
           } catch (e: any) {
             console.warn(
               `[IMAP] Consolidation: batch migrate failed for "${sourcePath}" → "${canonicalResolved}":`,
@@ -1406,6 +1419,18 @@ export class ImapProvider extends BaseEmailProvider {
           })
         })
       })
+    })
+  }
+
+  /** Dry run of {@link imapMoveAllMessagesFromLegacyToCanonical}: open read-only, count, log. */
+  private async imapCountLegacyMessagesForDryRun(sourcePath: string, destResolved: string): Promise<void> {
+    await this.imapOpenBox(sourcePath, true)
+    const uids = await this.imapSearchAllUidsInCurrentMailbox()
+    logHeldRemoteMailChange('imap_consolidation', `move:${sourcePath}->${destResolved}`, {
+      operation: 'move',
+      from: sourcePath,
+      to: destResolved,
+      messages: uids.length,
     })
   }
 
@@ -1716,6 +1741,11 @@ export class ImapProvider extends BaseEmailProvider {
       const exists = imapFolderListHasExactMailbox(folders, m, resolved)
       if (exists) {
         entries.push({ role, mailbox: m, exists: true })
+        continue
+      }
+      if (!isRemoteMailChangesEnabled()) {
+        logHeldRemoteMailChange('imap_lifecycle_folders', `create:${m}`, { operation: 'ensure_folder', folder: m })
+        entries.push({ role, mailbox: m, exists: false, error: MAIL_SAFETY_SWITCH_OFF_MESSAGE })
         continue
       }
       try {

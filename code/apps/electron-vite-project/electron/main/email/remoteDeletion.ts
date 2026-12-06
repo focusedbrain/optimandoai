@@ -7,6 +7,7 @@
  * @version 1.0.0
  */
 
+import { isRemoteMailChangesEnabled, logHeldRemoteMailChange } from './mailSafetySwitch'
 import { randomUUID } from 'crypto'
 import { existsSync, unlinkSync } from 'fs'
 import { emailGateway } from './gateway'
@@ -137,6 +138,8 @@ export interface BulkQueueDeletionResult {
 export interface ExecutePendingDeletionsResult {
   executed: number
   failed: number
+  /** Due deletions not sent because the mail safety switch is off (rows stay queued). */
+  held?: number
 }
 
 // ── Exports ──
@@ -279,6 +282,18 @@ export async function executePendingDeletions(db: any): Promise<ExecutePendingDe
       imap_remote_mailbox?: string | null
       imap_rfc_message_id?: string | null
     }>
+
+    if (rows.length > 0 && !isRemoteMailChangesEnabled()) {
+      for (const r of rows) {
+        logHeldRemoteMailChange('deletion_queue', r.id, {
+          operation: 'delete',
+          account: r.account_id,
+          message: r.message_id,
+        })
+      }
+      result.held = rows.length
+      return result
+    }
 
     for (const r of rows) {
       try {

@@ -105,9 +105,40 @@ describe('REGRESSION — origin mailbox delete (Prompt 2)', () => {
         source_type: 'email',
       },
     ])
-    const r = await trashOnOriginAfterLocalDelete(db, ['m1'], { originDeleteConfirmed: true })
-    expect(deleteMessageMock).toHaveBeenCalledWith('acc-1', 'gmail-abc', expect.any(Object))
-    expect(r.trashed).toBe(1)
+    process.env.WRDESK_ALLOW_REMOTE_MAIL_CHANGES = '1'
+    try {
+      const r = await trashOnOriginAfterLocalDelete(db, ['m1'], { originDeleteConfirmed: true })
+      expect(deleteMessageMock).toHaveBeenCalledWith('acc-1', 'gmail-abc', expect.any(Object))
+      expect(r.trashed).toBe(1)
+    } finally {
+      delete process.env.WRDESK_ALLOW_REMOTE_MAIL_CHANGES
+    }
+  })
+
+  it('toggle ON + modify scope but mail safety switch OFF (default) — no provider call', async () => {
+    delete process.env.WRDESK_ALLOW_REMOTE_MAIL_CHANGES
+    process.env.WRDESK_MAIL_SAFETY_FILE = '/nonexistent/mail-safety.json'
+    try {
+      getAccountConfigMock.mockReturnValue({
+        id: 'acc-1',
+        provider: 'gmail',
+        deleteFromProviderOnLocalDelete: true,
+        oauth: {
+          accessToken: 't',
+          refreshToken: 'r',
+          expiresAt: Date.now() + 99999,
+          scope: 'https://www.googleapis.com/auth/gmail.modify',
+        },
+      })
+      const db = makeDb([{ id: 'm1', account_id: 'acc-1', email_message_id: 'gmail-abc', source_type: 'email' }])
+      const r = await trashOnOriginAfterLocalDelete(db, ['m1'], { originDeleteConfirmed: true })
+      expect(deleteMessageMock).not.toHaveBeenCalled()
+      expect(r.trashed).toBe(0)
+      expect(r.skipped).toBe(1)
+      expect(r.results[0]?.error).toMatch(/mail safety switch is off/)
+    } finally {
+      delete process.env.WRDESK_MAIL_SAFETY_FILE
+    }
   })
 
   it('toggle ON but insufficient scope — fails closed with clear message', async () => {

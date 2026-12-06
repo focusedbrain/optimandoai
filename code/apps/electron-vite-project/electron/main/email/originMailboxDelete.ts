@@ -6,6 +6,7 @@
  * Uses provider trash/move APIs (recoverable) — never permanent delete.
  */
 
+import { isRemoteMailChangesEnabled, logHeldRemoteMailChange, MAIL_SAFETY_SWITCH_OFF_MESSAGE } from './mailSafetySwitch'
 import { emailGateway } from './gateway'
 import { LOCAL_WRDESK_DELETE_SKIP_REASON } from './localInboxDeletion'
 import {
@@ -145,6 +146,18 @@ export async function trashOnOriginAfterLocalDelete(
         accountId: row.account_id,
         trashed: false,
         error: cap.blockReason ?? 'Insufficient scope for provider trash',
+      })
+      continue
+    }
+
+    if (!isRemoteMailChangesEnabled()) {
+      logHeldRemoteMailChange('origin_delete', messageId, { operation: 'delete', account: row.account_id, message: messageId })
+      out.skipped++
+      out.results.push({
+        messageId,
+        accountId: row.account_id,
+        trashed: false,
+        error: MAIL_SAFETY_SWITCH_OFF_MESSAGE,
       })
       continue
     }

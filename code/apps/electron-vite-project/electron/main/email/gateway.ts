@@ -6,6 +6,7 @@
  * All data returned is sanitized - no raw HTML or binary content.
  */
 
+import { isRemoteMailChangesEnabled, logHeldRemoteMailChange, MAIL_SAFETY_SWITCH_OFF_MESSAGE, RemoteMailChangesDisabledError } from './mailSafetySwitch'
 import { app } from 'electron'
 import { isUserDataPathBootstrapped } from '../../userDataBootstrapState'
 import * as fs from 'fs'
@@ -1528,6 +1529,10 @@ class EmailGateway implements IEmailGateway {
     messageId: string,
     context?: OrchestratorRemoteApplyContext,
   ): Promise<void> {
+    if (!isRemoteMailChangesEnabled()) {
+      logHeldRemoteMailChange('gateway_delete', `${accountId}:${messageId}`, { operation: 'delete', account: accountId })
+      throw new RemoteMailChangesDisabledError('gateway.deleteMessage')
+    }
     const account = this.findAccount(accountId)
     const provider = await this.getConnectedProvider(account)
     if (typeof provider.deleteMessage === 'function') {
@@ -1547,6 +1552,13 @@ class EmailGateway implements IEmailGateway {
     operation: OrchestratorRemoteOperation,
     context?: OrchestratorRemoteApplyContext,
   ): Promise<OrchestratorRemoteApplyResult> {
+    if (!isRemoteMailChangesEnabled()) {
+      logHeldRemoteMailChange('gateway_apply', `${accountId}:${emailMessageId}:${operation}`, {
+        operation,
+        account: accountId,
+      })
+      return { ok: false, error: MAIL_SAFETY_SWITCH_OFF_MESSAGE }
+    }
     const account = this.accounts.find((a) => a.id === accountId)
     if (!account) {
       return {
