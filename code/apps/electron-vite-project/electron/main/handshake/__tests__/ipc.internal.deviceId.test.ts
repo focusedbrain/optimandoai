@@ -5,14 +5,6 @@ vi.mock('../orchestrator/orchestratorModeStore', () => ({
   getInstanceId: vi.fn(() => undefined),
 }))
 
-vi.mock('../device-keys/deviceKeyStore', () => ({
-  getDeviceX25519PublicKey: vi.fn(async () => 'dGVzdC14MjU1MTktcHViLWtleS1iNjQ='),
-  getDeviceX25519KeyPair: vi.fn(),
-  DeviceKeyNotFoundError: class extends Error {
-    code = 'DEVICE_KEY_NOT_FOUND'
-  },
-}))
-
 import { handleHandshakeRPC, setSSOSessionProvider, _resetSSOSessionProvider } from '../ipc'
 import { buildTestSession } from '../sessionFactory'
 import { createHandshakeTestDb } from './handshakeTestDb'

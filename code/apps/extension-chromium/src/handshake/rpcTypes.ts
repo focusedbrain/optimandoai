@@ -256,8 +256,6 @@ export interface HandshakeListResponse {
 export interface HandshakeInitiateResponse {
   handshake_id: string
   status: string
-  /** Kept for diagnostic logging. Secret is persisted in the Electron DB; use beap.getMlkemSecret IPC to read it. */
-  electronGeneratedMlkemSecret?: string | null
   /**
    * Phase 3: outcome of the coordination relay push for internal handshakes.
    * - 'pushed_live'              — relay accepted and pushed to the peer's WS.
@@ -283,15 +281,6 @@ export interface HandshakeInitiateResponse {
 export interface HandshakeAcceptResponse {
   handshake_id: string
   status: string
-  /**
-   * Present (non-null) only when Electron generated the ML-KEM keypair as a fallback because
-   * the extension did not provide senderMlkem768PublicKeyB64 (e.g. PQ service was unavailable).
-   * The secret is already persisted in the Electron DB (local_mlkem768_secret_key_b64) and
-   * accessible via beap.getMlkemSecret IPC. This field is kept for diagnostic logging only.
-   *
-   * Null when the extension provided its own ML-KEM public key (normal path).
-   */
-  electronGeneratedMlkemSecret?: string | null
 }
 
 export interface HandshakeRefreshResponse {
@@ -307,9 +296,4 @@ export interface HandshakeBuildForDownloadResponse {
   /** handshake_<recipient>_<first 8 hex of the core hash>.beap (handshake v4: the wire has no capsule_hash). */
   suggested_filename?: string | null
   error?: string
-  /**
-   * Kept for diagnostic logging. Secret is persisted in the Electron DB (local_mlkem768_secret_key_b64)
-   * and accessible via beap.getMlkemSecret IPC. Null on the normal path (extension provided the key).
-   */
-  electronGeneratedMlkemSecret?: string | null
 }

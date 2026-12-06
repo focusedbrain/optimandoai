@@ -6,8 +6,7 @@
  */
 
 import { toHandshakeView, toHandshakeViews } from './handshakeView'
-import type { HandshakeState, SSOSession, HandshakeRecord, BeapKeyAgreementMaterial } from './types'
-import { x25519 } from '@noble/curves/ed25519'
+import type { HandshakeState, SSOSession, HandshakeRecord } from './types'
 import type { ContextBlockProof } from './canonicalRebuild'
 import { ReasonCode, HandshakeState as HS, buildDefaultReceiverPolicy } from './types'
 // Context resolution imports removed — content enters only via the BEAP-Capsule pipeline
@@ -230,224 +229,6 @@ function formatInternalEndpointValidationFailure(
 }
 import { vaultService } from '../vault/rpc'
 import { USER_PACKAGE_BUILDER_SEND_SOURCE } from '../email/mergeExtensionDepackaged'
-import {
-  getDeviceX25519PublicKey,
-  getDeviceX25519KeyPair,
-  DeviceKeyNotFoundError,
-} from '../device-keys/deviceKeyStore'
-
-// ── Key Agreement: always generate paired keys in main process (qBEAP decrypt requires local secrets) ──
-
-/** Thrown when device-bound key agreement cannot proceed (internal strict path or normal-accept guard). */
-class BoundKeyAgreementError extends Error {
-  readonly code: 'ERR_HANDSHAKE_BOUND_KEY_MISSING' | 'ERR_HANDSHAKE_ACCEPT_X25519_GUARD'
-
-  constructor(
-    message: string,
-    code: 'ERR_HANDSHAKE_BOUND_KEY_MISSING' | 'ERR_HANDSHAKE_ACCEPT_X25519_GUARD' = 'ERR_HANDSHAKE_BOUND_KEY_MISSING',
-  ) {
-    super(message)
-    this.name = 'BoundKeyAgreementError'
-    this.code = code
-    Object.setPrototypeOf(this, new.target.prototype)
-  }
-}
-
-type EnsureKeyAgreementKeysOptions = {
-  /**
-   * Internal handshakes: never mint a random X25519 keypair here — use caller-provided pubkey
-   * (extension) or the orchestrator `device_keys` row. Otherwise fail fast (capsule vs encrypt drift).
-   * Normal `handshake.accept` rejects a missing caller X25519 before this runs (see preflight below).
-   * Other call sites (e.g. initiate) may still use ephemeral fallback when the caller omits the key.
-   */
-  strictDeviceBoundX25519?: boolean
-  /**
-   * Normal cross-principal `handshake.accept` only (`record.same_principal !== true`).
-   * When true, the ephemeral X25519 mint branch is unreachable: missing key throws
-   * `ERR_HANDSHAKE_ACCEPT_X25519_GUARD` after a loud log (regression / preflight bypass).
-   */
-  forbidEphemeralX25519ForNormalAccept?: boolean
-  /** Present with `forbidEphemeralX25519ForNormalAccept` so guard failures emit structured `[HANDSHAKE][ACCEPT_X25519]` diagnostics. */
-  normalAcceptX25519BindingDiag?: {
-    handshake_id: string
-    local_role: string | null | undefined
-    same_principal: boolean
-    rawParams: unknown
-    ingress: string
-  }
-}
-
-/**
- * Single extraction for `handshake.accept` X25519 — preflight and `ensureKeyAgreementKeys` MUST use this
- * so wire shapes cannot pass the guard yet reach ephemeral fallback (e.g. snake_case only).
- *
- * Acceptors pass X25519 via `senderX25519PublicKeyB64`, wire alias `sender_x25519_public_key_b64`, or nested
- * `key_agreement.x25519_public_key_b64`.
- */
-function acceptorX25519FromHandshakeAcceptParams(params: unknown): string {
-  const p = params as {
-    senderX25519PublicKeyB64?: string | null
-    sender_x25519_public_key_b64?: string | null
-    key_agreement?: { x25519_public_key_b64?: string | null }
-  }
-  const camel = p?.senderX25519PublicKeyB64?.trim() ?? ''
-  if (camel.length > 0) return camel
-  const snake = typeof p?.sender_x25519_public_key_b64 === 'string' ? p.sender_x25519_public_key_b64.trim() : ''
-  if (snake.length > 0) return snake
-  return p?.key_agreement?.x25519_public_key_b64?.trim() ?? ''
-}
-
-/** Low-noise structured diagnostic for normal accept X25519 binding failures (no secrets / key material). */
-export function logNormalAcceptX25519BindingFailure(diag: {
-  handshake_id: string
-  local_role?: string | null
-  same_principal?: boolean
-  params: unknown
-  ingress: string
-}): void {
-  const p = diag.params as {
-    senderX25519PublicKeyB64?: string | null
-    key_agreement?: { x25519_public_key_b64?: string | null } | null
-  } | null
-  const has_senderX25519PublicKeyB64 =
-    typeof p?.senderX25519PublicKeyB64 === 'string' && p.senderX25519PublicKeyB64.trim().length > 0
-  const nested = p?.key_agreement?.x25519_public_key_b64
-  const has_nested_key_agreement_x25519 = typeof nested === 'string' && nested.trim().length > 0
-  console.warn(
-    '[HANDSHAKE][ACCEPT_X25519]',
-    JSON.stringify({
-      handshake_id: diag.handshake_id,
-      local_role: diag.local_role ?? null,
-      same_principal: diag.same_principal === true,
-      has_senderX25519PublicKeyB64,
-      has_nested_key_agreement_x25519,
-      ingress: diag.ingress,
-    }),
-  )
-}
-
-function handshakeAcceptMissingX25519Result(handshake_id: string) {
-  const msg =
-    'ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED: Normal handshake accept requires the acceptor device X25519 public key ' +
-    '(`senderX25519PublicKeyB64`, `sender_x25519_public_key_b64`, or `key_agreement.x25519_public_key_b64`). ' +
-    'If it is omitted, Electron would generate an ephemeral X25519 key here, which breaks key continuity with the acceptor device and qBEAP decryption.'
-  return {
-    type: 'handshake-accept-result' as const,
-    success: false as const,
-    error: msg,
-    code: 'ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED' as const,
-    handshake_id,
-    email_sent: false,
-    email_error: undefined,
-    local_result: { success: false as const, error: msg },
-    context_sync_status: 'skipped' as const,
-    electronGeneratedMlkemSecret: null,
-    message: undefined,
-  }
-}
-
-async function ensureKeyAgreementKeys(
-  params: {
-    sender_x25519_public_key_b64?: string | null
-    sender_mlkem768_public_key_b64?: string | null
-  },
-  options?: EnsureKeyAgreementKeysOptions,
-): Promise<BeapKeyAgreementMaterial> {
-  const strictDeviceX25519 = options?.strictDeviceBoundX25519 === true
-  // X25519: use the key provided by the caller (extension device key) when valid.
-  // The extension sends its persistent chrome.storage device key so that the key
-  // exchanged in the handshake capsule matches the key used at encrypt time.
-  // Generating a fresh random key here (as the old code did) caused a split-brain:
-  // the acceptor stored key A, but the sender encrypted with key B → AES-GCM auth failure.
-  const providedX25519 = params.sender_x25519_public_key_b64?.trim()
-  let x25519Pub: string
-  let x25519Priv: string | null
-
-  if (providedX25519 && providedX25519.length > 0) {
-    // Caller supplied the extension's device public key. No private key is available here —
-    // ECDH at send time is performed by the extension using its own chrome.storage private key.
-    x25519Pub = providedX25519
-    x25519Priv = null
-    console.log('[KEY-AGREEMENT] Using caller-provided X25519 public key (extension device key)')
-  } else if (strictDeviceX25519) {
-    try {
-      const devPub = await getDeviceX25519PublicKey()
-      x25519Pub = devPub.trim()
-      x25519Priv = null
-      console.log('[KEY-AGREEMENT] Using orchestrator device X25519 public key (strict internal continuity)')
-    } catch (e) {
-      if (e instanceof DeviceKeyNotFoundError) {
-        throw new BoundKeyAgreementError(
-          'ERR_HANDSHAKE_BOUND_KEY_MISSING: Internal handshake requires a stable X25519 identity. ' +
-            'Pass senderX25519PublicKeyB64 (or key_agreement.x25519_public_key_b64), or provision the orchestrator device key.',
-        )
-      }
-      throw e
-    }
-  } else if (options?.forbidEphemeralX25519ForNormalAccept === true) {
-    // Condition: non-internal handshake.accept passed forbidEphemeralX25519ForNormalAccept but landed in
-    // the would-be ephemeral branch (no caller X25519 after trim, strictDeviceBoundX25519 false).
-    // Preflight in handshake.accept should have returned ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED first.
-    const d = options.normalAcceptX25519BindingDiag
-    logNormalAcceptX25519BindingFailure({
-      handshake_id: d?.handshake_id ?? '(unknown)',
-      local_role: d?.local_role,
-      same_principal: d?.same_principal,
-      params: d?.rawParams ?? {},
-      ingress: d?.ingress ?? 'ensureKeyAgreementKeys.forbid_ephemeral_x25519',
-    })
-    throw new BoundKeyAgreementError(
-      'ERR_HANDSHAKE_ACCEPT_X25519_GUARD: Normal cross-principal handshake.accept must not mint an ephemeral X25519 keypair. ' +
-        'A device public key is required; this path means a guard was bypassed.',
-      'ERR_HANDSHAKE_ACCEPT_X25519_GUARD',
-    )
-  } else {
-    // ERR_HANDSHAKE_BOUND_KEY_MISSING: generating a fresh X25519 keypair in a bound flow means
-    // the acceptor will store a key the sender never uses for encryption — AES-GCM auth WILL fail.
-    // Callers that genuinely need ephemeral keys (non-bound test flows) must pass the key explicitly.
-    const x25519PrivKey = x25519.utils.randomPrivateKey()
-    const x25519PubKey = x25519.getPublicKey(x25519PrivKey)
-    x25519Pub = Buffer.from(x25519PubKey).toString('base64')
-    x25519Priv = Buffer.from(x25519PrivKey).toString('base64')
-    console.error(
-      '[KEY-AGREEMENT] ERR_HANDSHAKE_BOUND_KEY_MISSING: No X25519 key provided — generating fresh keypair.',
-      'This is a fatal drift risk in bound handshake flows.',
-      'Ensure the extension sends senderX25519PublicKeyB64 before calling initiate/accept/buildForDownload.',
-    )
-  }
-
-  // ML-KEM: same logic. Use the caller-provided public key when valid.
-  // The ML-KEM secret key is NOT sent over IPC (it stays in chrome.storage on the extension).
-  // Electron stores the Electron-generated ML-KEM secret for the initiator's own receive path.
-  // When the extension sends its ML-KEM public key, that becomes the key the acceptor uses
-  // for encapsulation when sending back — and the extension holds the matching secret.
-  const providedMlkem = params.sender_mlkem768_public_key_b64?.trim()
-  let mlkemPub: string
-  let mlkemSecret: string | null
-
-  if (providedMlkem && providedMlkem.length > 0) {
-    mlkemPub = providedMlkem
-    mlkemSecret = null
-    console.log('[KEY-AGREEMENT] Using caller-provided ML-KEM-768 public key (extension session key)')
-  } else {
-    const pq = await import('@noble/post-quantum/ml-kem')
-    const mlkemKeypair = pq.ml_kem768.keygen()
-    mlkemPub = Buffer.from(mlkemKeypair.publicKey).toString('base64')
-    mlkemSecret = Buffer.from(mlkemKeypair.secretKey).toString('base64')
-    console.error(
-      '[KEY-AGREEMENT] ERR_HANDSHAKE_BOUND_KEY_MISSING: No ML-KEM key provided — generating fresh keypair.',
-      'Electron-generated secret MUST be returned to the extension via electronGeneratedMlkemSecret.',
-      'If caller discards that field, inbound hybrid qBEAP WILL fail AES-GCM decryption.',
-    )
-  }
-
-  return {
-    sender_x25519_public_key_b64: x25519Pub,
-    sender_mlkem768_public_key_b64: mlkemPub,
-    sender_x25519_private_key_b64: x25519Priv,
-    sender_mlkem768_secret_key_b64: mlkemSecret,
-  }
-}
 
 // ── Context Block Helpers ──
 
@@ -1598,47 +1379,8 @@ export async function handleHandshakeRPC(
       if (!activeCheck.active) return { ready: false, error: activeCheck.reason }
       if (!record.p2p_endpoint?.trim()) return { ready: false, error: 'Recipient has no P2P endpoint' }
 
-      // Auto-repair: if the handshake's bound local X25519 public key doesn't match the current
-      // device key BUT the private key is NOT stored in the handshake record (it lives in the
-      // orchestrator device_keys table), the bound public key can safely be updated.
-      //
-      // Why: local_x25519_private_key_b64 = NULL means deriveSharedSecretX25519() always uses
-      // the current orchestrator device private key regardless of what local_x25519_public_key_b64
-      // says. The mismatch only occurred because the device key migration ran after accept and
-      // generated a new key. Since the private key is canonical in the orchestrator DB, updating
-      // the public key in the handshake record makes them consistent again.
-      //
-      // IMPORTANT: Do NOT auto-repair when local_x25519_private_key_b64 is non-null.
-      // Old handshakes store an ephemeral private key that was used at accept time. That key is
-      // still needed by decryptQBeapPackage.ts to decrypt any messages received BEFORE the
-      // migration. Nulling it out or overwriting local_x25519_public_key_b64 would permanently
-      // destroy the ability to decrypt those old messages. The send path (deriveSharedSecretX25519)
-      // now routes through the orchestrator DB regardless — so old handshakes work fine for send.
-      let localX25519PublicKey = record.local_x25519_public_key_b64 ?? undefined
-      if (record.local_x25519_public_key_b64 && !record.local_x25519_private_key_b64) {
-        try {
-          const { getDeviceX25519PublicKey: getDevPub } = await import('../device-keys/deviceKeyStore')
-          const currentDeviceKey = await getDevPub()
-          if (currentDeviceKey && currentDeviceKey.trim() !== record.local_x25519_public_key_b64.trim()) {
-            const oldPub = record.local_x25519_public_key_b64
-            console.log(
-              '[HANDSHAKE] checkSendReady: auto-repairing local_x25519_public_key_b64 — device key changed since accept.',
-              P2P_SEND_KEY_DIAG
-                ? { handshakeId, oldFp: safeFingerprint(oldPub), newFp: safeFingerprint(currentDeviceKey) }
-                : {
-                    handshakeId,
-                    oldFp: safeFingerprint(oldPub.trim()),
-                    newFp: safeFingerprint(currentDeviceKey.trim()),
-                  },
-            )
-            updateHandshakeRecord(db, { ...record, local_x25519_public_key_b64: currentDeviceKey })
-            localX25519PublicKey = currentDeviceKey
-          }
-        } catch (e) {
-          // Non-fatal — if device key read fails, return the stored value and let the builder handle it.
-          console.warn('[HANDSHAKE] checkSendReady: device key read failed during auto-repair check:', e)
-        }
-      }
+      // A local key changes only by signed rotation; nothing here rewrites it (design 4.1).
+      const localX25519PublicKey = record.local_x25519_public_key_b64 ?? undefined
 
       // Return the live local_x25519_public_key_b64 so the builder can use the DB value
       // instead of the potentially stale value from the extension's cached handshake list.
@@ -1751,7 +1493,6 @@ export async function handleHandshakeRPC(
       }
 
       const handshakeId = `hs-${randomUUID()}`
-      const strictInternalX25519 = initSamePrincipal
       const { blocks: contextBlocks, blockPolicyMap: initBlockPolicyMap } = buildContextBlocksFromParamsWithPolicy(rawBlocks, rawMessage)
       const profileIds = initProfileIds ?? (initProfileItems?.map((i) => i.profile_id) ?? [])
       const profileBlocks = profileIds.length > 0
@@ -1787,39 +1528,6 @@ export async function handleHandshakeRPC(
         }
       }
 
-      let keyAgreementRaw: BeapKeyAgreementMaterial
-      try {
-        keyAgreementRaw = await ensureKeyAgreementKeys(
-          {
-            sender_x25519_public_key_b64: (params as any).senderX25519PublicKeyB64 ?? (params as any).key_agreement?.x25519_public_key_b64,
-            sender_mlkem768_public_key_b64: (params as any).senderMlkem768PublicKeyB64 ?? (params as any).key_agreement?.mlkem768_public_key_b64,
-          },
-          { strictDeviceBoundX25519: strictInternalX25519 },
-        )
-      } catch (e) {
-        if (e instanceof BoundKeyAgreementError) {
-          return {
-            type: 'handshake-initiate-result',
-            success: false,
-            error: e.message,
-            code: e.code,
-            handshake_id: handshakeId,
-            email_sent: false,
-            local_result: { success: false, error: e.message },
-            electronGeneratedMlkemSecret: null,
-          }
-        }
-        throw e
-      }
-      // If the extension provided the ML-KEM secret, store it in the DB record.
-      // ensureKeyAgreementKeys sets sender_mlkem768_secret_key_b64=null when a caller-provided public key
-      // is used (it assumes the extension holds the secret). We override that here so the Electron-side
-      // native decryption path (decryptQBeapPackage) can read the secret from the DB.
-      const callerMlkemSecret = (params as any).senderMlkem768SecretKeyB64?.trim() || null
-      const keyAgreement = callerMlkemSecret
-        ? { ...keyAgreementRaw, sender_mlkem768_secret_key_b64: callerMlkemSecret }
-        : keyAgreementRaw
-
       const { capsule, localBlocks } = buildInitiateCapsuleWithContent(session, {
         receiverUserId,
         receiverEmail,
@@ -1827,8 +1535,6 @@ export async function handleHandshakeRPC(
         ...(allBlocks.length > 0 ? { context_blocks: allBlocks } : {}),
         ...(p2pEndpoint ? { p2p_endpoint: p2pEndpoint } : {}),
         ...(p2pAuthToken ? { p2p_auth_token: p2pAuthToken } : {}),
-        sender_x25519_public_key_b64: keyAgreement.sender_x25519_public_key_b64,
-        sender_mlkem768_public_key_b64: keyAgreement.sender_mlkem768_public_key_b64,
         ...(initSamePrincipal &&
         initDeviceRole &&
         initDeviceName?.trim() &&
@@ -1853,7 +1559,6 @@ export async function handleHandshakeRPC(
           handshake_id: handshakeId,
           email_sent: false,
           local_result: { success: false, error: 'DB_UNAVAILABLE' },
-          electronGeneratedMlkemSecret: null,
         }
       }
       const v4Initiate = emitHandshakeV4(db, capsule)
@@ -1901,7 +1606,6 @@ export async function handleHandshakeRPC(
             : { capture_method: 'assisted_email', ingress_path: 'beap_invitation', source_reference: receiverEmail ?? null },
           initPolicySelections,
           canonicalBlockPolicyMap,
-          keyAgreement,
         )
         if (localResult.success) commitSentV4(db, v4Initiate)
         if (localResult.success && profileIds.length > 0) {
@@ -2019,8 +1723,6 @@ export async function handleHandshakeRPC(
         // external handshakes and for internal handshakes when coordination is not configured.
         relay_delivery: relayDelivery,
         ...(relayError ? { relay_error: relayError } : {}),
-        // Non-null when Electron generated the ML-KEM keypair (PQ unavailable in extension at initiate time).
-        electronGeneratedMlkemSecret: keyAgreement.sender_mlkem768_secret_key_b64 ?? null,
       }
     }
 
@@ -2097,7 +1799,6 @@ export async function handleHandshakeRPC(
       }
 
       const dlHandshakeId = `hs-${randomUUID()}`
-      const dlStrictInternalX25519 = dlSamePrincipal
       const { blocks: dlContextBlocks, blockPolicyMap: dlBlockPolicyMap } = buildContextBlocksFromParamsWithPolicy(dlRawBlocks, dlRawMessage)
       const dlProfileIdsList = dlProfileIds ?? (dlProfileItems?.map((i) => i.profile_id) ?? [])
       const dlProfileBlocks = dlProfileIdsList.length > 0
@@ -2116,36 +1817,6 @@ export async function handleHandshakeRPC(
       const dlP2PEndpoint = dlP2PEndpointParam ?? getEffectiveRelayEndpoint(dlP2PConfig, dlLocalEndpoint) ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const dlP2PAuthToken = dlP2PEndpoint ? randomUUID() : null
 
-      let dlKeyAgreementRaw: BeapKeyAgreementMaterial
-      try {
-        dlKeyAgreementRaw = await ensureKeyAgreementKeys(
-          {
-            sender_x25519_public_key_b64: (params as any).senderX25519PublicKeyB64 ?? (params as any).key_agreement?.x25519_public_key_b64,
-            sender_mlkem768_public_key_b64: (params as any).senderMlkem768PublicKeyB64 ?? (params as any).key_agreement?.mlkem768_public_key_b64,
-          },
-          { strictDeviceBoundX25519: dlStrictInternalX25519 },
-        )
-      } catch (e) {
-        if (e instanceof BoundKeyAgreementError) {
-          return {
-            type: 'handshake-build-result',
-            success: false,
-            error: e.message,
-            code: e.code,
-            handshake_id: dlHandshakeId,
-            capsule_json: null,
-            suggested_filename: null,
-            electronGeneratedMlkemSecret: null,
-          }
-        }
-        throw e
-      }
-      // Override ML-KEM secret with caller-provided value so it gets persisted in the DB record.
-      const dlCallerMlkemSecret = (params as any).senderMlkem768SecretKeyB64?.trim() || null
-      const dlKeyAgreement = dlCallerMlkemSecret
-        ? { ...dlKeyAgreementRaw, sender_mlkem768_secret_key_b64: dlCallerMlkemSecret }
-        : dlKeyAgreementRaw
-
       const { capsule, localBlocks } = buildInitiateCapsuleWithContent(session, {
         receiverUserId: dlReceiverUserId,
         receiverEmail: dlReceiverEmail,
@@ -2153,8 +1824,6 @@ export async function handleHandshakeRPC(
         ...(dlAllBlocks.length > 0 ? { context_blocks: dlAllBlocks } : {}),
         ...(dlP2PEndpoint ? { p2p_endpoint: dlP2PEndpoint } : {}),
         ...(dlP2PAuthToken ? { p2p_auth_token: dlP2PAuthToken } : {}),
-        sender_x25519_public_key_b64: dlKeyAgreement.sender_x25519_public_key_b64,
-        sender_mlkem768_public_key_b64: dlKeyAgreement.sender_mlkem768_public_key_b64,
         ...(dlSamePrincipal &&
         dlDeviceRole &&
         dlDeviceName?.trim() &&
@@ -2204,7 +1873,6 @@ export async function handleHandshakeRPC(
           : { capture_method: 'manual_entry', ingress_path: 'optirando.ingress.file_import', source_reference: 'beap_download' },
         dlPolicySelections,
         dlCanonicalBlockPolicyMap,
-        dlKeyAgreement,
       )
       if (!buildLocalResult.success) {
         return {
@@ -2263,9 +1931,6 @@ export async function handleHandshakeRPC(
         handshake_id: capsule.handshake_id,
         capsule_json: JSON.stringify(v4Download.wire),
         suggested_filename: `handshake_${localpart}_${shortHash}.beap`,
-        // Non-null when Electron generated the ML-KEM keypair (PQ unavailable in extension at buildForDownload time).
-        // Extension MUST call storeLocalMlkemSecret(handshake_id, electronGeneratedMlkemSecret) on receipt.
-        electronGeneratedMlkemSecret: dlKeyAgreement.sender_mlkem768_secret_key_b64 ?? null,
       }
     }
 
@@ -2274,9 +1939,6 @@ export async function handleHandshakeRPC(
         handshake_id: string
         sharing_mode: 'receive-only' | 'reciprocal'
         fromAccountId: string
-        /** Required for normal (non-internal) accepts — extension device X25519 from chrome.storage. */
-        senderX25519PublicKeyB64?: string | null
-        key_agreement?: { x25519_public_key_b64?: string | null; mlkem768_public_key_b64?: string | null }
         context_blocks?: RawBlockWithPolicy[]
         profile_ids?: string[]
         profile_items?: Array<{ profile_id: string; policy_mode?: 'inherit' | 'override'; policy?: { ai_processing_mode?: 'none' | 'local_only' | 'internal_and_cloud' } | { cloud_ai?: boolean; internal_ai?: boolean } }>
@@ -2358,42 +2020,6 @@ export async function handleHandshakeRPC(
         requested_sharing_mode === 'reciprocal' && !record.reciprocal_allowed
           ? 'receive-only'
           : requested_sharing_mode
-
-      // X25519 preflight (normal only): authoritative same-principal
-      // classification is the profile-derived `record.same_principal` (Q9).
-      // Same-principal accepts skip this wire check;
-      // `ensureKeyAgreementKeys(..., { strictDeviceBoundX25519: true })` may call
-      // `getDeviceX25519PublicKey` when the acceptor did not pass a wire key.
-      const isInternalRecord = record.same_principal === true
-      const x25519WireFromAcceptor = acceptorX25519FromHandshakeAcceptParams(params)
-      const has_sender_x25519 = x25519WireFromAcceptor.length > 0
-      const decision = isInternalRecord
-        ? 'internal_skip_x25519_preflight'
-        : has_sender_x25519
-          ? 'normal_x25519_ok'
-          : 'normal_x25519_reject'
-      console.log(
-        '[HANDSHAKE][ACCEPT_MODE]',
-        JSON.stringify({
-          handshake_id,
-          record_same_principal: isInternalRecord,
-          has_sender_x25519,
-          decision,
-        }),
-      )
-
-      if (!isInternalRecord) {
-        if (!has_sender_x25519) {
-          logNormalAcceptX25519BindingFailure({
-            handshake_id,
-            local_role: record.local_role,
-            same_principal: record.same_principal === true,
-            params,
-            ingress: 'handleHandshakeRPC.handshake.accept.preflight',
-          })
-          return handshakeAcceptMissingX25519Result(handshake_id)
-        }
-      }
 
       const initiatorUserId = record.initiator.wrdesk_user_id
       let initiatorEmail = record.initiator.email
@@ -2667,67 +2293,6 @@ export async function handleHandshakeRPC(
       const p2pEndpoint = p2pEndpointParam ?? getEffectiveRelayEndpoint(acceptP2PConfig, acceptLocalEndpoint) ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const p2pAuthToken = p2pEndpoint ? randomUUID() : null
 
-      let acceptKeyAgreementRaw: BeapKeyAgreementMaterial
-      try {
-        acceptKeyAgreementRaw = await ensureKeyAgreementKeys(
-          {
-            sender_x25519_public_key_b64: acceptorX25519FromHandshakeAcceptParams(params),
-            sender_mlkem768_public_key_b64: (params as any).senderMlkem768PublicKeyB64 ?? (params as any).key_agreement?.mlkem768_public_key_b64,
-          },
-          {
-            strictDeviceBoundX25519: record.same_principal === true,
-            forbidEphemeralX25519ForNormalAccept: record.same_principal !== true,
-            normalAcceptX25519BindingDiag:
-              record.same_principal !== true
-                ? {
-                    handshake_id,
-                    local_role: record.local_role,
-                    same_principal: record.same_principal === true,
-                    rawParams: params,
-                    ingress: 'handleHandshakeRPC.handshake.accept.ensureKeyAgreementKeys',
-                  }
-                : undefined,
-          },
-        )
-      } catch (e) {
-        if (e instanceof BoundKeyAgreementError) {
-          return {
-            type: 'handshake-accept-result',
-            success: false,
-            error: e.message,
-            code: e.code,
-            handshake_id,
-            email_sent: false,
-            email_error: undefined,
-            local_result: { success: false, error: e.message },
-            context_sync_status: 'skipped',
-            electronGeneratedMlkemSecret: null,
-            message: undefined,
-          }
-        }
-        throw e
-      }
-      // Override ML-KEM secret with caller-provided value so it gets persisted in the DB record.
-      const acceptCallerMlkemSecret = (params as any).senderMlkem768SecretKeyB64?.trim() || null
-      const acceptKeyAgreement = acceptCallerMlkemSecret
-        ? { ...acceptKeyAgreementRaw, sender_mlkem768_secret_key_b64: acceptCallerMlkemSecret }
-        : acceptKeyAgreementRaw
-
-      console.log('[HANDSHAKE-ACCEPT] Key agreement for accept capsule:', {
-        handshake_id,
-        hasX25519: !!acceptKeyAgreement.sender_x25519_public_key_b64?.trim(),
-        x25519Len: acceptKeyAgreement.sender_x25519_public_key_b64?.length ?? 0,
-        hasMlkem: !!acceptKeyAgreement.sender_mlkem768_public_key_b64?.trim(),
-        mlkemLen: acceptKeyAgreement.sender_mlkem768_public_key_b64?.length ?? 0,
-      })
-
-      console.log('[HANDSHAKE-ACCEPT-BUILD] Keys going into accept capsule:', {
-        x25519: acceptKeyAgreement.sender_x25519_public_key_b64?.substring(0, 20) || 'MISSING',
-        x25519Len: acceptKeyAgreement.sender_x25519_public_key_b64?.length || 0,
-        mlkem: acceptKeyAgreement.sender_mlkem768_public_key_b64?.substring(0, 20) || 'MISSING',
-        mlkemLen: acceptKeyAgreement.sender_mlkem768_public_key_b64?.length || 0,
-      })
-
       const { capsule } = buildAcceptCapsule(session, {
         handshake_id,
         initiatorUserId,
@@ -2737,8 +2302,6 @@ export async function handleHandshakeRPC(
         context_commitment: acceptContextCommitment,
         ...(p2pEndpoint ? { p2p_endpoint: p2pEndpoint } : {}),
         ...(p2pAuthToken ? { p2p_auth_token: p2pAuthToken } : {}),
-        sender_x25519_public_key_b64: acceptKeyAgreement.sender_x25519_public_key_b64,
-        sender_mlkem768_public_key_b64: acceptKeyAgreement.sender_mlkem768_public_key_b64,
         initiatorCoordinationDeviceId: record.initiator_coordination_device_id?.trim() ?? undefined,
         isInternalHandshake: record.same_principal === true,
         ...(record.same_principal === true
@@ -2751,19 +2314,6 @@ export async function handleHandshakeRPC(
           : {}),
       })
       console.log('[ACCEPT-1] Accept capsule built for:', handshake_id)
-
-      const recBeapMerge = getHandshakeRecord(db, handshake_id)
-      if (recBeapMerge) {
-        updateHandshakeRecord(db, {
-          ...recBeapMerge,
-          local_x25519_private_key_b64:
-            acceptKeyAgreement.sender_x25519_private_key_b64 ?? recBeapMerge.local_x25519_private_key_b64 ?? null,
-          local_x25519_public_key_b64: acceptKeyAgreement.sender_x25519_public_key_b64,
-          local_mlkem768_secret_key_b64:
-            acceptKeyAgreement.sender_mlkem768_secret_key_b64 ?? recBeapMerge.local_mlkem768_secret_key_b64 ?? null,
-          local_mlkem768_public_key_b64: acceptKeyAgreement.sender_mlkem768_public_key_b64,
-        })
-      }
 
       // 4. Store initiator block stubs (content NULL, status pending) + receiver blocks (content + pending_delivery)
       const hasAcceptPolicy = acceptPolicySelections && (
@@ -3170,14 +2720,6 @@ export async function handleHandshakeRPC(
         }
       }
 
-      // When ensureKeyAgreementKeys generated the ML-KEM keypair as a fallback (extension did not
-      // provide senderMlkem768PublicKeyB64, e.g. PQ service was unavailable at accept time),
-      // the secret is stored in the Electron DB but was never given to the extension.
-      // Return it here so the extension can persist it via storeLocalMlkemSecret(handshakeId, secret).
-      // The extension MUST store this before any inbound qBEAP can be decrypted.
-      const electronGeneratedMlkemSecret =
-        acceptKeyAgreement.sender_mlkem768_secret_key_b64 ?? null
-
       return {
         type: 'handshake-accept-result',
         success: localResult.success,
@@ -3186,9 +2728,6 @@ export async function handleHandshakeRPC(
         email_error: emailResult?.error,
         local_result: localResult,
         context_sync_status: contextSyncStatus,
-        // Non-null only when Electron generated the ML-KEM keypair (fallback path).
-        // Null when extension provided its own ML-KEM public key (normal path — extension already has the secret).
-        electronGeneratedMlkemSecret,
         message: contextSyncStatus === 'vault_locked'
           ? 'Handshake accepted. Unlock your vault to complete the secure exchange.'
           : contextSyncStatus === 'sent'

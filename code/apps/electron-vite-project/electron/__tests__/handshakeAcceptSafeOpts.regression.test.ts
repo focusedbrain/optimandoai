@@ -7,40 +7,21 @@ import { buildHandshakeAcceptSafeOpts } from '../handshakeAcceptSafeOpts'
 const MOCK_X25519_B64 = 'dGVzdC14MjU1MTktcHViLWtleS1iNjQ='
 
 describe('buildHandshakeAcceptSafeOpts (preload handshake:accept)', () => {
-  it('T5_preserves_senderX25519PublicKeyB64_and_nested_key_agreement_x25519_when_valid_strings', () => {
-    const nestedKey = 'YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU='
+  it('T5_drops_every_key_field__main_generates_the_key_sets', () => {
     const safe = buildHandshakeAcceptSafeOpts({
-      senderX25519PublicKeyB64: ` ${MOCK_X25519_B64} `,
-      key_agreement: {
-        x25519_public_key_b64: nestedKey,
-        extra_field: 'drop-me',
-      },
+      senderX25519PublicKeyB64: MOCK_X25519_B64,
+      sender_x25519_public_key_b64: MOCK_X25519_B64,
+      key_agreement: { x25519_public_key_b64: MOCK_X25519_B64, mlkem768_public_key_b64: MOCK_X25519_B64 },
+      senderMlkem768PublicKeyB64: MOCK_X25519_B64,
+      senderMlkem768SecretKeyB64: MOCK_X25519_B64,
+      policy_selections: { cloud_ai: false },
     })
-
-    expect(safe?.senderX25519PublicKeyB64).toBe(MOCK_X25519_B64)
-    expect(safe?.key_agreement).toEqual({
-      x25519_public_key_b64: nestedKey,
-    })
-    expect((safe?.key_agreement as Record<string, unknown>).extra_field).toBeUndefined()
+    expect(safe).toEqual({ policy_selections: { cloud_ai: false } })
   })
 
-  it('T6_does_not_throw_when_X25519_absent__main_enforces_using_record', () => {
+  it('T6_policy_only', () => {
     const r = buildHandshakeAcceptSafeOpts({ policy_selections: { cloud_ai: true } })
     expect(r).toEqual({ policy_selections: { cloud_ai: true } })
-  })
-
-  it('T7_drops_nested_key_agreement_mlkem_when_present_alongside_valid_x25519', () => {
-    const mlk = 'bWxrZW0tcHViLTc2OC1iYXNlNjQ='
-    const safe = buildHandshakeAcceptSafeOpts({
-      key_agreement: {
-        x25519_public_key_b64: MOCK_X25519_B64,
-        mlkem768_public_key_b64: ` ${mlk} `,
-      },
-    })
-    expect(safe?.key_agreement).toEqual({
-      x25519_public_key_b64: MOCK_X25519_B64,
-      mlkem768_public_key_b64: mlk,
-    })
   })
 
   it('T8_preserves_internal_routing_string_fields', () => {

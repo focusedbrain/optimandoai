@@ -33,7 +33,6 @@ import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
 import { createHandshakeHybridKeys, getHandshakeHybridPublicKeys, openItemForHandshake } from '../hybridKeyStore'
 import { decodeKemPublicKeys, sealItem } from '@repo/wr-crypto'
 import { buildWireV4, coreHashV4 } from '../coreV4'
-import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
 
@@ -164,7 +163,6 @@ describe('handshake v4 between two instances over the real relay', () => {
         handshake_id: hsId,
         sharing_mode: 'reciprocal',
         fromAccountId: 'acct-b',
-        senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
         expected_preview_hash: offerRow.connect_offer_preview.preview_hash,
       },
       bobDb,

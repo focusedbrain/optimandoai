@@ -24,7 +24,6 @@ import { getHandshakePins } from '../peerKeyPins'
 import { commitSentV4, emitHandshakeV4, type EmittedV4 } from '../outboundV4'
 import { createHandshakeHybridKeys } from '../hybridKeyStore'
 import { buildWireV4 } from '../coreV4'
-import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
 import type { HandshakeWireV4 } from '@repo/ingestion-core'
@@ -150,7 +149,6 @@ export async function initiateAndAcceptV4(args: Omit<RigPairArgs, 'bobToken'>) {
       handshake_id: hsId,
       sharing_mode: 'reciprocal',
       fromAccountId: 'acct-b',
-      senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
       expected_preview_hash: offerRow.connect_offer_preview.preview_hash,
     },
     bobDb,

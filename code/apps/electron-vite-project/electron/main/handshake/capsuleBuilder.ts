@@ -271,10 +271,6 @@ export interface InitiateOptions {
   p2p_endpoint?: string | null;
   /** Sender's P2P auth token (Bearer) for authenticating requests to our /beap/ingest. 32 bytes hex. */
   p2p_auth_token?: string | null;
-  /** X25519 public key (base64) for qBEAP key agreement. From extension getDeviceX25519PublicKey or generated. */
-  sender_x25519_public_key_b64?: string | null;
-  /** ML-KEM-768 public key (base64) for post-quantum key agreement. Generated or from caller. */
-  sender_mlkem768_public_key_b64?: string | null;
   /** Internal: this device's role. */
   initiatorDeviceRole?: 'host' | 'sandbox';
   /** Internal: this device's computer name. */
@@ -328,10 +324,6 @@ export interface AcceptOptions {
   p2p_endpoint?: string | null;
   /** Sender's P2P auth token (Bearer) for authenticating requests to our /beap/ingest. 32 bytes hex. */
   p2p_auth_token?: string | null;
-  /** X25519 public key (base64) for qBEAP key agreement. From extension getDeviceX25519PublicKey or generated. */
-  sender_x25519_public_key_b64?: string | null;
-  /** ML-KEM-768 public key (base64) for post-quantum key agreement. Generated or from caller. */
-  sender_mlkem768_public_key_b64?: string | null;
   /** Initiator's coordination device id (internal accept only). */
   initiatorCoordinationDeviceId?: string;
   /** When true, attach coordination routing ids for same-principal relay. */
@@ -523,8 +515,6 @@ function buildInitiateCapsuleCore(
     context_blocks: canonicalBlocks ? stripContentFromBlocks(canonicalBlocks) : [],
     ...(opts.p2p_endpoint ? { p2p_endpoint: opts.p2p_endpoint } : {}),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
-    ...(opts.sender_x25519_public_key_b64 ? { sender_x25519_public_key_b64: opts.sender_x25519_public_key_b64 } : {}),
-    ...(opts.sender_mlkem768_public_key_b64 ? { sender_mlkem768_public_key_b64: opts.sender_mlkem768_public_key_b64 } : {}),
     ...internalWire,
   }
   return { capsule }
@@ -579,17 +569,6 @@ export function buildAcceptCapsule(
     : (opts.reciprocal_allowed ?? false)
 
 
-  if (!opts.sender_x25519_public_key_b64?.trim()) {
-    console.error('[CAPSULE-BUILD] WARNING: accept capsule missing X25519 public key!', {
-      handshake_id: opts.handshake_id,
-    })
-  }
-  if (!opts.sender_mlkem768_public_key_b64?.trim()) {
-    console.error('[CAPSULE-BUILD] WARNING: accept capsule missing ML-KEM public key!', {
-      handshake_id: opts.handshake_id,
-    })
-  }
-
   let acceptCoordinationDeviceId: string | undefined
   try {
     acceptCoordinationDeviceId = getInstanceId()?.trim() || undefined
@@ -639,8 +618,6 @@ export function buildAcceptCapsule(
     context_blocks: opts.context_blocks ? stripContentFromBlocks(opts.context_blocks) : [],
     ...(opts.p2p_endpoint ? { p2p_endpoint: opts.p2p_endpoint } : {}),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
-    ...(opts.sender_x25519_public_key_b64 ? { sender_x25519_public_key_b64: opts.sender_x25519_public_key_b64 } : {}),
-    ...(opts.sender_mlkem768_public_key_b64 ? { sender_mlkem768_public_key_b64: opts.sender_mlkem768_public_key_b64 } : {}),
     ...internalCoord,
   }
   return { capsule }

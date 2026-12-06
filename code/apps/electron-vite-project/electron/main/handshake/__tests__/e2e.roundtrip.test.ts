@@ -34,7 +34,7 @@ import {
   buildContextSyncCapsuleWithContent,
   buildRefreshCapsule,
 } from '../capsuleBuilder'
-import { MOCK_EXTENSION_X25519_PUBLIC_B64, mockKeypairFields } from './mockKeypair'
+import { mockKeypairFields } from './mockKeypair'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
 import { getHandshakeRecord } from '../db'
@@ -119,7 +119,6 @@ describe('BEAP E2E Round-Trip — Two-Party Flow', () => {
         handshake_id: handshakeId,
         sharing_mode: 'reciprocal',
         fromAccountId: 'acct-bob-1',
-        senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
       },
       bobDb,
     )) as any

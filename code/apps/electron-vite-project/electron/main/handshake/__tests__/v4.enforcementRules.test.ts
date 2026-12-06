@@ -23,7 +23,6 @@ import { handleHandshakeRPC, setSSOSessionProvider, _resetSSOSessionProvider } f
 import { buildContextSyncCapsuleWithContent, buildRefreshCapsule } from '../capsuleBuilder'
 import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
 import { buildTestSession } from '../sessionFactory'
-import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
 
@@ -93,7 +92,6 @@ describe('handshake v4 receive rules (two instances)', () => {
         handshake_id: hsId,
         sharing_mode: 'reciprocal',
         fromAccountId: 'acct-b',
-        senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
         expected_preview_hash: offerRow.connect_offer_preview.preview_hash,
       },
       bobDb,

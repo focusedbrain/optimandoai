@@ -33,7 +33,6 @@ import {
 beforeEach(() => installInMemoryConnectOffers())
 afterEach(() => uninstallInMemoryConnectOffers())
 import { updateHandshakeRecord, getHandshakeRecord } from '../db'
-import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import type { SSOSession } from '../types'
 import { HandshakeState } from '../types'
 
@@ -243,7 +242,6 @@ describe('Handshake IPC — handshake.accept', () => {
       handshake_id: handshakeId,
       sharing_mode: 'receive-only',
       fromAccountId: 'acct-1',
-      senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
     }, db)
 
     expect(result.success).toBeDefined()
@@ -274,7 +272,6 @@ describe('Handshake IPC — handshake.accept', () => {
       handshake_id: handshakeId,
       sharing_mode: 'receive-only',
       fromAccountId: 'acct-1',
-      senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
       policy_selections: { cloud_ai: false, internal_ai: true },
     }, db)
 
@@ -300,7 +297,6 @@ describe('Handshake IPC — handshake.accept', () => {
       handshake_id: handshakeId,
       sharing_mode: 'receive-only',
       fromAccountId: 'acct-1',
-      senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
       policy_selections: { cloud_ai: false, internal_ai: false },
       context_blocks: [{
         block_id: 'blk-adhoc-1',
@@ -327,7 +323,7 @@ describe('Handshake IPC — handshake.accept', () => {
     expect(gov.usage_policy?.local_ai_allowed).toBe(true)
   })
 
-  test('normal accept without acceptor X25519 fails fast with ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED', async () => {
+  test('normal accept needs no key material from the caller and stores no legacy key-agreement keys', async () => {
     const receiver = receiverSession()
     setSSOSessionProvider(() => receiver)
     const handshakeId = await createPendingHandshake()
@@ -336,14 +332,18 @@ describe('Handshake IPC — handshake.accept', () => {
       { handshake_id: handshakeId, sharing_mode: 'receive-only', fromAccountId: 'acct-1' },
       db,
     )
-    expect(result.success).toBe(false)
-    expect((result as { code?: string }).code).toBe('ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED')
-    expect(String((result as { error?: string }).error ?? '')).toMatch(
-      /senderX25519PublicKeyB64|sender_x25519_public_key_b64|key_agreement\.x25519_public_key_b64/,
-    )
+    expect(result.success, JSON.stringify(result)).toBe(true)
+    expect(result).not.toHaveProperty('electronGeneratedMlkemSecret')
+    const { getHandshakeRecord } = await import('../db')
+    const rec = getHandshakeRecord(db, handshakeId)!
+    expect(rec.local_x25519_public_key_b64 ?? null).toBeNull()
+    expect(rec.local_x25519_private_key_b64 ?? null).toBeNull()
+    expect(rec.local_mlkem768_public_key_b64 ?? null).toBeNull()
+    expect(rec.local_mlkem768_secret_key_b64 ?? null).toBeNull()
   })
 
-  test('normal accept accepts sender_x25519_public_key_b64 wire alias (preflight matches ensureKeyAgreementKeys)', async () => {
+  test('key fields sent by an old caller are ignored', async () => {
+    const OLD_CALLER_X25519_B64 = 'dGVzdC14MjU1MTktcHViLWtleS1iNjQ='
     const receiver = receiverSession()
     setSSOSessionProvider(() => receiver)
     const handshakeId = await createPendingHandshake()
@@ -351,36 +351,12 @@ describe('Handshake IPC — handshake.accept', () => {
       handshake_id: handshakeId,
       sharing_mode: 'receive-only',
       fromAccountId: 'acct-1',
-      sender_x25519_public_key_b64: MOCK_EXTENSION_X25519_PUBLIC_B64,
+      senderX25519PublicKeyB64: OLD_CALLER_X25519_B64,
+      key_agreement: { x25519_public_key_b64: OLD_CALLER_X25519_B64 },
     }, db)
     expect(result.success).toBe(true)
-  })
-
-  test('normal accept accepts key_agreement.x25519_public_key_b64', async () => {
-    const receiver = receiverSession()
-    setSSOSessionProvider(() => receiver)
-    const handshakeId = await createPendingHandshake()
-    const result = await handleHandshakeRPC('handshake.accept', {
-      handshake_id: handshakeId,
-      sharing_mode: 'receive-only',
-      fromAccountId: 'acct-1',
-      key_agreement: { x25519_public_key_b64: MOCK_EXTENSION_X25519_PUBLIC_B64 },
-    }, db)
-    expect(result.success).toBe(true)
-  })
-
-  test('normal accept: empty senderX25519PublicKeyB64 still uses key_agreement (no ?? empty-string bypass to ephemeral)', async () => {
-    const receiver = receiverSession()
-    setSSOSessionProvider(() => receiver)
-    const handshakeId = await createPendingHandshake()
-    const result = await handleHandshakeRPC('handshake.accept', {
-      handshake_id: handshakeId,
-      sharing_mode: 'receive-only',
-      fromAccountId: 'acct-1',
-      senderX25519PublicKeyB64: '',
-      key_agreement: { x25519_public_key_b64: MOCK_EXTENSION_X25519_PUBLIC_B64 },
-    }, db)
-    expect(result.success).toBe(true)
+    const { getHandshakeRecord } = await import('../db')
+    expect(getHandshakeRecord(db, handshakeId)!.local_x25519_public_key_b64 ?? null).toBeNull()
   })
 })
 

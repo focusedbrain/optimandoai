@@ -1,11 +1,11 @@
 /**
  * Pure builder for `handshake:accept` IPC options — shared with preload tests.
  * Forwards an explicit allowlist only (no pass-through of arbitrary objects).
- * Internal vs normal and X25519 requirements are decided in main using the persisted
- * `record.same_principal` flag — this module does not use `device_role` as proof of internal.
+ * Internal vs normal is decided in main using the persisted `record.same_principal` flag — this
+ * module does not use `device_role` as proof of internal. Key material is never forwarded: main
+ * generates the per-handshake key sets.
  */
 
-const MAX_B64 = 8192
 const MAX_NAME = 512
 const MAX_PEER_STR = 2048
 
@@ -19,20 +19,6 @@ function trimStr(v: unknown, max: number): string {
 function optString(opts: Record<string, unknown>, key: string, max: number): string | undefined {
   const t = trimStr(opts[key], max)
   return t || undefined
-}
-
-/**
- * `key_agreement` — only the two public key fields; strips extra nested keys and non-strings.
- */
-function safeKeyAgreement(raw: unknown): { x25519_public_key_b64?: string; mlkem768_public_key_b64?: string } | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const ka = raw as Record<string, unknown>
-  const out: { x25519_public_key_b64?: string; mlkem768_public_key_b64?: string } = {}
-  const x = trimStr(ka.x25519_public_key_b64, MAX_B64)
-  const m = trimStr(ka.mlkem768_public_key_b64, MAX_B64)
-  if (x) out.x25519_public_key_b64 = x
-  if (m) out.mlkem768_public_key_b64 = m
-  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /**
@@ -62,19 +48,6 @@ export function buildHandshakeAcceptSafeOpts(contextOpts: unknown): Record<strin
 
   const pol = safePolicySelections(opts.policy_selections)
   if (pol) out.policy_selections = pol
-
-  const senderX = optString(opts, 'senderX25519PublicKeyB64', MAX_B64)
-  if (senderX) out.senderX25519PublicKeyB64 = senderX
-  const senderSnake = optString(opts, 'sender_x25519_public_key_b64', MAX_B64)
-  if (senderSnake) out.sender_x25519_public_key_b64 = senderSnake
-
-  const ka = safeKeyAgreement(opts.key_agreement)
-  if (ka) out.key_agreement = ka
-
-  const mlkPub = optString(opts, 'senderMlkem768PublicKeyB64', MAX_B64)
-  if (mlkPub) out.senderMlkem768PublicKeyB64 = mlkPub
-  const mlkSec = optString(opts, 'senderMlkem768SecretKeyB64', MAX_B64)
-  if (mlkSec) out.senderMlkem768SecretKeyB64 = mlkSec
 
   const deviceName = optString(opts, 'device_name', MAX_NAME)
   if (deviceName) out.device_name = deviceName

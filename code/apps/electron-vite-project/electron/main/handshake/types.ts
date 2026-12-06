@@ -467,16 +467,6 @@ export interface HandshakeRecord {
 /** @see sandboxTopologyKind.ts */
 export type SandboxPairingKind = 'local_inner_vm' | 'remote_dedicated';
 
-/** Material returned from `ensureKeyAgreementKeys` / persisted on `handshakes` for qBEAP. */
-export interface BeapKeyAgreementMaterial {
-  sender_x25519_public_key_b64: string
-  sender_mlkem768_public_key_b64: string
-  /** Present when keys were generated in main; null if caller supplied X25519 public only. */
-  sender_x25519_private_key_b64: string | null
-  /** Present when ML-KEM keypair was generated in main; null for hybrid decrypt if only peer-provided ML-KEM public. */
-  sender_mlkem768_secret_key_b64: string | null
-}
-
 // ── Context Block (persisted) ──
 
 export interface ContextBlock {

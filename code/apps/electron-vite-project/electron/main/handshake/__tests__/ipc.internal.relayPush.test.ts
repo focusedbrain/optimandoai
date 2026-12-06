@@ -45,14 +45,6 @@ vi.mock('../../orchestrator/orchestratorModeStore', () => ({
   getInstanceId: vi.fn(() => INSTANCE_ID),
 }))
 
-vi.mock('../../device-keys/deviceKeyStore', () => ({
-  getDeviceX25519PublicKey: vi.fn(async () => 'dGVzdC14MjU1MTktcHViLWtleS1iNjQ='),
-  getDeviceX25519KeyPair: vi.fn(),
-  DeviceKeyNotFoundError: class extends Error {
-    code = 'DEVICE_KEY_NOT_FOUND'
-  },
-}))
-
 vi.mock('../../p2p/relaySync', () => ({
   registerHandshakeWithRelay: (...args: unknown[]) => registerHandshakeMock(...args),
 }))

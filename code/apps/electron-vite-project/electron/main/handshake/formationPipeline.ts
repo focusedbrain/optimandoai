@@ -44,7 +44,7 @@ import type { HandshakeCapsuleWire } from './capsuleBuilder'
 
 /** The initiator's own initiate as signed: builder fields plus the v4 view (capsule_hash = core hash). */
 export type SignedInitiateView = HandshakeCapsuleWire & { readonly capsule_hash: string }
-import type { SSOSession, HandshakeRecord, BeapKeyAgreementMaterial } from './types'
+import type { SSOSession, HandshakeRecord } from './types'
 import type { ContextBlockForCommitment } from './contextCommitment'
 import { HandshakeState as HS, INPUT_LIMITS, buildDefaultReceiverPolicy } from './types'
 import { classifyHandshakeTier } from './tierClassification'
@@ -468,7 +468,6 @@ export function formInitiatorRelationship(
   },
   policySelections?: { ai_processing_mode?: AiProcessingMode } | { cloud_ai?: boolean; internal_ai?: boolean },
   blockPolicyMap?: Map<string, { ai_processing_mode?: AiProcessingMode } | { cloud_ai?: boolean; internal_ai?: boolean }>,
-  beapKeys?: BeapKeyAgreementMaterial | null,
 ): FormInitiatorResult {
   try {
     if (wireDeclaresSamePrincipal(capsule)) {
@@ -560,14 +559,6 @@ export function formInitiatorRelationship(
       local_public_key: null,
       local_private_key: null,
       receiver_email: capsule.receiver_email ?? null,
-      ...(beapKeys
-        ? {
-            local_x25519_private_key_b64: beapKeys.sender_x25519_private_key_b64,
-            local_x25519_public_key_b64: beapKeys.sender_x25519_public_key_b64,
-            local_mlkem768_secret_key_b64: beapKeys.sender_mlkem768_secret_key_b64,
-            local_mlkem768_public_key_b64: beapKeys.sender_mlkem768_public_key_b64,
-          }
-        : {}),
       ...(capsule.sender_device_id?.trim()
         ? { initiator_coordination_device_id: capsule.sender_device_id.trim() }
         : {}),

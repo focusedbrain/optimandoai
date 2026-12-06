@@ -3748,7 +3748,7 @@ app.whenReady().then(async () => {
       }
     })
 
-    ipcMain.handle('handshake:accept', async (_e, id: string, sharingMode: string, fromAccountId: string, contextOpts?: { context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean; ai_processing_mode?: string }; senderX25519PublicKeyB64?: string; sender_x25519_public_key_b64?: string; key_agreement?: { x25519_public_key_b64?: string; mlkem768_public_key_b64?: string }; senderMlkem768PublicKeyB64?: string; senderMlkem768SecretKeyB64?: string; device_name?: string; device_role?: 'host' | 'sandbox'; local_pairing_code_typed?: string; internal_peer_device_id?: string; internal_peer_device_role?: string; internal_peer_computer_name?: string; internal_peer_pairing_code?: string; expected_preview_hash?: string }) => {
+    ipcMain.handle('handshake:accept', async (_e, id: string, sharingMode: string, fromAccountId: string, contextOpts?: { context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean; ai_processing_mode?: string }; device_name?: string; device_role?: 'host' | 'sandbox'; local_pairing_code_typed?: string; internal_peer_device_id?: string; internal_peer_device_role?: string; internal_peer_computer_name?: string; internal_peer_pairing_code?: string; expected_preview_hash?: string }) => {
       try {
         const db = await getHandshakeDb()
         if (!db) return { success: false, error: 'No active session. Please log in first.' }
@@ -3777,79 +3777,13 @@ app.whenReady().then(async () => {
         if (desktopAcceptPreviewPinError(acceptTarget, contextOpts?.expected_preview_hash)) {
           return { success: false, reason: 'PREVIEW_HASH_REQUIRED', error: PREVIEW_HASH_REQUIRED_COPY }
         }
-        // Before (split contract): isInternalAccept = contextOpts?.device_role === 'host' || 'sandbox'
-        //   — could misclassify when device_role is missing/filtered.
-        // After: same source of truth as handleHandshakeRPC handshake.accept (record.same_principal).
-        // contextOpts.device_role remains for internal pairing/UX; it is not the X25519 guard signal.
-        const isInternalAccept = acceptTarget.samePrincipal
+        // Keys are generated in main (per-handshake key sets); the caller sends none.
         const co = contextOpts
-        const trimmedSenderX25519 =
-          (typeof co?.senderX25519PublicKeyB64 === 'string' ? co.senderX25519PublicKeyB64.trim() : '') ||
-          (typeof co?.sender_x25519_public_key_b64 === 'string' ? co.sender_x25519_public_key_b64.trim() : '') ||
-          (typeof co?.key_agreement?.x25519_public_key_b64 === 'string'
-            ? co.key_agreement.x25519_public_key_b64.trim()
-            : '')
-        // Normal (non-internal) accept: require acceptor X25519 on the wire. Internal: allow omit —
-        // ipc ensureKeyAgreementKeys uses orchestrator device key when strict internal.
-        if (!isInternalAccept && !trimmedSenderX25519) {
-          try {
-            const { logNormalAcceptX25519BindingFailure } = await import('./main/handshake/ipc')
-            logNormalAcceptX25519BindingFailure({
-              handshake_id: id,
-              local_role: acceptTarget.localRole,
-              same_principal: acceptTarget.samePrincipal,
-              params: {
-                senderX25519PublicKeyB64: co?.senderX25519PublicKeyB64,
-                key_agreement: co?.key_agreement,
-              },
-              ingress: 'ipcMain.handle.handshake:accept',
-            })
-          } catch {
-            /* diagnostic only */
-          }
-          const msg =
-            'ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED: Normal handshake accept requires the acceptor device X25519 public key ' +
-            '(`senderX25519PublicKeyB64`, `sender_x25519_public_key_b64`, or `key_agreement.x25519_public_key_b64`). ' +
-            'If it is omitted, Electron would generate an ephemeral X25519 key here, which breaks key continuity with the acceptor device and qBEAP decryption.'
-          return {
-            type: 'handshake-accept-result',
-            success: false,
-            error: msg,
-            code: 'ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED',
-            handshake_id: id,
-            email_sent: false,
-            email_error: undefined,
-            local_result: { success: false, error: msg },
-            context_sync_status: 'skipped',
-            electronGeneratedMlkemSecret: null,
-            message: undefined,
-          }
-        }
         const params: Record<string, unknown> = { handshake_id: id, sharing_mode: sharingMode, fromAccountId }
         if (contextOpts?.context_blocks?.length) params.context_blocks = contextOpts.context_blocks
         if (contextOpts?.profile_ids?.length) params.profile_ids = contextOpts.profile_ids
         if (contextOpts?.profile_items?.length) params.profile_items = contextOpts.profile_items
         if (contextOpts?.policy_selections) params.policy_selections = contextOpts.policy_selections
-        if (trimmedSenderX25519) params.senderX25519PublicKeyB64 = trimmedSenderX25519
-        if (co?.key_agreement && typeof co.key_agreement === 'object' && !Array.isArray(co.key_agreement)) {
-          const kag = co.key_agreement as { x25519_public_key_b64?: string; mlkem768_public_key_b64?: string }
-          const safeKa: { x25519_public_key_b64?: string; mlkem768_public_key_b64?: string } = {}
-          if (typeof kag.x25519_public_key_b64 === 'string' && kag.x25519_public_key_b64.trim()) {
-            safeKa.x25519_public_key_b64 = kag.x25519_public_key_b64.trim()
-          }
-          if (typeof kag.mlkem768_public_key_b64 === 'string' && kag.mlkem768_public_key_b64.trim()) {
-            safeKa.mlkem768_public_key_b64 = kag.mlkem768_public_key_b64.trim()
-          }
-          if (Object.keys(safeKa).length > 0) params.key_agreement = safeKa
-        }
-        const mlkemFromTop = typeof co?.senderMlkem768PublicKeyB64 === 'string' ? co.senderMlkem768PublicKeyB64.trim() : ''
-        const mlkemFromNested =
-          typeof co?.key_agreement?.mlkem768_public_key_b64 === 'string'
-            ? co.key_agreement.mlkem768_public_key_b64.trim()
-            : ''
-        if (mlkemFromTop) params.senderMlkem768PublicKeyB64 = mlkemFromTop
-        else if (mlkemFromNested) params.senderMlkem768PublicKeyB64 = mlkemFromNested
-        if (contextOpts?.senderMlkem768SecretKeyB64) params.senderMlkem768SecretKeyB64 = contextOpts.senderMlkem768SecretKeyB64
         if (contextOpts?.device_name !== undefined) params.device_name = contextOpts.device_name
         if (contextOpts?.device_role !== undefined) params.device_role = contextOpts.device_role
         for (const peerKey of [

@@ -28,7 +28,6 @@ import {
   productRoutePreviewPinRefusal,
 } from '../desktopAcceptTarget'
 import { installInMemoryConnectOffers, uninstallInMemoryConnectOffers, submitCapsuleThroughConsentGate } from './connectOfferConsentTestKit'
-import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import type { SSOSession } from '../types'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -135,7 +134,6 @@ describe('desktop accept of a staged Connect offer (HC5)', () => {
         handshake_id: handshakeId,
         sharing_mode: 'reciprocal',
         fromAccountId: '',
-        senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
         expected_preview_hash: row.connect_offer_preview.preview_hash,
       },
       db,
@@ -153,7 +151,6 @@ describe('desktop accept of a staged Connect offer (HC5)', () => {
         handshake_id: handshakeId,
         sharing_mode: 'reciprocal',
         fromAccountId: '',
-        senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64,
         expected_preview_hash: '0'.repeat(64),
       },
       db,
