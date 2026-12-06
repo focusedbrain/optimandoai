@@ -1,0 +1,21 @@
+{
+ "note": "Sealed by ops/mail-edge/container/lib/wr_kem.py (pyca/cryptography 51.0.1) to the recipient of wr-kem-v1.json; opened by kem.test.ts.",
+ "context": "WR-KEM/1 interop|python-to-typescript",
+ "label": "item",
+ "plaintext_utf8": "sealed by wr_kem.py ü",
+ "sealed": {
+  "header": {
+   "v": 1,
+   "type": "wr.test.sealed",
+   "id": "py-1",
+   "kem": {
+    "suite": "WR-KEM-X25519-MLKEM768-HKDFSHA256-AES256GCM-v1",
+    "rkid": "kBX1Uu5_-SjuLEqNz98Mrw",
+    "epk": "OtCfPqFZuD98KkOOcjvTxBKQf369gdHWS60irgWTMhc",
+    "ct": "2rruCj3biuTBW6Tc7sbqE4QjlXfFborofJKU9e229MX7gV6sRXY9neLOx09fLMlh8Pxn3xQLFuRyi-U5dbAJfd5XcfXCp4KNixJzMCOi-VupFugIexTq1v49CdIKXAI9Hqh6JWDJenHvKS0Lo4FfKeDtXn9V2SlLf-LGJj_IAGQy47L3n_Xq5KAIkzP3vYNulDN71sGithzQZFDkNn_3uS8ClWnlCcYXshP-RZdDU0Am9Kuvo3zHRNv6av9cGWPD6BfjNnaeCu_Hl4aZUuhHmE4PJMH2xNp3fzhYMhIZRtS_mo9UF7Pzc4Tzm99gn86uLTx1cjmTv5nysHWHhmuLqq84oPujLUu_e1NvKPvusrVVjbfcYc5AuKhxeIapfmAxGQrZJDEwB1fU_e5sTviOO4oDf5rg0rBPvHjdK-Xad-QoMsZvnkePBP55M76RH4bujZC7qzJjSeXiGrf2gf5LNh9QTw-p56uQQ3QgLOgpqFRQNpjRchrqLJ7pw-qd11CvTeDpuQkCzRxjxO6PDEMZi5Z7La0OtX4CiJdY1ik_QHhuLsxrrkvyu-BiV6NBt0CVp07zE1tHPL2lmFBzrB_Jw3WTP0_mqvzTQkSmCd5nAVRAfS1WKmTBQgXI9OFpm6apITOX7iX_ZmKWf71HPaVUYD7CEdeGf-9PaHXJ_aG1Ptul2yVZJrD9rv4bSfbKsQcrax7PLeCz0v50SxeciHjMBny15uRH5cgjIbsT6QZjBayYsjAjqMTkmnaIBjTgiNh23Mn7E480l8GQCTMfM5XO8A6kw_URG-gYjlA2RSIn80HPiJsCg4OASviCvAra_WJ-DrOB8NMkj4TNG-3bSR4TQ81-lkTiWbUrLnr7m535lq0lByL2IF8pqk5oPgpzqX1xmklAfP_g4lDODnpvYUGGmoniKf-K62vLeu6Wkkp6iLmEhDc95qfG811TYzAmBMc_mD5CHDzGHq2YSMt378C-qKSlXPoj7VKKE-5ea-MZEpFvl8NBegacK7nQDxbEOdLrrUpf-LijA2sGn13umtkyWxqYs_0ZP3bnRNIGitg8K_b75EGpdB_juHgg9M9mFXrB6ET4ZOClmJxkuzkdMxrnqJ7u_sVG6VjCDLH3vU7u4pK2SP5xtDB62ECBiQE0SfftfXbQp6EZYst88nItYzU8iMLnZXpac_uSoi6aI6m4_aZ-fgGel_p2uNsiuHGjAs9fAUgg1LT5_NTR9Hsu5GgUKNWPpif5729O5dJDv0wXpqSP1HqxtADVuCTr45FWTqgS9ugx89shFWWnJ6vr8mH4M_Z8UGmOK0ndzOowezyBFcl00rEyCTOniPLs8oYUNYu-zeoCkaCnAJ74ZvPsC2BKrjOrzyNDWiySqpddHaR4L8rwXP56S9KFAAPXYbreGmsKhFK8AekIh3CV0of9otBYRPgRxOq1833xBDLQ3hYOzkk"
+   }
+  },
+  "nonce": "L51bmvm2v7cjVuxA",
+  "ct": "NxfWaRBToIXSJ6c2seS_yqGFzV1tXO6VLrWm4mhqbQxqp8z6e4s"
+ }
+}
