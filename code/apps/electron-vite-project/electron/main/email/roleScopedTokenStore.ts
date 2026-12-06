@@ -15,10 +15,8 @@
  *
  * Invariants:
  *   - INV-2 (tokens never cross the handshake): these records are NODE-LOCAL. They
- *     must NEVER be serialized into a `critical_job_*` payload. The wire-level
- *     assertion in `critical-jobs/remote/serialize.ts` rejects any token-shaped
- *     field on the wire as a defense in depth; this store is the legitimate, local
- *     home for the bytes.
+ *     must NEVER be serialized into a job payload sent to another node; this store
+ *     is the legitimate, local home for the bytes.
  *   - INV-5 (no plaintext credentials in logs): only role/account/expiry metadata
  *     is ever logged — never `accessToken` / `refreshToken`.
  *   - Independent revocation: {@link deleteRoleScopedTokens} removes ONE role's file

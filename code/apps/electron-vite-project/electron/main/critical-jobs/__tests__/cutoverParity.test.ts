@@ -34,7 +34,6 @@ import {
 } from '../liveValidationCutover'
 import { CriticalJobDispatcher } from '../dispatcher'
 import { InProcessExecutor } from '../executors/inProcessExecutor'
-import { RemoteHandshakeExecutor } from '../executors/remoteHandshakeExecutor'
 import type { ResolutionTable } from '../resolution'
 
 /**
@@ -166,7 +165,7 @@ describe('B.5 fail-closed — no transitional rule → E_NO_EXECUTOR, no in-proc
     const inProcess = new InProcessExecutor('workstation')
     const runSpy = vi.spyOn(inProcess, 'run')
     const dispatcher = new CriticalJobDispatcher(
-      { 'in-process': inProcess, 'remote-handshake': new RemoteHandshakeExecutor() },
+      { 'in-process': inProcess },
       NO_TRANSITIONAL_TABLE,
       { role: 'workstation', tier: 'free', topology: { linked: [] } },
     )

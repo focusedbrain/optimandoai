@@ -15,7 +15,6 @@ import type { JobSpec, SandboxHypervisorProvider } from '../../depackaging-micro
 import { CriticalJobDispatcher, type ExecutorRegistry } from '../dispatcher'
 import { InProcessExecutor } from '../executors/inProcessExecutor'
 import { MicroVMExecutor } from '../executors/microVmExecutor'
-import { RemoteHandshakeExecutor } from '../executors/remoteHandshakeExecutor'
 import { DEFAULT_RESOLUTION_TABLE } from '../resolution'
 import type { ResolutionContext } from '../resolution'
 import type { CriticalJobExecutor } from '../executor'
@@ -51,7 +50,6 @@ function registry(role: Role, provider: SandboxHypervisorProvider): ExecutorRegi
   return {
     'in-process': new InProcessExecutor(role),
     microvm: new MicroVMExecutor(provider),
-    'remote-handshake': new RemoteHandshakeExecutor(),
   }
 }
 

@@ -15,7 +15,7 @@
  *     the owner it does NOTHING (the host's own gate in `syncOrchestrator` keeps
  *     the host from read-polling). (single source of truth: `resolveIngestionOwnership`)
  *   - INV-2: the read token is used LOCALLY only; it is never serialized onto the
- *     handshake wire (the wire-assertion in `remote/serialize.ts` is the backstop).
+ *     handshake wire.
  *   - INV-3 (fail closed, NEVER silent fallback to host parsing): if the read
  *     consent is missing, the sandbox is offline, or the provider errors, this
  *     poll HELDs with a typed status — it does NOT, and CANNOT, hand the work

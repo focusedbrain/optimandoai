@@ -4,7 +4,8 @@
  * Flag-gated and NOT wired into the live email path. Steps 1–4 of the refactor:
  * seam types + JobKind generalization, InProcessExecutor (with the role gate),
  * MicroVMExecutor (thin adapter over SandboxHypervisorProvider), and the
- * dispatcher + resolution table. RemoteHandshakeExecutor is a typed stub (Build C).
+ * dispatcher + resolution table. The remote executor (plain `critical_job_*` over
+ * /beap/ingest) was deleted (D12); it is rebuilt on sealed service RPC v3 after step 11.
  */
 
 export * from './types'
@@ -19,10 +20,6 @@ export {
 } from './context'
 export { InProcessExecutor } from './executors/inProcessExecutor'
 export { MicroVMExecutor, createCrosvmMicroVmExecutor } from './executors/microVmExecutor'
-export {
-  RemoteHandshakeExecutor,
-  type RemoteHandshakeExecutorDeps,
-} from './executors/remoteHandshakeExecutor'
 export {
   validateLinkedEntry,
   validateLinkedTopology,

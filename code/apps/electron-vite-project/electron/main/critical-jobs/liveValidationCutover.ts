@@ -27,7 +27,6 @@ import { CriticalJobDispatcher } from './dispatcher'
 import { DEFAULT_RESOLUTION_TABLE } from './resolution'
 import { buildResolutionContext } from './context'
 import { InProcessExecutor } from './executors/inProcessExecutor'
-import { RemoteHandshakeExecutor } from './executors/remoteHandshakeExecutor'
 import type { CriticalJobErrorCode } from './types'
 
 /**
@@ -44,12 +43,11 @@ export type ValidationDispatchOutcome<T> =
 
 function buildDispatcher(): CriticalJobDispatcher {
   const ctx = buildResolutionContext()
-  // Build C: the remote executor is topology-aware. Absent linked topology it is
-  // unavailable (workstation rows fail closed → E_NO_EXECUTOR, exactly Build A).
+  // No remote executor (D12: the plain critical_job_* path was deleted; it returns on
+  // sealed service RPC v3). Workstation `remote-handshake` rows fail closed → E_NO_EXECUTOR.
   return new CriticalJobDispatcher(
     {
       'in-process': new InProcessExecutor(ctx.role),
-      'remote-handshake': new RemoteHandshakeExecutor({ topology: ctx.topology.linked }),
     },
     DEFAULT_RESOLUTION_TABLE,
     ctx,

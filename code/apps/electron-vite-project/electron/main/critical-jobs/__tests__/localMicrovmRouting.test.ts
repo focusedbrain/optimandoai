@@ -19,7 +19,6 @@ import {
 import { CriticalJobDispatcher, type ExecutorRegistry } from '../dispatcher'
 import { InProcessExecutor } from '../executors/inProcessExecutor'
 import { MicroVMExecutor } from '../executors/microVmExecutor'
-import { RemoteHandshakeExecutor } from '../executors/remoteHandshakeExecutor'
 import {
   runDepackagingJob,
   type JobResult,
@@ -56,7 +55,6 @@ function registry(role: Role, provider: SandboxHypervisorProvider): ExecutorRegi
   return {
     'in-process': new InProcessExecutor(role),
     microvm: new MicroVMExecutor(provider),
-    'remote-handshake': new RemoteHandshakeExecutor(),
   }
 }
 
@@ -219,8 +217,8 @@ describe('CriticalJobDispatcher — Linux native routing', () => {
     // localMicrovmAvailable substitutes remote-handshake → microvm. With a
     // linked sandbox the table still resolves to remote-handshake first, and
     // the substitution fires. BUT: the linked sandbox path takes precedence at
-    // the executor level — the RemoteHandshakeExecutor checks its topology for
-    // a matching entry. With localMicrovmAvailable, the resolution returns
+    // the executor level (a remote executor would check its topology for a
+    // matching entry; none exists since D12). With localMicrovmAvailable, the resolution returns
     // microvm so the dispatcher uses the local microvm. If the user has BOTH
     // a linked sandbox AND local crosvm, local microvm wins at the resolution
     // level. This is correct: local microvm is higher-assurance than remote.

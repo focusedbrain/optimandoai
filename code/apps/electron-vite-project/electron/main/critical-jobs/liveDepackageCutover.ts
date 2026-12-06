@@ -25,7 +25,6 @@ import { CriticalJobDispatcher } from './dispatcher'
 import { DEFAULT_RESOLUTION_TABLE } from './resolution'
 import { buildResolutionContext } from './context'
 import { InProcessExecutor } from './executors/inProcessExecutor'
-import { RemoteHandshakeExecutor } from './executors/remoteHandshakeExecutor'
 import { createCrosvmMicroVmExecutor } from './executors/microVmExecutor'
 import type { CrosvmProviderConfig } from '../depackaging-microvm/crosvmProvider'
 import type { CriticalJobErrorCode } from './types'
@@ -99,17 +98,16 @@ function resolveCrosvmConfig(): CrosvmProviderConfig {
 function buildDispatcher(): CriticalJobDispatcher {
   const ctx = buildResolutionContext()
   // in-process (sandbox/appliance free-tier floor) + the rig-proven microVM
-  // executor (paid/appliance, or any tier under WRDESK_CRITICAL_EXEC=microvm) +
-  // the Build C topology-aware remote executor. The microVM executor's
-  // `isAvailable()` probes the host, so absent crosvm/kvm/vhost-vsock/golden the
-  // microVM rows fail closed (E_NO_EXECUTOR) — never an in-process fallback.
-  // Absent linked topology, the workstation remote rows are unavailable
-  // → E_NO_EXECUTOR (exactly Build A behavior).
+  // executor (paid/appliance, or any tier under WRDESK_CRITICAL_EXEC=microvm).
+  // The microVM executor's `isAvailable()` probes the host, so absent
+  // crosvm/kvm/vhost-vsock/golden the microVM rows fail closed (E_NO_EXECUTOR) —
+  // never an in-process fallback. There is no remote executor (D12: the plain
+  // critical_job_* path was deleted; it returns on sealed service RPC v3), so the
+  // workstation `remote-handshake` rows fail closed with E_NO_EXECUTOR.
   return new CriticalJobDispatcher(
     {
       'in-process': new InProcessExecutor(ctx.role),
       microvm: createCrosvmMicroVmExecutor(resolveCrosvmConfig()),
-      'remote-handshake': new RemoteHandshakeExecutor({ topology: ctx.topology.linked }),
     },
     DEFAULT_RESOLUTION_TABLE,
     ctx,

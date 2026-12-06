@@ -2,8 +2,8 @@
  * CriticalJobExecutor — the pluggable backend interface for the routing seam
  * (Build A, Deliverable 1).
  *
- * Three implementations exist (or are stubbed): InProcessExecutor,
- * MicroVMExecutor, and RemoteHandshakeExecutor. The dispatcher resolves a job to
+ * Two implementations exist: InProcessExecutor and MicroVMExecutor. The remote
+ * executor was deleted (D12) and returns on sealed service RPC v3. The dispatcher resolves a job to
  * an executor id by pure configuration, then calls this interface only. No seam
  * code references a concrete hypervisor (INV-4) — that lives behind
  * `SandboxHypervisorProvider` inside `MicroVMExecutor`.

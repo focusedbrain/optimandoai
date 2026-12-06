@@ -21,7 +21,6 @@ import { x25519 } from '@noble/curves/ed25519'
 import type { CrosvmProviderConfig } from '../../depackaging-microvm/crosvmProvider'
 import { createCrosvmMicroVmExecutor } from '../executors/microVmExecutor'
 import { InProcessExecutor } from '../executors/inProcessExecutor'
-import { RemoteHandshakeExecutor } from '../executors/remoteHandshakeExecutor'
 import { CriticalJobDispatcher } from '../dispatcher'
 import { DEFAULT_RESOLUTION_TABLE } from '../resolution'
 
@@ -105,7 +104,6 @@ describe.skipIf(!RIG)('Build B1 — depackage-email through dispatcher → micro
     {
       'in-process': new InProcessExecutor('sandbox'),
       microvm: createCrosvmMicroVmExecutor(cfg),
-      'remote-handshake': new RemoteHandshakeExecutor(),
     },
     DEFAULT_RESOLUTION_TABLE,
     { role: 'sandbox', tier: 'paid', topology: { linked: [] } },
@@ -185,7 +183,6 @@ describe.skipIf(!RIG)('Build B1 — depackage-email through dispatcher → micro
         {
           'in-process': new InProcessExecutor('sandbox'),
           microvm: createCrosvmMicroVmExecutor({ ...cfg, expectedBundleSha256: 'f'.repeat(64) }),
-          'remote-handshake': new RemoteHandshakeExecutor(),
         },
         DEFAULT_RESOLUTION_TABLE,
         { role: 'sandbox', tier: 'paid', topology: { linked: [] } },
@@ -230,7 +227,6 @@ describe('Build B1 — depackage-email fails closed when the microVM is unavaila
     {
       'in-process': new InProcessExecutor('sandbox'),
       microvm: createCrosvmMicroVmExecutor(deadCfg),
-      'remote-handshake': new RemoteHandshakeExecutor(),
     },
     DEFAULT_RESOLUTION_TABLE,
     { role: 'sandbox', tier: 'paid', topology: { linked: [] } },

@@ -17,7 +17,6 @@ import { x25519 } from '@noble/curves/ed25519'
 import type { CrosvmProviderConfig } from '../../depackaging-microvm/crosvmProvider'
 import { createCrosvmMicroVmExecutor } from '../executors/microVmExecutor'
 import { InProcessExecutor } from '../executors/inProcessExecutor'
-import { RemoteHandshakeExecutor } from '../executors/remoteHandshakeExecutor'
 import { CriticalJobDispatcher } from '../dispatcher'
 import { DEFAULT_RESOLUTION_TABLE } from '../resolution'
 
@@ -63,7 +62,6 @@ describe.skipIf(!RIG)('Build A — depackage through dispatcher → microVM (vso
     {
       'in-process': new InProcessExecutor('sandbox'),
       microvm: createCrosvmMicroVmExecutor(cfg),
-      'remote-handshake': new RemoteHandshakeExecutor(),
     },
     DEFAULT_RESOLUTION_TABLE,
     { role: 'sandbox', tier: 'paid', topology: { linked: [] } },
