@@ -27,6 +27,7 @@
  */
 
 import type { HandshakeCapsuleWire } from './capsuleBuilder'
+import type { HandshakeWireV4 } from '@repo/ingestion-core'
 import type { SSOSession } from './types'
 import { handleIngestionRPC } from '../ingestion/ipc'
 import type { RawInput, SourceType } from '../ingestion/types'
@@ -51,7 +52,7 @@ export interface SubmitResult {
  * @param sourceType - Defaults to 'internal' for local submissions
  */
 export async function submitCapsuleViaRpc(
-  capsule: HandshakeCapsuleWire,
+  capsule: HandshakeCapsuleWire | HandshakeWireV4,
   db: any,
   session: SSOSession,
   sourceType: SourceType = 'internal',
@@ -103,7 +104,7 @@ export async function submitCapsuleViaRpc(
  *
  * The Ingestor will detect it via MIME type and parse the JSON.
  */
-export function serializeCapsule(capsule: HandshakeCapsuleWire): string {
+export function serializeCapsule(capsule: HandshakeCapsuleWire | HandshakeWireV4): string {
   return JSON.stringify(capsule)
 }
 

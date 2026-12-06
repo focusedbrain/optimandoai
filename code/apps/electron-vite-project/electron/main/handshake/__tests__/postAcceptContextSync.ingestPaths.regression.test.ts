@@ -8,6 +8,9 @@
  * Use `process.env.TEMP` / `TMPDIR` in the Electron mock instead (same goal as
  * counterpartyKeyBinding.regression.test.ts).
  */
+import { signFirstContactV4 } from './v4TestSigner'
+import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
+import { viewFromCoreV4 } from '../coreV4'
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 
 vi.mock('electron', () => ({
@@ -98,16 +101,20 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       receiverUserId: receiver.wrdesk_user_id,
       receiverEmail: receiver.email,
     })
-    const persisted = formInitiatorRelationship(senderDb, initiate, sender, [], keypair, {
+    // Handshake v4: sign as handshake.initiate does; the row is formed from the signed view.
+    const emitted = emitHandshakeV4(senderDb, initiate)
+    const signedView = { ...initiate, ...viewFromCoreV4(emitted.wire.core, emitted.coreHash) } as typeof initiate
+    const persisted = formInitiatorRelationship(senderDb, signedView, sender, [], keypair, {
       capture_method: 'assisted_email',
       ingress_path: 'beap_invitation',
       source_reference: receiver.email,
     })
     expect(persisted.success).toBe(true)
+    commitSentV4(senderDb, emitted)
 
-    const recvRes = await submitCapsuleJson(JSON.stringify(initiate), receiverDb, receiver)
+    const recvRes = await submitCapsuleJson(JSON.stringify(emitted.wire), receiverDb, receiver)
     expect(recvRes.success).toBe(true)
-    return { initiate, keypair }
+    return { initiate, keypair, initiateCoreHash: emitted.coreHash }
   }
 
   /**
@@ -127,7 +134,7 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
   test('postAccept_coordination_ws_inbound_push_calls_tryEnqueueContextSync_and_enqueues_context_sync', async () => {
     const sender = senderSession()
     const receiver = receiverSession()
-    const { initiate } = await seedCrossPrincipalInitiate(sender, receiver)
+    const { initiate, initiateCoreHash } = await seedCrossPrincipalInitiate(sender, receiver)
 
     const { capsule: accept } = buildAcceptCapsule(receiver, {
       handshake_id: initiate.handshake_id,
@@ -137,7 +144,8 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       initiator_capsule_hash: initiate.capsule_hash,
     })
 
-    await processCoordinationInboundCapsuleForTest('coord-ws-msg-1', accept, senderDb, sender)
+    const acceptV4 = signFirstContactV4(accept, { initiateCoreHash }).wire
+    await processCoordinationInboundCapsuleForTest('coord-ws-msg-1', acceptV4, senderDb, sender)
 
     assertDurableInitialContextSyncEnqueued(senderDb, initiate.handshake_id)
   })
@@ -148,7 +156,7 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
   test('postAccept_ingestion_rpc_calls_tryEnqueueContextSync_after_initiator_inbound_accept', async () => {
     const sender = senderSession()
     const receiver = receiverSession()
-    const { initiate } = await seedCrossPrincipalInitiate(sender, receiver)
+    const { initiate, initiateCoreHash } = await seedCrossPrincipalInitiate(sender, receiver)
 
     const { capsule: accept } = buildAcceptCapsule(receiver, {
       handshake_id: initiate.handshake_id,
@@ -158,7 +166,7 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       initiator_capsule_hash: initiate.capsule_hash,
     })
 
-    const acceptRes = await submitCapsuleJson(JSON.stringify(accept), senderDb, sender)
+    const acceptRes = await submitCapsuleJson(signFirstContactV4(accept, { initiateCoreHash }).json, senderDb, sender)
 
     expect(acceptRes.success).toBe(true)
     expect(acceptRes.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACCEPTED)
@@ -173,7 +181,7 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
   test('postAccept_relay_pull_source_ingest_calls_tryEnqueueContextSync_after_inbound_accept', async () => {
     const sender = senderSession()
     const receiver = receiverSession()
-    const { initiate } = await seedCrossPrincipalInitiate(sender, receiver)
+    const { initiate, initiateCoreHash } = await seedCrossPrincipalInitiate(sender, receiver)
 
     const { capsule: accept } = buildAcceptCapsule(receiver, {
       handshake_id: initiate.handshake_id,
@@ -183,7 +191,7 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       initiator_capsule_hash: initiate.capsule_hash,
     })
 
-    const acceptRes = await submitCapsuleJson(JSON.stringify(accept), senderDb, sender, 'relay_pull')
+    const acceptRes = await submitCapsuleJson(signFirstContactV4(accept, { initiateCoreHash }).json, senderDb, sender, 'relay_pull')
 
     expect(acceptRes.success).toBe(true)
     assertDurableInitialContextSyncEnqueued(senderDb, initiate.handshake_id)

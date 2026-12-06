@@ -7,6 +7,7 @@
  * preview the dialog showed: the pending list carries the preview and its
  * hash, the accept returns the hash, consent refuses any other preview.
  */
+import { signFirstContactV4 } from './v4TestSigner'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -46,7 +47,7 @@ function initiateJson(): { handshakeId: string; json: string } {
     receiverUserId: receiver.wrdesk_user_id,
     receiverEmail: receiver.email,
   })
-  return { handshakeId: capsule.handshake_id, json: JSON.stringify(capsule) }
+  return { handshakeId: capsule.handshake_id, json: signFirstContactV4(capsule).json }
 }
 
 describe('desktop accept of a staged Connect offer (HC5)', () => {

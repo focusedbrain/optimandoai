@@ -10,6 +10,7 @@ import {
   updateHandshakeRecord,
 } from './db'
 import { buildRefreshCapsule } from './capsuleBuilder'
+import { commitSentV4, emitHandshakeV4 } from './outboundV4'
 import { enqueueOutboundCapsule, logProcessOutboundQueueFailure, processOutboundQueue } from './outboundQueue'
 import { internalRelayCapsuleWireOptsFromRecord } from './internalCoordinationWire'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
@@ -106,9 +107,12 @@ export function runActiveHandshakeLocalP2pTokenBackfill(
         target = getEffectiveRelayEndpoint(p2pCfg, null) ?? ''
       }
       if (!target) continue
-      const enq = enqueueOutboundCapsule(db, hid, target, capsule)
+      const v4 = emitHandshakeV4(db, capsule)
+      const enq = enqueueOutboundCapsule(db, hid, target, v4.wire)
       if (!enq.enqueued) {
         console.warn('[HANDSHAKE_TOKEN_BACKFILL] enqueue_skipped', hid, enq.message ?? enq.invariant)
+      } else {
+        commitSentV4(db, v4)
       }
     } catch (e: any) {
       console.warn('[HANDSHAKE_TOKEN_BACKFILL] enqueue_failed', hid, e?.message ?? e)

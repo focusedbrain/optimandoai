@@ -304,6 +304,8 @@ export interface HandshakeBuildForDownloadResponse {
   success: boolean
   handshake_id: string
   capsule_json: string
+  /** handshake_<recipient>_<first 8 hex of the core hash>.beap (handshake v4: the wire has no capsule_hash). */
+  suggested_filename?: string | null
   error?: string
   /**
    * Kept for diagnostic logging. Secret is persisted in the Electron DB (local_mlkem768_secret_key_b64)

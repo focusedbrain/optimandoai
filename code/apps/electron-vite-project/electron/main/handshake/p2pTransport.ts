@@ -10,6 +10,7 @@
 /** Direct source import: Vitest + `@repo/ingestion-core` index alias can yield incomplete exports for this module. */
 import { isCoordinationRelayNativeBeap } from '../../../../../packages/ingestion-core/src/beapDetection.ts'
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '../../../../../packages/ingestion-core/src/sealedServiceRpcConstants.ts'
+import { handshakeRoutingView, isHandshakeV4Wire } from '../../../../../packages/ingestion-core/src/handshakeV4.ts'
 import { getCanonicalRelayDeviceId, logDeviceIdBinding } from '../p2p/relayDeviceBinding'
 import { normalizeCoordinationUrlForLocalDial } from '../p2p/coordinationUrlLocalDial'
 import { decodeJwtSubForLogs } from '../p2p/relayIdentity'
@@ -314,6 +315,8 @@ export function detectBodyLooksDoubleEncoded(bodyUtf8: string): boolean {
  * (JSON `capsule_type: null` breaks relay message-package detection — key exists but type is not a string).
  */
 export function buildCoordinationCapsulePostBody(capsule: object, queueHandshakeId: string): object {
+  // A signed v4 wire is posted exactly as signed; its routing fields are inside the core.
+  if (isHandshakeV4Wire(capsule)) return capsule
   const id = queueHandshakeId?.trim()
   const o = { ...(capsule as Record<string, unknown>) }
   if (id) o.handshake_id = id
@@ -585,14 +588,15 @@ export async function sendCapsuleViaCoordination(
   } catch {
     /* Vitest / non-Electron: orchestrator store may be unavailable */
   }
-  if (senderDeviceId) {
+  const signedV4 = isHandshakeV4Wire(payload)
+  if (senderDeviceId && !signedV4) {
     payload.sender_device_id = senderDeviceId
     logDeviceIdBinding('outbound_sender_device_id', { outbound_sender_device_id: senderDeviceId })
   }
 
   if (db) {
-    applyContextSyncInternalRoutingFromRecord(db, queueHandshakeId, payload)
-    const v = validateCoordinationInternalPayloadBeforePost(db, queueHandshakeId, payload)
+    if (!signedV4) applyContextSyncInternalRoutingFromRecord(db, queueHandshakeId, payload)
+    const v = validateCoordinationInternalPayloadBeforePost(db, queueHandshakeId, handshakeRoutingView(payload) ?? payload)
     if (!v.ok) {
       const errJson = formatLocalInternalRelayValidationJson({
         phase: 'coordination_pre_http',

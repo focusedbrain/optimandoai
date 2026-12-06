@@ -56,6 +56,7 @@ import {
   submitCapsuleThroughConsentGate,
 } from './connectOfferConsentTestKit'
 import { afterEach } from 'vitest'
+import { signFirstContactV4 } from './v4TestSigner'
 
 // Phase 4: inbound initiates stage a Connect offer; the kit consents and
 // re-runs the pipeline so post-formation assertions still exercise real rows.
@@ -145,7 +146,7 @@ describe('Hardening Verification — Fix 1: capsule_hash', () => {
     const alice = aliceSession()
     const bob = bobSession()
     const initCapsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    await submitCapsule(JSON.stringify(initCapsule), bobDb, bob)
+    await submitCapsule(signFirstContactV4(initCapsule).json, bobDb, bob)
     setSSOSessionProvider(() => bob)
     await handleHandshakeRPC('handshake.accept', {
       handshake_id: initCapsule.handshake_id,
@@ -692,7 +693,7 @@ describe('Hardening Verification — Fix 3: Context-sync enforcement', () => {
     const alice = aliceSession()
     const bob = bobSession()
     const { capsule: initCapsule, keypair: aliceKeypair } = buildInitiateCapsuleWithKeypair(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    await submitCapsule(JSON.stringify(initCapsule), bobDb, bob)
+    await submitCapsule(signFirstContactV4(initCapsule).json, bobDb, bob)
     setSSOSessionProvider(() => bob)
     await handleHandshakeRPC('handshake.accept', {
       handshake_id: initCapsule.handshake_id,
@@ -728,7 +729,7 @@ describe('Hardening Verification — Fix 3: Context-sync enforcement', () => {
     const alice = aliceSession()
     const bob = bobSession()
     const { capsule: initCapsule, keypair: aliceKeypair } = buildInitiateCapsuleWithKeypair(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    await submitCapsule(JSON.stringify(initCapsule), bobDb, bob)
+    await submitCapsule(signFirstContactV4(initCapsule).json, bobDb, bob)
     setSSOSessionProvider(() => bob)
     await handleHandshakeRPC('handshake.accept', {
       handshake_id: initCapsule.handshake_id,

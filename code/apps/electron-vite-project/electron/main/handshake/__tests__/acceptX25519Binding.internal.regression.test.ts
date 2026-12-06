@@ -14,7 +14,14 @@ import { handleHandshakeRPC, setSSOSessionProvider, _resetSSOSessionProvider } f
 import { buildTestSession } from '../sessionFactory'
 import { createHandshakeTestDb } from './handshakeTestDb'
 import { migrateIngestionTables } from '../../ingestion/persistenceDb'
-import { insertHandshakeRecord } from '../db'
+import { insertHandshakeRecord as insertRecordRaw } from '../db'
+import { setHandshakeV4Local } from '../peerKeyPins'
+
+/** Handshake v4: a pending offer on this side always carries the signed initiate's hash (consent records it). */
+function insertHandshakeRecord(db: any, rec: HandshakeRecord): void {
+  insertRecordRaw(db, rec)
+  setHandshakeV4Local(db, rec.handshake_id, { initiate_core_hash: 'a'.repeat(64) })
+}
 import { HandshakeState } from '../types'
 import type { HandshakeRecord } from '../types'
 import type { TierDecision } from '../types'

@@ -496,9 +496,9 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
       const anchor = document.createElement('a')
       anchor.href = url
       const localpart = recipientEmail.trim().split('@')[0]?.toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'unknown'
-      const capsuleData = result.capsule_json ? JSON.parse(result.capsule_json) : null
-      const shortHash = capsuleData?.capsule_hash?.slice(0, 8) || result.handshake_id?.slice(3, 11) || 'capsule'
-      anchor.download = `handshake_${localpart}_${shortHash}.beap`
+      // Handshake v4: the file is the signed wire (no capsule_hash field); the host names it by the core hash.
+      const shortHash = result.handshake_id?.slice(3, 11) || 'capsule'
+      anchor.download = result.suggested_filename || `handshake_${localpart}_${shortHash}.beap`
       document.body.appendChild(anchor)
       anchor.click()
       document.body.removeChild(anchor)

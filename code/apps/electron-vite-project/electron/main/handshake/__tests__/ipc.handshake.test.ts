@@ -5,6 +5,8 @@
  * IPC methods work correctly with mocked email transport and local pipeline.
  */
 
+import { signFirstContactV4 } from './v4TestSigner'
+import { createHandshakeHybridKeys } from '../hybridKeyStore'
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   handleHandshakeRPC,
@@ -221,7 +223,7 @@ describe('Handshake IPC — handshake.accept', () => {
     await handleIngestionRPC(
       'ingestion.ingest',
       {
-        rawInput: { body: JSON.stringify(capsule), mime_type: 'application/vnd.beap+json' },
+        rawInput: { body: signFirstContactV4(capsule).json, mime_type: 'application/vnd.beap+json' },
         sourceType: 'internal',
         transportMeta: { channel_id: 'test' },
       },
@@ -431,7 +433,9 @@ describe('Handshake IPC — handshake.refresh', () => {
     // For this unit test we bypass by directly setting ACTIVE so handshake.refresh can run.
     const record = getHandshakeRecord(db, initiate.handshake_id)
     if (record && record.state === HandshakeState.ACCEPTED) {
-      updateHandshakeRecord(db, { ...record, state: HandshakeState.ACTIVE, last_seq_received: 1 })
+      // v4 emission chains from this side's last sent core; seed one for the bypassed record.
+      updateHandshakeRecord(db, { ...record, state: HandshakeState.ACTIVE, last_seq_received: 1, last_capsule_hash_sent: 'c'.repeat(64) })
+      createHandshakeHybridKeys(db, initiate.handshake_id)
     }
 
     return initiate.handshake_id

@@ -15,6 +15,7 @@ import type { ContextBlockInput } from './types'
 import { getHandshakeRecord, updateHandshakeContextSyncPending, updateHandshakeContextSyncEnqueued } from './db'
 import { getContextStoreByHandshake } from './db'
 import { buildContextSyncCapsuleWithContent } from './capsuleBuilder'
+import { commitSentV4, emitHandshakeV4 } from './outboundV4'
 import { enqueueOutboundCapsule, processOutboundQueue, logProcessOutboundQueueFailure } from './outboundQueue'
 import { formatLocalInternalRelayValidationJson } from './internalRelayOutboundGuards'
 import { persistContextBlocks } from './contextBlocks'
@@ -226,15 +227,10 @@ export function tryEnqueueContextSync(
       ...(record.local_p2p_auth_token?.trim() ? { p2p_auth_token: record.local_p2p_auth_token.trim() } : {}),
       ...(internalRelayWire ?? {}),
     })
-    const cap = contextSyncCapsule as unknown as Record<string, unknown>
-    const sentSeq =
-      typeof cap.seq === 'number' && Number.isFinite(cap.seq)
-        ? cap.seq
-        : Math.floor(Number(cap.seq))
-    const sentHash =
-      typeof cap.capsule_hash === 'string' && cap.capsule_hash.trim().length > 0
-        ? cap.capsule_hash.trim()
-        : ''
+    // Handshake v4: signed wire on this side's chain (seq = last_seq_sent + 1, prev = last sent core).
+    const v4Sync = emitHandshakeV4(db, contextSyncCapsule)
+    const sentSeq = v4Sync.seq
+    const sentHash = v4Sync.coreHash
     if (!Number.isFinite(sentSeq) || sentSeq < 1 || !sentHash) {
       console.error('[ContextSync] Built context_sync missing seq (>=1) or capsule_hash — not enqueuing', handshakeId, {
         sentSeq,
@@ -245,13 +241,13 @@ export function tryEnqueueContextSync(
     console.log('[ContextSync] Building capsule:', {
       handshake_id: handshakeId,
       seq: sentSeq,
-      prev_hash: cap?.prev_hash,
+      prev_core_hash: v4Sync.wire.core.prev_core_hash,
       lastCapsuleHash: opts.lastCapsuleHash,
       lastSeqReceived: lastSeq,
       blockCount: contextBlocks.length,
       targetEndpoint,
     })
-    const enq = enqueueOutboundCapsule(db, handshakeId, targetEndpoint, contextSyncCapsule)
+    const enq = enqueueOutboundCapsule(db, handshakeId, targetEndpoint, v4Sync.wire)
     if (!enq.enqueued) {
       const reason = formatLocalInternalRelayValidationJson({
         phase: 'enqueue_guard',
@@ -265,6 +261,7 @@ export function tryEnqueueContextSync(
     console.log('[HANDSHAKE-DEBUG] context_sync enqueued', handshakeId)
     // Durable local proof: outbound queue + persisted seq/hash (enforced by buildContextSyncRecord).
     updateHandshakeContextSyncEnqueued(db, handshakeId, sentSeq, sentHash)
+    commitSentV4(db, v4Sync)
     console.log('[ContextSync] Enqueued successfully for handshake:', handshakeId, 'seq=', sentSeq)
     return { success: true }
   } catch (err: any) {

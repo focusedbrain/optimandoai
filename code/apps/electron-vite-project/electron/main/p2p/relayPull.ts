@@ -21,6 +21,7 @@ import {
 import { enqueueOutboundCapsule } from '../handshake/outboundQueue'
 import { getContextStoreByHandshake } from '../handshake/db'
 import { buildContextSyncCapsuleWithContent } from '../handshake/capsuleBuilder'
+import { commitSentV4, emitHandshakeV4 } from '../handshake/outboundV4'
 import { internalRelayCapsuleWireOptsFromRecord } from '../handshake/internalCoordinationWire'
 import type { ContextBlockForCommitment } from '../handshake/contextCommitment'
 import type { SSOSession } from '../handshake/types'
@@ -383,11 +384,13 @@ export async function pullFromRelay(
                         record.local_role === 'initiator' ? record.acceptor : record.initiator,
                       ...(reverseInternalWire ?? {}),
                     })
-                    const enqRev = enqueueOutboundCapsule(db, record.handshake_id, targetEndpoint.trim(), contextSyncCapsule)
+                    const v4Rev = emitHandshakeV4(db, contextSyncCapsule)
+                    const enqRev = enqueueOutboundCapsule(db, record.handshake_id, targetEndpoint.trim(), v4Rev.wire)
                     if (!enqRev.enqueued) {
                       console.warn('[Relay] Reverse context_sync enqueue blocked:', enqRev.message)
                       return
                     }
+                    commitSentV4(db, v4Rev)
                   } catch (err: any) {
                     console.warn('[Relay] Reverse context-sync enqueue failed:', err?.message)
                   }

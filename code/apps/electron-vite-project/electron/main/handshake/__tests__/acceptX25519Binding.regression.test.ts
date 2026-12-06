@@ -3,6 +3,7 @@
  * preload-shaped params, and ephemeral X25519 guard (no orchestrator mocks).
  */
 
+import { signFirstContactV4 } from './v4TestSigner'
 import { describe, test, expect, beforeEach, vi } from 'vitest'
 import { x25519 } from '@noble/curves/ed25519'
 import {
@@ -56,7 +57,7 @@ describe('acceptX25519Binding — normal cross-principal', () => {
     await handleIngestionRPC(
       'ingestion.ingest',
       {
-        rawInput: { body: JSON.stringify(capsule), mime_type: 'application/vnd.beap+json' },
+        rawInput: { body: signFirstContactV4(capsule).json, mime_type: 'application/vnd.beap+json' },
         sourceType: 'internal',
         transportMeta: { channel_id: 'test' },
       },

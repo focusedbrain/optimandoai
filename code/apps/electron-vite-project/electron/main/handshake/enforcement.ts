@@ -57,7 +57,7 @@ import { admitInboundDelivery } from './ingressAdmission'
 import { hasCanonicalEnvelope, verifyCanonicalEnvelope } from './canonicalCore'
 import { checkAndRecordNonce, WR_CORE_NONCE_SCOPE } from './nonceStore'
 import { verifyInboundV4, type InboundV4Result } from './inboundV4'
-import { pinPeerKeys, setHandshakeV4Local } from './peerKeyPins'
+import { getHandshakePins, pinPeerKeys, setHandshakeV4Local } from './peerKeyPins'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
 import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
@@ -282,6 +282,23 @@ export function processHandshakeCapsule(
     input.v4CoreVerified = true
   }
   const wireFormat: WireFormatMarker = isV4 ? 'core_v4' : hasCanonicalEnvelope(capsuleObj) ? 'canonical_v3' : 'legacy_v2'
+
+  // No downgrade: once a handshake holds v4 pins (signed initiate seen, or peer keys pinned),
+  // an old-format capsule for it is refused before any legacy check runs.
+  if (!isV4 && handshakeRecord) {
+    const pins = getHandshakePins(db, input.handshake_id)
+    if (pins?.initiate_core_hash || pins?.peer_sig_kid) {
+      try {
+        insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.SIGNATURE_INVALID, 'v4_downgrade', 0))
+      } catch { /* audit must not mask */ }
+      return {
+        success: false,
+        reason: ReasonCode.SIGNATURE_INVALID,
+        failedStep: 'v4_downgrade',
+        pipelineDurationMs: Math.round(performance.now() - startTime),
+      }
+    }
+  }
 
   if (!isV4) {
   // 0a. capsule_hash verification (BEFORE signature — signature is over the hash)

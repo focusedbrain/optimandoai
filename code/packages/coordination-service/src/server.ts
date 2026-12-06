@@ -14,6 +14,7 @@ import {
   classifySandboxOutboundCapsule,
   SANDBOX_CONTEXT_SYNC_MAX_BYTES,
   createSandboxContextSyncRateLimiter,
+  handshakeRoutingView,
 } from '@repo/ingestion-core'
 import type { CoordinationConfig } from './config.js'
 import { createStore } from './store.js'
@@ -705,9 +706,12 @@ function createRequestHandler(
         }
         let handshakeId: string
         let parsed: Record<string, unknown>
+        /** Routing fields: the core of a signed handshake v4 wire, else the object itself (advisory, unverified). */
+        let route: Record<string, unknown>
         try {
           parsed = JSON.parse(body) as Record<string, unknown>
-          handshakeId = typeof parsed?.handshake_id === 'string' ? parsed.handshake_id : ''
+          route = handshakeRoutingView(parsed) ?? parsed
+          handshakeId = typeof route?.handshake_id === 'string' ? route.handshake_id : ''
         } catch {
           sendError(res, 400)
           return
@@ -748,7 +752,7 @@ function createRequestHandler(
         // Discriminate by role+type — never blanket-reject sandbox traffic.
         {
           const senderDeviceId =
-            typeof parsed?.sender_device_id === 'string' ? parsed.sender_device_id.trim() : ''
+            typeof route?.sender_device_id === 'string' ? route.sender_device_id.trim() : ''
           const senderRole = handshakeRegistry.getDeviceRoleForSender(handshakeId, senderDeviceId)
           if (senderRole === 'sandbox') {
             const cls = classifySandboxOutboundCapsule(parsed)
@@ -837,7 +841,7 @@ function createRequestHandler(
           // ── Initiate-specific guard: only internal handshakes may relay ──
           if (capsuleType === 'initiate') {
             const handshakeType =
-              typeof parsed?.handshake_type === 'string' ? parsed.handshake_type.trim() : ''
+              typeof route?.handshake_type === 'string' ? route.handshake_type.trim() : ''
             if (handshakeType !== 'internal') {
               sendError(res, 400, {
                 error: 'initiate_external_not_allowed',
@@ -854,8 +858,8 @@ function createRequestHandler(
             // enqueue; this catches any pre-resolver client path that slips
             // through. Reported field names match the wire keys verbatim so
             // the renderer can surface them directly.
-            const initSenderIdRaw = parsed?.sender_device_id
-            const initReceiverIdRaw = parsed?.receiver_device_id
+            const initSenderIdRaw = route?.sender_device_id
+            const initReceiverIdRaw = route?.receiver_device_id
             const initSenderId =
               typeof initSenderIdRaw === 'string' && initSenderIdRaw.trim().length > 0
                 ? initSenderIdRaw.trim()
@@ -909,7 +913,7 @@ function createRequestHandler(
           }
         }
 
-        const senderDeviceIdRaw = parsed.sender_device_id
+        const senderDeviceIdRaw = route.sender_device_id
         const senderDeviceId =
           typeof senderDeviceIdRaw === 'string' && senderDeviceIdRaw.trim().length > 0
             ? senderDeviceIdRaw.trim()
@@ -967,7 +971,7 @@ function createRequestHandler(
             })
             return
           }
-          const receiverDeviceIdRaw = parsed.receiver_device_id
+          const receiverDeviceIdRaw = route.receiver_device_id
           const receiverDeviceId =
             typeof receiverDeviceIdRaw === 'string' && receiverDeviceIdRaw.trim().length > 0
               ? receiverDeviceIdRaw.trim()

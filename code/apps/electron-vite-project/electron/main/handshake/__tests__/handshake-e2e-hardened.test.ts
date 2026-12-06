@@ -42,6 +42,7 @@ import { canonicalRebuild } from '../canonicalRebuild'
 import { HandshakeState } from '../types'
 import type { SSOSession } from '../types'
 import { updateHandshakeSigningKeys } from '../db'
+import { signFirstContactV4 } from './v4TestSigner'
 
 function aliceSession(): SSOSession {
   return buildTestSession({
@@ -105,9 +106,12 @@ describe('Handshake E2E — Hardened', () => {
     expect(result.capsule_json).toBeDefined()
     expect(result.handshake_id).toBeDefined()
 
-    const parsed = JSON.parse(result.capsule_json)
-    expect(parsed.schema_version).toBe(2)
-    expect(parsed.capsule_type).toBe('initiate')
+    // Handshake v4: the download is the signed wire; the fields live in its core.
+    const wire = JSON.parse(result.capsule_json)
+    expect(wire.capsule_type).toBe('initiate')
+    expect(wire.core.version).toBe(4)
+    expect(typeof wire.sig.mldsa65).toBe('string')
+    const parsed = wire.core
     expect(parsed.handshake_id).toMatch(/^hs-/)
     expect(parsed.receiverIdentity).toBeNull()
     expect(parsed.context_commitment).toBeNull()
@@ -117,7 +121,7 @@ describe('Handshake E2E — Hardened', () => {
     // All required fields present
     expect(parsed.relationship_id).toBeDefined()
     expect(parsed.sender_id).toBeDefined()
-    expect(parsed.capsule_hash).toBeDefined()
+    expect(parsed.sig_kid).toBeDefined()
     expect(parsed.timestamp).toBeDefined()
     expect(parsed.seq).toBe(0)
     expect(parsed.senderIdentity).toBeDefined()
@@ -196,7 +200,7 @@ describe('Handshake E2E — Hardened', () => {
 
     // Bob receives initiate
     const initCapsule = buildInitiateCapsule(alice, { receiverUserId: 'bob-001', receiverEmail: 'bob@partner.com' })
-    await submitCapsule(JSON.stringify(initCapsule), bobDb, bob)
+    await submitCapsule(signFirstContactV4(initCapsule).json, bobDb, bob)
 
     // Bob accepts
     setSSOSessionProvider(() => bob)
@@ -243,7 +247,7 @@ describe('Handshake E2E — Hardened', () => {
     expect(uploadResult.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.PENDING_REVIEW)
 
     // Step 3: Bob accepts
-    const parsed = JSON.parse(capsuleJson)
+    const parsed = JSON.parse(capsuleJson).core
     setSSOSessionProvider(() => bob)
     const acceptResult = await handleHandshakeRPC(
       'handshake.accept',
@@ -347,7 +351,7 @@ describe('Handshake E2E — Hardened', () => {
       receiverEmail: 'bob@partner.com',
       reciprocal_allowed: true,
     })
-    await submitCapsule(JSON.stringify(initCapsule), bobDb, bob)
+    await submitCapsule(signFirstContactV4(initCapsule).json, bobDb, bob)
     setSSOSessionProvider(() => bob)
     await handleHandshakeRPC('handshake.accept', {
       handshake_id: initCapsule.handshake_id,

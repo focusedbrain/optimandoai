@@ -33,9 +33,75 @@ export function createHandshakeTestDb() {
   const migrations = new Set<number>()
   const ingestionMigrations = new Set<number>()
 
+  // Handshake v4: hybrid key seeds (handshake_key_store) and core nonces (wr_core_nonces).
+  const keyStore = new Map<string, { sig_seeds: string | null; kem_seeds: string | null }>()
+  const coreNonces = new Map<string, string | null>() // `${scope}\u0000${nonce}` → bound_hash
+
   function prepare(sql: string) {
     return {
       run(...positional: any[]) {
+        if (/^\s*ALTER TABLE/i.test(sql)) return { changes: 0 }
+        if (/INSERT INTO handshake_key_store \(handshake_id, created_at, updated_at\)/i.test(sql)) {
+          if (!keyStore.has(positional[0])) keyStore.set(positional[0], { sig_seeds: null, kem_seeds: null })
+          return { changes: 1 }
+        }
+        if (/UPDATE handshake_key_store\s+SET sig_seeds = \?, kem_seeds = \?/i.test(sql)) {
+          const [sig, kem, id] = positional
+          const e = keyStore.get(id)
+          if (!e || e.sig_seeds !== null || e.kem_seeds !== null) return { changes: 0 }
+          keyStore.set(id, { sig_seeds: sig, kem_seeds: kem })
+          return { changes: 1 }
+        }
+        if (/DELETE FROM handshake_key_store/i.test(sql)) {
+          keyStore.delete(positional[0])
+          return { changes: 1 }
+        }
+        if (/INSERT INTO wr_core_nonces/i.test(sql)) {
+          coreNonces.set(`${positional[0]}\u0000${positional[1]}`, positional[2])
+          return { changes: 1 }
+        }
+        // v4 sent chain (outboundV4.commitSentV4)
+        if (/UPDATE handshakes SET last_seq_sent = \?, last_capsule_hash_sent = \? WHERE handshake_id = \? AND last_seq_sent <= \?/i.test(sql)) {
+          const [seq, hash, id] = positional
+          const e = handshakes.get(id)
+          if (!e || (e.last_seq_sent ?? 0) > seq) return { changes: 0 }
+          handshakes.set(id, { ...e, last_seq_sent: seq, last_capsule_hash_sent: hash })
+          return { changes: 1 }
+        }
+        // v4 pins (peerKeyPins.ts)
+        if (/UPDATE handshakes SET local_sig_kid = COALESCE/i.test(sql)) {
+          const [sigKid, kemKid, ich, id] = positional
+          const e = handshakes.get(id)
+          if (!e) return { changes: 0 }
+          handshakes.set(id, {
+            ...e,
+            local_sig_kid: sigKid ?? e.local_sig_kid ?? null,
+            local_kem_kid: kemKid ?? e.local_kem_kid ?? null,
+            initiate_core_hash: e.initiate_core_hash ?? ich ?? null,
+          })
+          return { changes: 1 }
+        }
+        if (/UPDATE handshakes SET peer_sig_kid = \?, peer_sig_keys = \?, peer_kem_kid = \?, peer_kem_keys = \?/i.test(sql)) {
+          const [sk, sks, kk, kks, id] = positional
+          const e = handshakes.get(id)
+          if (!e || e.peer_sig_kid) return { changes: 0 }
+          handshakes.set(id, { ...e, peer_sig_kid: sk, peer_sig_keys: sks, peer_kem_kid: kk, peer_kem_keys: kks })
+          return { changes: 1 }
+        }
+        if (/UPDATE handshakes SET peer_sig_kid = \?, peer_sig_keys = \? WHERE handshake_id = \? AND peer_sig_kid = \?/i.test(sql)) {
+          const [sk, sks, id, from] = positional
+          const e = handshakes.get(id)
+          if (!e || e.peer_sig_kid !== from) return { changes: 0 }
+          handshakes.set(id, { ...e, peer_sig_kid: sk, peer_sig_keys: sks })
+          return { changes: 1 }
+        }
+        if (/UPDATE handshakes SET peer_kem_kid = \?, peer_kem_keys = \?/i.test(sql)) {
+          const [kk, kks, id] = positional
+          const e = handshakes.get(id)
+          if (!e || !e.peer_sig_kid) return { changes: 0 }
+          handshakes.set(id, { ...e, peer_kem_kid: kk, peer_kem_keys: kks })
+          return { changes: 1 }
+        }
         // Named-parameter call: single object arg
         const args = positional.length === 1 && typeof positional[0] === 'object' && positional[0] !== null && !Array.isArray(positional[0])
           ? positional[0]
@@ -278,6 +344,14 @@ export function createHandshakeTestDb() {
       get(...positional: any[]) {
         const pos = positional
 
+        if (/SELECT sig_seeds, kem_seeds FROM handshake_key_store/i.test(sql)) {
+          return keyStore.get(pos[0])
+        }
+        if (/SELECT bound_hash FROM wr_core_nonces/i.test(sql)) {
+          const k = `${pos[0]}\u0000${pos[1]}`
+          return coreNonces.has(k) ? { bound_hash: coreNonces.get(k) } : undefined
+        }
+
         // SELECT handshake by id
         if (/SELECT.*FROM handshakes.*WHERE handshake_id/i.test(sql)) {
           return handshakes.get(pos[0]) ?? undefined
@@ -334,6 +408,11 @@ export function createHandshakeTestDb() {
       },
 
       all(...positional: any[]) {
+        if (/PRAGMA table_info\(handshake_key_store\)/i.test(sql)) {
+          return [{ name: 'handshake_id' }, { name: 'sig_seeds' }, { name: 'kem_seeds' }]
+        }
+        // Pin columns live on the mock's record objects; nothing to add.
+        if (/PRAGMA table_info\(handshakes\)/i.test(sql)) return []
         const pos = positional
 
         // SELECT * FROM wr_grants (list / revoke sweeps)

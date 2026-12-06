@@ -174,8 +174,10 @@ describe.skipIf(!sqliteAvailable)('handshake.initiate internal — coordination 
     // Phase 3 pairing-code routing: the initiate capsule uses receiver_pairing_code (not
     // receiver_device_id). The relay routes by sender_device_id + recipient email; the
     // acceptor device is identified solely by the 6-digit pairing code.
-    const capsule = parsed.capsule ?? parsed
-    expect(capsule?.capsule_type).toBe('initiate')
+    // Handshake v4: the routing fields live in the signed core; the relay reads them there.
+    const outer = parsed.capsule ?? parsed
+    expect(outer?.capsule_type).toBe('initiate')
+    const capsule = outer?.core ?? outer
     expect(capsule?.handshake_id).toBe(result.handshake_id)
     // receiver_pairing_code replaces receiver_device_id for new internal initiate capsules
     expect(capsule?.receiver_pairing_code).toBe('123456')

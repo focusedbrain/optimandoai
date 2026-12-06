@@ -19,6 +19,7 @@ import { mapSendResultToQueueOutcome } from './relayQueueTransportOutcome'
 
 export { mapSendResultToQueueOutcome, type CoordinationQueueTransportOutcome } from './relayQueueTransportOutcome'
 import { getHandshakeRecord } from './db'
+import { handshakeRoutingView } from '../../../../../packages/ingestion-core/src/handshakeV4.ts'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { getP2PConfig } from '../p2p/p2pConfig'
 import { getCoordinationWsClient } from '../p2p/coordinationWsHolder'
@@ -351,7 +352,7 @@ export function enqueueOutboundCapsule(
       }
     }
   }
-  const guard = validateInternalCapsuleBeforeEnqueue(db, handshakeId, capsule)
+  const guard = validateInternalCapsuleBeforeEnqueue(db, handshakeId, handshakeRoutingView(capsule) ?? capsule)
   if (!guard.enqueued) {
     console.warn(
       '[P2P-QUEUE]',

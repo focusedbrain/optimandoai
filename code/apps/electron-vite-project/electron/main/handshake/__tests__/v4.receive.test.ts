@@ -10,7 +10,7 @@ import Database from 'better-sqlite3'
 import { migrateHandshakeTables, getHandshakeRecord } from '../db'
 import { migrateIngestionTables } from '../../ingestion/persistenceDb'
 import { installInMemoryConnectOffers, uninstallInMemoryConnectOffers, submitCapsuleThroughConsentGate } from './connectOfferConsentTestKit'
-import { buildInitiateCapsuleWithKeypair } from '../capsuleBuilder'
+import { buildInitiateCapsuleWithKeypair, buildRefreshCapsule } from '../capsuleBuilder'
 import { buildTestSession } from '../sessionFactory'
 import { createHandshakeHybridKeys } from '../hybridKeyStore'
 import { buildWireV4 } from '../coreV4'
@@ -38,14 +38,14 @@ function aliceInitiate() {
   const alice = session('aliceuser')
   const bob = session('bobuser')
   const aliceDb = makeDb()
-  const { capsule } = buildInitiateCapsuleWithKeypair(alice, {
+  const { capsule, keypair } = buildInitiateCapsuleWithKeypair(alice, {
     receiverUserId: bob.wrdesk_user_id,
     receiverEmail: bob.email,
     reciprocal_allowed: true,
   })
   const pub = createHandshakeHybridKeys(aliceDb, capsule.handshake_id)
   const built = buildWireV4(aliceDb, capsule as unknown as Record<string, unknown>, { prevCoreHash: null })
-  return { alice, bob, pub, built, handshakeId: capsule.handshake_id, legacy: capsule }
+  return { alice, bob, pub, built, handshakeId: capsule.handshake_id, legacy: capsule, keypair }
 }
 
 describe('handshake v4 initiate, receiving side', () => {
@@ -79,6 +79,25 @@ describe('handshake v4 initiate, receiving side', () => {
     const r2 = await submitCapsuleThroughConsentGate(JSON.stringify(swapped), bobDb, bob)
     expect(r2.success).toBe(false)
     expect(getHandshakeRecord(bobDb, handshakeId)).toBeNull()
+  })
+
+  it('refuses an old-format capsule for a handshake that holds v4 pins (no downgrade)', async () => {
+    const { alice, bob, built, handshakeId, keypair } = aliceInitiate()
+    const bobDb = makeDb()
+    const r = await submitCapsuleThroughConsentGate(JSON.stringify(built.wire), bobDb, bob)
+    expect(r.success).toBe(true)
+    const legacyRefresh = buildRefreshCapsule(alice, {
+      handshake_id: handshakeId,
+      counterpartyUserId: bob.wrdesk_user_id,
+      counterpartyEmail: bob.email,
+      last_seq_received: 0,
+      last_capsule_hash_received: built.coreHash,
+      local_public_key: keypair.publicKey,
+      local_private_key: keypair.privateKey,
+    })
+    const r2 = await submitCapsuleThroughConsentGate(JSON.stringify(legacyRefresh), bobDb, bob)
+    expect(r2.success).toBe(false)
+    expect(JSON.stringify(r2)).toContain('v4_downgrade')
   })
 
   it('.beap import stages only a verifying v4 initiate', async () => {

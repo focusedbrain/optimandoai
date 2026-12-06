@@ -23,6 +23,7 @@ import {
   classifySandboxOutboundCapsule,
   createSandboxContextSyncRateLimiter,
   SANDBOX_CONTEXT_SYNC_MAX_BYTES,
+  handshakeRoutingView,
 } from '@repo/ingestion-core'
 import type { RelayConfig } from './config.js'
 import {
@@ -58,7 +59,7 @@ const sandboxContextSyncLimiter = createSandboxContextSyncRateLimiter()
 function parseSenderDeviceId(body: string): string | null {
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>
-    const id = parsed?.sender_device_id
+    const id = (handshakeRoutingView(parsed) ?? parsed)?.sender_device_id
     return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
   } catch {
     return null
@@ -168,7 +169,7 @@ function sendError(
 function parseHandshakeId(body: string): string | null {
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>
-    const id = parsed?.handshake_id
+    const id = (handshakeRoutingView(parsed) ?? parsed)?.handshake_id
     return typeof id === 'string' ? id : null
   } catch {
     return null

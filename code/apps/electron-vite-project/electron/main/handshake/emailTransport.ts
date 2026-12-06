@@ -9,6 +9,7 @@
  */
 
 import type { HandshakeCapsuleWire } from './capsuleBuilder'
+import { handshakeRoutingView, type HandshakeWireV4 } from '@repo/ingestion-core'
 import { serializeCapsule } from './capsuleTransport'
 import type { SendEmailPayload } from '../email/types'
 
@@ -55,7 +56,7 @@ export function _resetEmailSendFn(): void {
 export async function sendCapsuleViaEmail(
   fromAccountId: string,
   recipientEmail: string,
-  capsule: HandshakeCapsuleWire,
+  capsule: HandshakeCapsuleWire | HandshakeWireV4,
 ): Promise<EmailTransportResult> {
   if (!_emailSendFn) {
     return { success: false, error: 'Email send function not configured. Connect an email account first.' }
@@ -68,7 +69,8 @@ export async function sendCapsuleViaEmail(
   }
 
   const serialized = serializeCapsule(capsule)
-  const hsIdShort = capsule.handshake_id.slice(0, 8)
+  const route = handshakeRoutingView(capsule) ?? {}
+  const hsIdShort = String(route.handshake_id ?? '').slice(0, 8)
 
   const payload: SendEmailPayload = {
     to: [recipientEmail],

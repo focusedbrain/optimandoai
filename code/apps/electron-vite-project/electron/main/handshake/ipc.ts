@@ -114,7 +114,9 @@ import { resolvePairingCodeViaCoordination } from './resolvePairingCode'
 import { processIncomingInput } from '../ingestion/ingestionPipeline'
 import { replayBufferedContextSync } from '../p2p/coordinationWs'
 import { canonicalRebuild } from './canonicalRebuild'
-import { verifyWireV4 } from './coreV4'
+import { verifyWireV4, viewFromCoreV4 } from './coreV4'
+import { commitSentV4, emitHandshakeV4, HandshakeEmitError } from './outboundV4'
+import { getHandshakePins } from './peerKeyPins'
 import { semanticSearch } from './embeddings'
 import { SEMANTIC_SEARCH_LOG_TAG } from './contextRetrievalTypes'
 import { validateReceiverEmail, isSameAccountHandshakeEmails } from '../../../../../packages/shared/src/handshake/receiverEmailValidation'
@@ -1784,6 +1786,23 @@ export async function handleHandshakeRPC(
           : {}),
       })
 
+      // Handshake v4: sign the core now. Only the signed wire leaves this device; the local
+      // record is formed from the signed view (capsule_hash = core hash).
+      if (!db) {
+        return {
+          type: 'handshake-initiate-result',
+          success: false,
+          error: 'Database unavailable. Please unlock vault or ensure you are logged in.',
+          code: 'DB_UNAVAILABLE',
+          handshake_id: handshakeId,
+          email_sent: false,
+          local_result: { success: false, error: 'DB_UNAVAILABLE' },
+          electronGeneratedMlkemSecret: null,
+        }
+      }
+      const v4Initiate = emitHandshakeV4(db, capsule)
+      const initiateForRecord = { ...capsule, ...viewFromCoreV4(v4Initiate.wire.core, v4Initiate.coreHash) } as typeof capsule
+
       const canonicalBlockPolicyMap = new Map<string, { ai_processing_mode?: 'none' | 'local_only' | 'internal_and_cloud' } | { cloud_ai?: boolean; internal_ai?: boolean }>()
       for (let i = 0; i < allBlocks.length && i < localBlocks.length; i++) {
         const policy = initBlockPolicyMap.get(allBlocks[i].block_id)
@@ -1798,7 +1817,7 @@ export async function handleHandshakeRPC(
         // or Email as attachment). The receiver_pairing_code embedded in the capsule
         // identifies the intended device at acceptance time; the relay email path does
         // not need to know about it. Internal special-casing is intentionally absent.
-        emailResult = await sendCapsuleViaEmail(effectiveAccountId, receiverEmail, capsule)
+        emailResult = await sendCapsuleViaEmail(effectiveAccountId, receiverEmail, v4Initiate.wire)
       }
 
       let localResult: any = { success: true }
@@ -1818,7 +1837,7 @@ export async function handleHandshakeRPC(
         // FormationMeta (profile / ingress_path / capture provenance).
         localResult = formInitiatorRelationship(
           db,
-          capsule,
+          initiateForRecord,
           session,
           localBlocks,
           keypair,
@@ -1829,6 +1848,7 @@ export async function handleHandshakeRPC(
           canonicalBlockPolicyMap,
           keyAgreement,
         )
+        if (localResult.success) commitSentV4(db, v4Initiate)
         if (localResult.success && profileIds.length > 0) {
           try {
             attachHandshakeProfilesAndSyncScope(db, handshakeId, profileIds)
@@ -1891,7 +1911,7 @@ export async function handleHandshakeRPC(
             const coordTarget =
               normalizeCoordinationUrlForLocalDial(p2pConfig.coordination_url!.trim()).replace(/\/$/, '') +
               '/beap/capsule'
-            const enq = enqueueOutboundCapsule(db, capsule.handshake_id, coordTarget, capsule)
+            const enq = enqueueOutboundCapsule(db, capsule.handshake_id, coordTarget, v4Initiate.wire)
             if (!enq.enqueued) {
               console.warn(
                 '[HANDSHAKE] Internal initiate enqueue blocked by relay guard:',
@@ -2099,7 +2119,6 @@ export async function handleHandshakeRPC(
       }
 
       const localpart = dlReceiverEmail.split('@')[0]?.toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'unknown'
-      const shortHash = capsule.capsule_hash.slice(0, 8)
 
       // Persist the initiator capsule locally so the handshakes row exists.
       // Direct insert — NOT the receive pipeline (ownership would reject).
@@ -2116,9 +2135,13 @@ export async function handleHandshakeRPC(
         }
       }
 
+      const v4Download = emitHandshakeV4(db, capsule)
+      const downloadForRecord = { ...capsule, ...viewFromCoreV4(v4Download.wire.core, v4Download.coreHash) } as typeof capsule
+      const shortHash = v4Download.coreHash.slice(0, 8)
+
       const buildLocalResult = formInitiatorRelationship(
         db,
-        capsule,
+        downloadForRecord,
         session,
         localBlocks,
         keypair,
@@ -2135,10 +2158,11 @@ export async function handleHandshakeRPC(
           success: false,
           error: buildLocalResult.error,
           handshake_id: capsule.handshake_id,
-          capsule_json: JSON.stringify(capsule),
-          suggested_filename: `handshake_${localpart}_${shortHash}.beap`,
+          capsule_json: null,
+          suggested_filename: null,
         }
       }
+      commitSentV4(db, v4Download)
 
       // Register with relay BEFORE returning the capsule so that when the acceptor
       // imports and submits the accept capsule, the relay already knows the routing.
@@ -2183,7 +2207,7 @@ export async function handleHandshakeRPC(
         type: 'handshake-build-result',
         success: true,
         handshake_id: capsule.handshake_id,
-        capsule_json: JSON.stringify(capsule),
+        capsule_json: JSON.stringify(v4Download.wire),
         suggested_filename: `handshake_${localpart}_${shortHash}.beap`,
         // Non-null when Electron generated the ML-KEM keypair (PQ unavailable in extension at buildForDownload time).
         // Extension MUST call storeLocalMlkemSecret(handshake_id, electronGeneratedMlkemSecret) on receipt.
@@ -2258,6 +2282,11 @@ export async function handleHandshakeRPC(
       }
       if (record.state !== HS.PENDING_ACCEPT && record.state !== HS.PENDING_REVIEW) {
         return { success: false, error: `Handshake is in state ${record.state}, expected PENDING_ACCEPT or PENDING_REVIEW` }
+      }
+      // Handshake v4: the accept binds the signed initiate; an offer received in the old format
+      // has none and cannot be accepted (checked before anything is stored).
+      if (!getHandshakePins(db, handshake_id)?.initiate_core_hash) {
+        return { success: false, reason: 'HANDSHAKE_V4_REQUIRED', error: 'This offer uses the old handshake format and cannot be accepted. Ask the sender to send a new one.' }
       }
 
       // LAYER 1 — Receiver email validation (HIGH ASSURANCE)
@@ -2782,12 +2811,27 @@ export async function handleHandshakeRPC(
         })
       }
 
+      // Handshake v4: sign the accept (binds the initiate hash pinned at consent). The sent chain
+      // and this side's kids are recorded before the local self-ingest, which recognises the
+      // accept as our own by its kid and keeps the received chain at the initiate.
+      let v4Accept
+      try {
+        v4Accept = emitHandshakeV4(db, capsule)
+      } catch (err) {
+        if (err instanceof HandshakeEmitError) {
+          // e.g. an offer received in the old format: there is no signed initiate to bind.
+          return { success: false, reason: 'HANDSHAKE_V4_REQUIRED', error: err.code }
+        }
+        throw err
+      }
+      commitSentV4(db, v4Accept)
+
       let emailResult: any = null
       if (fromAccountId && initiatorEmail) {
-        emailResult = await sendCapsuleViaEmail(fromAccountId, initiatorEmail, capsule)
+        emailResult = await sendCapsuleViaEmail(fromAccountId, initiatorEmail, v4Accept.wire)
       }
 
-      const localResult = await submitCapsuleViaRpc(capsule, db, session)
+      const localResult = await submitCapsuleViaRpc(v4Accept.wire, db, session)
       console.log('[ACCEPT-2] submitCapsuleViaRpc result:', JSON.stringify(localResult))
 
       const postAcceptRecord = localResult.success && db ? getHandshakeRecord(db, handshake_id) : null
@@ -2963,7 +3007,7 @@ export async function handleHandshakeRPC(
             try {
               console.log('[ACCEPT-7] Enqueue target:', targetEndpoint)
               console.log('[HANDSHAKE-DEBUG] Enqueueing accept capsule for relay delivery', handshake_id, 'target:', targetEndpoint)
-              const enqAccept = enqueueOutboundCapsule(db, handshake_id, targetEndpoint, capsule)
+              const enqAccept = enqueueOutboundCapsule(db, handshake_id, targetEndpoint, v4Accept.wire)
               if (!enqAccept.enqueued) {
                 console.warn(
                   '[HANDSHAKE] Accept capsule enqueue blocked by internal relay guard:',
@@ -2988,7 +3032,7 @@ export async function handleHandshakeRPC(
           console.log('[ACCEPT-8] About to tryEnqueueContextSync')
           console.log('[HANDSHAKE-DEBUG] Calling tryEnqueueContextSync after accept', handshake_id)
           const contextResult = tryEnqueueContextSync(db, handshake_id, session, {
-            lastCapsuleHash: capsule.capsule_hash,
+            lastCapsuleHash: v4Accept.coreHash,
           })
           console.log('[ACCEPT-9] Context sync result:', JSON.stringify(contextResult))
           console.log('[HANDSHAKE-DEBUG] tryEnqueueContextSync result:', handshake_id, contextResult)
@@ -3043,7 +3087,7 @@ export async function handleHandshakeRPC(
         if (!getP2PConfig(db).use_coordination) {
           console.log('[HANDSHAKE-DEBUG] Non-coordination path: tryEnqueueContextSync from accept handler', handshake_id)
           const contextResult = tryEnqueueContextSync(db, handshake_id, session, {
-            lastCapsuleHash: capsule.capsule_hash,
+            lastCapsuleHash: v4Accept.coreHash,
           })
           contextSyncStatus = contextResult.success ? 'sent' : (contextResult.reason === 'VAULT_LOCKED' ? 'vault_locked' : 'skipped')
           if (!contextResult.success && contextResult.userVisible === true) {
@@ -3178,18 +3222,23 @@ export async function handleHandshakeRPC(
         ...(refreshInternalWire ?? {}),
       })
 
+      // Handshake v4: signed wire, next link of this side's chain. The capsule is not fed to the
+      // local pipeline (it is our own; it would never verify against the peer's pinned keys).
+      const v4Refresh = emitHandshakeV4(db, capsule)
       let emailResult: any = null
       if (fromAccountId && counterpartyEmail) {
-        emailResult = await sendCapsuleViaEmail(fromAccountId, counterpartyEmail, capsule)
+        emailResult = await sendCapsuleViaEmail(fromAccountId, counterpartyEmail, v4Refresh.wire)
       }
-
-      const localResult = await submitCapsuleViaRpc(capsule, db, session)
+      if (emailResult?.success) commitSentV4(db, v4Refresh)
+      const localResult = emailResult?.success
+        ? { success: true }
+        : { success: false, error: emailResult?.error ?? 'No delivery: refresh needs an email account' }
 
       return {
         type: 'handshake-refresh-result',
         success: localResult.success,
         handshake_id,
-        capsule_hash: capsule.capsule_hash,
+        capsule_hash: v4Refresh.coreHash,
         email_sent: emailResult?.success ?? false,
         email_error: emailResult?.error,
         local_result: localResult,
