@@ -683,6 +683,27 @@ export async function composeAndSendBeap(params: Record<string, unknown>): Promi
   )
 }
 
+/** Result of `beap.importPackage` (desktop main verifies, opens and stores the package). */
+export interface ImportBeapPackageResult {
+  success: boolean
+  /** Inbox row id on success. */
+  rowId?: string
+  /** True when main stored the package in quarantine (verification failed). */
+  quarantined?: boolean
+  code?: string
+  error?: string
+}
+
+/**
+ * Import a BEAP package file (or pasted package JSON): desktop main verifies it against the pinned
+ * peer key, opens it and writes the inbox row (crypto-design section 6). Nothing is decrypted here.
+ */
+export async function importBeapPackage(packageJson: string, source: string): Promise<ImportBeapPackageResult> {
+  const hv = typeof window !== 'undefined' ? (window as any).handshakeView : undefined
+  if (hv && typeof hv.importBeapPackage === 'function') return hv.importBeapPackage(packageJson, source)
+  return sendHandshakeRpc<ImportBeapPackageResult>('beap.importPackage', { packageJson, source }, 60_000)
+}
+
 /**
  * Lightweight pre-check before building a BEAP package for P2P send.
  * Aligns with beap.composeAndSend gates (active + P2P endpoint) without building anything.

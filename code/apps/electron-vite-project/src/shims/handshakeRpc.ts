@@ -271,6 +271,16 @@ export async function composeAndSendBeap(params: Record<string, unknown>): Promi
   throw new Error('composeAndSend not available (handshakeView bridge missing)')
 }
 
+/** Step 10: main verifies, opens and stores an imported package (`beap.importPackage`). */
+export async function importBeapPackage(
+  packageJson: string,
+  source: string,
+): Promise<{ success: boolean; rowId?: string; quarantined?: boolean; code?: string; error?: string }> {
+  const fn = (window.handshakeView as any)?.importBeapPackage
+  if (typeof fn === 'function') return fn(packageJson, source)
+  throw new Error('importBeapPackage not available (handshakeView bridge missing)')
+}
+
 /** Preflight for P2P send — aligns with main `handshake.checkSendReady`. */
 export async function checkHandshakeSendReady(
   handshakeId: string,

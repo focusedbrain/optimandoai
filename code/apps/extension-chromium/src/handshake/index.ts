@@ -16,7 +16,6 @@ export * from './mlkemHandshakeStorage'
 // New hook (reads from backend RPC)
 export { useHandshakes } from './useHandshakes'
 export { usePendingP2PBeapIngestion } from './usePendingP2PBeapIngestion'
-export { processPendingP2PBeapQueue } from './pendingP2PBeapQueue'
 
 // Legacy types (kept for non-handshake uses like fingerprint utilities)
 export * from './types'

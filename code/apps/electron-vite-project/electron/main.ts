@@ -3400,7 +3400,7 @@ app.whenReady().then(async () => {
         return { ...response }
       }
 
-      if (method.startsWith('handshake.') || method === 'beap.composeAndSend') {
+      if (method.startsWith('handshake.') || method === 'beap.composeAndSend' || method === 'beap.importPackage') {
         const vsForHandshake = (globalThis as any).__og_vault_service_ref
         const vaultDb = vsForHandshake?.getDb?.() ?? vsForHandshake?.db ?? null
         const ledgerDb = getLedgerDb()
@@ -3417,6 +3417,7 @@ app.whenReady().then(async () => {
           'handshake.delete',
           'handshake.isActive',
           'beap.composeAndSend',
+          'beap.importPackage',
         ]
         if (!db && !skipVaultContext) {
           return { success: false, error: 'No active session. Please log in first.' }
@@ -3833,31 +3834,13 @@ app.whenReady().then(async () => {
       }
     })
 
-    ipcMain.handle('handshake:importBeapMessage', async (_e, packageJson: string) => {
+    /** Step 10: file import goes to the one desktop receiver (beap.importPackage). */
+    ipcMain.handle('beap:importPackage', async (_e, payload: unknown) => {
       try {
-        if (typeof packageJson !== 'string' || packageJson.length === 0 || packageJson.length > 512 * 1024) {
-          return { success: false, error: 'Invalid package: expected non-empty string (max 512KB)' }
-        }
         const db = await getLedgerDbOrOpen()
         if (!db) return { success: false, error: 'Database unavailable. Please log in first.' }
-        const { processBeapPackageInline } = await import('./main/email/beapEmailIngestion')
-        const ssoSession = getCurrentSession()
-        const handshakeId = (() => {
-          try { return (JSON.parse(packageJson) as any)?.handshake_id?.trim() || '__file_import__' } catch { return '__file_import__' }
-        })()
-        const r = await processBeapPackageInline(db, packageJson, handshakeId, {
-          session: ssoSession ?? null,
-          sourceType: 'p2p',
-          receivedAt: new Date().toISOString(),
-          transportFolder: 'file_import',
-        })
-        if (r.outcome === 'inbox') {
-          // Notify the extension so it calls refreshFromMain and shows the new row.
-          notifyBeapRecipientPending(handshakeId)
-          return { success: true }
-        }
-        if (r.outcome === 'quarantine') return { success: true, quarantined: true }
-        return { success: false, error: r.error ?? 'Processing failed' }
+        const packageJson = (payload as { packageJson?: unknown } | null)?.packageJson
+        return await handleHandshakeRPC('beap.importPackage', { packageJson }, db)
       } catch (err: any) {
         console.error('[BEAP:IMPORT]', err?.message)
         return { success: false, error: err?.message ?? 'Import failed' }
@@ -6079,7 +6062,7 @@ app.whenReady().then(async () => {
             }
 
             // ===== HANDSHAKE RPC HANDLING =====
-            if (msg.method && (msg.method.startsWith('handshake.') || msg.method === 'beap.composeAndSend')) {
+            if (msg.method && (msg.method.startsWith('handshake.') || msg.method === 'beap.composeAndSend' || msg.method === 'beap.importPackage')) {
               console.log('[MAIN] Processing handshake RPC:', msg.method)
               try {
                 const vsForHandshake = (globalThis as any).__og_vault_service_ref
@@ -6087,7 +6070,7 @@ app.whenReady().then(async () => {
                 const ledgerDb = getLedgerDb()
                 const db = ledgerDb ?? vaultDb
                 const skipVaultContext = msg.params?.skipVaultContext === true
-                const vaultRequiredMethods = ['handshake.list', 'handshake.accept', 'handshake.refresh', 'handshake.queryStatus', 'handshake.requestContextBlocks', 'handshake.authorizeAction', 'handshake.initiateRevocation', 'handshake.delete', 'handshake.isActive', 'beap.composeAndSend']
+                const vaultRequiredMethods = ['handshake.list', 'handshake.accept', 'handshake.refresh', 'handshake.queryStatus', 'handshake.requestContextBlocks', 'handshake.authorizeAction', 'handshake.initiateRevocation', 'handshake.delete', 'handshake.isActive', 'beap.composeAndSend', 'beap.importPackage']
                 if (!db && !skipVaultContext) {
                   socket.send(JSON.stringify({
                     id: msg.id,

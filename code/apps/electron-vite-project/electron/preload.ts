@@ -855,11 +855,18 @@ contextBridge.exposeInMainWorld('handshakeView', {
   ackPendingPlainEmail: (id: unknown) => {
     return ipcRenderer.invoke('handshake:ackPendingPlainEmail', typeof id === 'number' ? id : 0)
   },
+  /** Step 10: main verifies, opens and stores an imported BEAP package (or quarantines it). */
   importBeapMessage: (packageJson: unknown) => {
-    if (typeof packageJson !== 'string' || packageJson.length === 0 || packageJson.length > 512 * 1024) {
-      return Promise.resolve({ success: false, error: 'Invalid package: expected non-empty string (max 512KB)' })
+    if (typeof packageJson !== 'string' || packageJson.length === 0 || packageJson.length > 10 * 1024 * 1024) {
+      return Promise.resolve({ success: false, error: 'Invalid package: expected non-empty string (max 10 MB)' })
     }
-    return ipcRenderer.invoke('handshake:importBeapMessage', packageJson)
+    return ipcRenderer.invoke('beap:importPackage', { packageJson })
+  },
+  importBeapPackage: (packageJson: unknown, _source?: unknown) => {
+    if (typeof packageJson !== 'string' || packageJson.length === 0 || packageJson.length > 10 * 1024 * 1024) {
+      return Promise.resolve({ success: false, error: 'Invalid package: expected non-empty string (max 10 MB)' })
+    }
+    return ipcRenderer.invoke('beap:importPackage', { packageJson })
   },
   /** Step 9: main builds, seals, signs and delivers a BEAP v3 package. Content only, no keys, no package. */
   composeAndSend: (params: unknown) => {

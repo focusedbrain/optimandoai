@@ -159,6 +159,11 @@ declare global {
       getPendingP2PBeapMessages?: () => Promise<{ items: Array<{ id: number; handshake_id: string; package_json: string; created_at: string }> }>
       ackPendingP2PBeap?: (id: number) => Promise<{ success?: boolean }>
       importBeapMessage?: (packageJson: string) => Promise<{ success: boolean; error?: string }>
+      /** Step 10: same receiver as importBeapMessage, with the result details. */
+      importBeapPackage?: (
+        packageJson: string,
+        source?: string,
+      ) => Promise<{ success: boolean; rowId?: string; quarantined?: boolean; code?: string; error?: string }>
       /** Step 9: main builds, seals, signs and delivers a BEAP v3 package from content. */
       composeAndSend?: (params: Record<string, unknown>) => Promise<Record<string, unknown> & { success: boolean }>
       checkHandshakeSendReady?: (handshakeId: string) => Promise<{ ready: boolean; error?: string; localX25519PublicKey?: string; hasStoredPrivateKey?: boolean }>

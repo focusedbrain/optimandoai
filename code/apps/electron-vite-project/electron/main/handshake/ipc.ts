@@ -1080,6 +1080,19 @@ export async function handleHandshakeRPC(
       })
     }
 
+    case 'beap.importPackage': {
+      // Step 10: file import goes to the one desktop receiver (verify, open, store or quarantine).
+      const { importBeapPackage } = await import('../beap/importPackage')
+      const r = await importBeapPackage(db, (params as { packageJson?: unknown })?.packageJson, {
+        session: getCurrentSession() ?? null,
+      })
+      if (r.success && !r.quarantined && r.handshakeId) {
+        const { notifyBeapRecipientPending } = await import('../p2p/beapRecipientNotify')
+        notifyBeapRecipientPending(r.handshakeId)
+      }
+      return r
+    }
+
     case 'handshake.checkSendReady': {
       const { handshakeId } = params as { handshakeId: string }
       if (!handshakeId) return { ready: false, error: 'handshakeId is required' }
