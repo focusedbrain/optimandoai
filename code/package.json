@@ -16,8 +16,11 @@
   "version": "0.0.1",
   "scripts": {
     "postinstall": "node -e \"try{const{execSync}=require('child_process');const bin=require.resolve('prebuild-install/bin');execSync('node '+JSON.stringify(bin)+' --runtime node',{cwd:require('path').join(__dirname,'node_modules','better-sqlite3'),stdio:'inherit'})}catch(e){console.warn('better-sqlite3 prebuild install skipped:',e.message)}\"",
-    "test": "vitest --passWithNoTests",
+    "test": "node scripts/vitest-electron.cjs --passWithNoTests",
+    "test:node": "vitest --passWithNoTests",
     "test:native-db": "node scripts/run-native-db-tests.cjs",
+    "start:relay-server": "pnpm --filter @repo/ingestion-core run build && pnpm --filter @repo/relay-server run build && node scripts/electron-node.cjs packages/relay-server/dist/index.js",
+    "start:coordination-service": "pnpm --filter @repo/ingestion-core run build && pnpm --filter @repo/coordination-service run build && node scripts/electron-node.cjs packages/coordination-service/dist/index.js",
     "test:prepare": "pnpm --filter @repo/ingestion-core run build && pnpm --filter @repo/coordination-service run build",
     "session:start": "node scripts/session-start.cjs",
     "session:stop": "node scripts/session-stop.cjs",
