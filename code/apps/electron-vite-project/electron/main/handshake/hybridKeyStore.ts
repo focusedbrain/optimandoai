@@ -14,7 +14,11 @@
  * exists on both handles and the ledger handle is frozen at schema v74 while it is the active
  * pipeline DB when the vault is locked.
  *
- * Seeds are written once. Replacing a set is a rotation (handshake v4, step 7c), not an update.
+ * Seeds are written once. Replacing a set is a rotation (handshake v4, step 7c), not an update:
+ * prepareHandshakeKeyRotation() stores the next set(s) in next_sig_seeds / next_kem_seeds, the
+ * rotating refresh publishes them (and is also signed by the next signer), and once that refresh
+ * has been handed to a transport commitHandshakeKeyRotation() makes them current. The previous
+ * seeds are overwritten: packages sealed to the old KEM set no longer open.
  */
 import {
   b64uDecode,
@@ -76,7 +80,7 @@ function tableColumns(db: any): Set<string> | null {
 export function ensureHybridKeyStoreSchema(db: any): void {
   const cols = tableColumns(db)
   if (!cols) return
-  for (const column of ['sig_seeds', 'kem_seeds']) {
+  for (const column of ['sig_seeds', 'kem_seeds', 'next_sig_seeds', 'next_kem_seeds']) {
     if (cols.has(column)) continue
     try {
       db.prepare(`ALTER TABLE handshake_key_store ADD COLUMN ${column} TEXT`).run()
@@ -224,6 +228,87 @@ export function openItemForHandshake(
   label: string,
 ): Promise<{ header: Record<string, unknown>; plaintext: Uint8Array }> {
   return openItem(sealed, loadKemSeeds(db, handshakeId), context, label)
+}
+
+export interface PendingKeyRotation {
+  next_sig?: { sig_kid: string; sig_keys: SignerPublicKeysJson }
+  new_kem?: { kem_kid: string; kem_keys: KemPublicKeysJson }
+}
+
+function readPendingRow(db: any, handshakeId: string): { sig_seeds: string | null; next_sig_seeds: string | null; next_kem_seeds: string | null } | null {
+  requireSchema(db)
+  const cols = tableColumns(db)
+  if (!cols?.has('next_sig_seeds') || !cols.has('next_kem_seeds')) {
+    throw new HybridKeyStoreError('NO_TABLE', 'handshake_key_store has no rotation columns on this handle')
+  }
+  const row = db
+    .prepare('SELECT sig_seeds, next_sig_seeds, next_kem_seeds FROM handshake_key_store WHERE handshake_id = ?')
+    .get(handshakeId) as { sig_seeds: string | null; next_sig_seeds: string | null; next_kem_seeds: string | null } | undefined
+  return row ?? null
+}
+
+/**
+ * Generate (or reuse, when a previous attempt was not sent) the next signing and/or KEM set of
+ * `handshakeId` and return their public halves for the rotating refresh.
+ */
+export function prepareHandshakeKeyRotation(db: any, handshakeId: string, want: { sig?: boolean; kem?: boolean }): PendingKeyRotation {
+  const row = readPendingRow(db, handshakeId)
+  if (!row?.sig_seeds) throw new HybridKeyStoreError('MISSING', 'no key sets to rotate for this handshake')
+  if (want.sig && !row.next_sig_seeds) {
+    db.prepare(
+      `UPDATE handshake_key_store SET next_sig_seeds = ?, updated_at = datetime('now') WHERE handshake_id = ? AND next_sig_seeds IS NULL`,
+    ).run(encodeSignerSeeds(generateSignerSeeds()), handshakeId)
+  }
+  if (want.kem && !row.next_kem_seeds) {
+    db.prepare(
+      `UPDATE handshake_key_store SET next_kem_seeds = ?, updated_at = datetime('now') WHERE handshake_id = ? AND next_kem_seeds IS NULL`,
+    ).run(encodeKemSeeds(generateKemSeeds()), handshakeId)
+  }
+  const now = readPendingRow(db, handshakeId)!
+  const out: PendingKeyRotation = {}
+  if (want.sig) {
+    const sp = signerPublicKeys(decodeSignerSeeds(now.next_sig_seeds!))
+    out.next_sig = { sig_kid: signerKid(sp), sig_keys: encodeSignerPublicKeys(sp) }
+  }
+  if (want.kem) {
+    const kp = kemPublicKeys(decodeKemSeeds(now.next_kem_seeds!))
+    out.new_kem = { kem_kid: kemKid(kp), kem_keys: encodeKemPublicKeys(kp) }
+  }
+  return out
+}
+
+/** The `sig_next` member of a rotating refresh: the prepared next signer over the same core. */
+export function signBodyWithNextSigner(
+  db: any,
+  handshakeId: string,
+  type: string,
+  version: number,
+  body: Record<string, unknown>,
+): HybridSignatureJson {
+  const row = readPendingRow(db, handshakeId)
+  if (!row?.next_sig_seeds) throw new HybridKeyStoreError('MISSING', 'no prepared next signing set for this handshake')
+  // body.sig_kid names the current key; this is the additional signature by the next one.
+  return hybridSignBody(type, version, body, decodeSignerSeeds(row.next_sig_seeds), { requireBodyKid: false })
+}
+
+/** The rotating refresh has left this device: the prepared set(s) become current. */
+export function commitHandshakeKeyRotation(db: any, handshakeId: string, which: { sig?: boolean; kem?: boolean }): void {
+  readPendingRow(db, handshakeId)
+  const tx = db.transaction(() => {
+    if (which.sig) {
+      db.prepare(
+        `UPDATE handshake_key_store SET sig_seeds = next_sig_seeds, next_sig_seeds = NULL, updated_at = datetime('now')
+          WHERE handshake_id = ? AND next_sig_seeds IS NOT NULL`,
+      ).run(handshakeId)
+    }
+    if (which.kem) {
+      db.prepare(
+        `UPDATE handshake_key_store SET kem_seeds = next_kem_seeds, next_kem_seeds = NULL, updated_at = datetime('now')
+          WHERE handshake_id = ? AND next_kem_seeds IS NOT NULL`,
+      ).run(handshakeId)
+    }
+  })
+  tx()
 }
 
 /** Remove every key of `handshakeId` (hybrid seeds and legacy keys) with the relationship. */

@@ -57,7 +57,7 @@ import { admitInboundDelivery } from './ingressAdmission'
 import { hasCanonicalEnvelope, verifyCanonicalEnvelope } from './canonicalCore'
 import { checkAndRecordNonce, WR_CORE_NONCE_SCOPE } from './nonceStore'
 import { verifyInboundV4, type InboundV4Result } from './inboundV4'
-import { getHandshakePins, pinPeerKeys, setHandshakeV4Local } from './peerKeyPins'
+import { getHandshakePins, pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
 import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
@@ -632,6 +632,14 @@ export function processHandshakeCapsule(
     } else if (input.capsuleType === 'handshake-refresh') {
       record = buildRefreshRecord(handshakeRecord!, input, tierDecision)
       updateHandshakeRecord(db, record)
+      // Handshake v4 rotation (design 3.3): verified by the pinned key, and for a signing-key
+      // rotation also by the next key (sig_next). Re-pinned in this transaction.
+      if (v4?.nextSig) {
+        if (!v4.pinnedSigKid || !rotatePeerSigKeys(db, input.handshake_id, v4.pinnedSigKid, v4.nextSig)) {
+          throw new Error('V4_ROTATION_FAILED: signer key set could not be re-pinned')
+        }
+      }
+      if (v4?.newKem) repinPeerKemKeys(db, input.handshake_id, v4.newKem)
     } else if (input.capsuleType === 'handshake-context-sync') {
       // context-sync updates seq/hash like refresh; context_blocks ingested below
       console.log('[HANDSHAKE] context_sync processing:', {

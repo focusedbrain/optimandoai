@@ -1,14 +1,13 @@
 /**
- * Handshake revocation — SILENT [VII.10.7.2–7.4] (Phase 4, V5).
+ * Handshake revocation [VII.10.7.2–7.4] (Phase 4, V5; handshake v4).
  *
  * 1. Mark REVOKED (historical records intact, tier_snapshot NOT modified).
  * 2. Future activation denied immediately.
- * 3. NO peer notification of any kind: no capsule, no bounce, no state change
- *    visible to the counterparty. Enforcement is exclusively the receiver-side
- *    ingress admission filter (ingressAdmission.ts): transmissions from a
- *    revoked counterparty die pre-visibility with a logged record. Old-build
- *    peers keep a zombie ACTIVE record and keep transmitting — acceptable
- *    BECAUSE the filter kills those transmissions pre-visibility.
+ * 3. Peer notification: since handshake v4 (design 3.3) the local-user paths in ipc.ts queue a
+ *    revoke signed by this side's pinned key before calling this function (best effort; this
+ *    function itself sends nothing). Enforcement stays the receiver-side ingress admission
+ *    filter (ingressAdmission.ts): transmissions from a revoked counterparty die pre-visibility
+ *    with a logged record, also when the peer never received the revoke.
  * 4. Q8: revocation does NOT delete context blocks, embeddings, or audit
  *    rows — evidence and digests persist. Content deletion is the separate
  *    explicit operator action `deleteRevokedRelationshipContent`.

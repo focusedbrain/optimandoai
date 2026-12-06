@@ -9,6 +9,7 @@
  *
  * Negative cases on the same instances: a context_sync signed by a third key set with Alice's
  * kid, a replayed context_sync, and a refresh that skips a link of the sender's chain.
+ * Step 7c: KEM and signing-key rotation by refresh, and the signed revoke on local revocation.
  *
  * Run under Electron's Node ABI (node scripts/vitest-electron.cjs run <thisFile>).
  */
@@ -26,7 +27,8 @@ import { buildContextSyncCapsule, buildRefreshCapsule } from '../capsuleBuilder'
 import { buildTestSession } from '../sessionFactory'
 import { getHandshakePins } from '../peerKeyPins'
 import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
-import { createHandshakeHybridKeys } from '../hybridKeyStore'
+import { createHandshakeHybridKeys, getHandshakeHybridPublicKeys, openItemForHandshake } from '../hybridKeyStore'
+import { decodeKemPublicKeys, sealItem } from '@repo/wr-crypto'
 import { buildWireV4, coreHashV4 } from '../coreV4'
 import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import { HandshakeState } from '../types'
@@ -114,7 +116,8 @@ describe('handshake v4 between two instances over the real relay', () => {
     return emitHandshakeV4(db, flat)
   }
 
-  it('initiate → accept → bilateral context_sync reaches ACTIVE with pinned hybrid keys', async () => {
+  /** initiate → accept → bilateral context_sync over the relay, asserting each step; both ACTIVE. */
+  async function formActive() {
     const alice = session(ALICE)
     const bob = session(BOB)
     const aliceDb = makeDb()
@@ -209,6 +212,32 @@ describe('handshake v4 between two instances over the real relay', () => {
     expect(aliceIn.success, JSON.stringify(aliceIn.handshake_result ?? aliceIn)).toBe(true)
     expect(aliceIn.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
 
+    return { alice, bob, aliceDb, bobDb, hsId, alicePins0, acceptWire, aliceCs, bobCs }
+  }
+
+  /** A refresh from Alice on her chain (as the handshake.refresh RPC builds it). */
+  function aliceRefresh(aliceDb: any, alice: SSOSession, bob: SSOSession, hsId: string, opts: Parameters<typeof emitHandshakeV4>[2] = {}) {
+    const rec = getHandshakeRecord(aliceDb, hsId)!
+    return emitHandshakeV4(
+      aliceDb,
+      buildRefreshCapsule(alice, {
+        handshake_id: hsId,
+        counterpartyUserId: bob.wrdesk_user_id,
+        counterpartyEmail: bob.email,
+        last_seq_sent: rec.last_seq_sent ?? 0,
+        last_seq_received: rec.last_seq_received ?? 0,
+        last_capsule_hash_received: rec.last_capsule_hash_received,
+        context_block_proofs: [],
+        local_public_key: rec.local_public_key!,
+        local_private_key: rec.local_private_key!,
+      }),
+      opts,
+    )
+  }
+
+  it('initiate → accept → bilateral context_sync reaches ACTIVE with pinned hybrid keys', async () => {
+    const { alice, bob, aliceDb, bobDb, hsId, alicePins0, aliceCs } = await formActive()
+
     // ── Negative: replay, forged signer with Alice's kid, skipped chain link. ──
     const replay = await ingest(JSON.stringify(aliceCs.wire), bobDb, bob)
     expect(replay.success).toBe(false)
@@ -223,23 +252,7 @@ describe('handshake v4 between two instances over the real relay', () => {
     expect(forgedIn.success).toBe(false)
     expect(forgedIn.handshake_result?.reason ?? forgedIn.reason).toBe('SIGNATURE_INVALID')
 
-    const refresh = () => {
-      const rec = getHandshakeRecord(aliceDb, hsId)!
-      return emitHandshakeV4(
-        aliceDb,
-        buildRefreshCapsule(alice, {
-          handshake_id: hsId,
-          counterpartyUserId: bob.wrdesk_user_id,
-          counterpartyEmail: bob.email,
-          last_seq_sent: rec.last_seq_sent ?? 0,
-          last_seq_received: rec.last_seq_received ?? 0,
-          last_capsule_hash_received: rec.last_capsule_hash_received,
-          context_block_proofs: [],
-          local_public_key: rec.local_public_key!,
-          local_private_key: rec.local_private_key!,
-        }),
-      )
-    }
+    const refresh = () => aliceRefresh(aliceDb, alice, bob, hsId)
     const skipped = refresh()
     commitSentV4(aliceDb, skipped) // sent but never delivered
     const next = refresh()
@@ -247,5 +260,112 @@ describe('handshake v4 between two instances over the real relay', () => {
     const gapIn = await ingest(JSON.stringify(next.wire), bobDb, bob)
     expect(gapIn.success).toBe(false)
     expect(gapIn.handshake_result?.reason).toBe('INVALID_CHAIN')
+  })
+  it('refresh rotates the KEM set: the peer re-pins it and the old KEM key no longer opens', async () => {
+    const { alice, bob, aliceDb, bobDb, hsId } = await formActive()
+    const oldKem = getHandshakeHybridPublicKeys(aliceDb, hsId)!
+    const sealedToOld = await sealItem(decodeKemPublicKeys(oldKem.kem_keys), 'wr.test.rotation', 'item', { t: 1 }, new Uint8Array([1, 2, 3]))
+
+    // Refresh RPC with KEM rotation; mailed (captured), then carried by the relay to Bob.
+    setSSOSessionProvider(() => alice)
+    mailed.length = 0
+    const r = (await handleHandshakeRPC('handshake.refresh', { handshake_id: hsId, fromAccountId: 'acct-a', rotate_keys: 'kem' }, aliceDb)) as any
+    expect(r.success, JSON.stringify(r)).toBe(true)
+    expect(r.rotated).toEqual({ sig: false, kem: true })
+    const rotWire = JSON.parse(mailed[0].body)
+    expect(rotWire.core.kem_keys).toBeDefined()
+    expect(rotWire.core.next_sig_keys).toBeUndefined()
+    const newKem = getHandshakeHybridPublicKeys(aliceDb, hsId)!
+    expect(newKem.kem_kid).not.toBe(oldKem.kem_kid)
+    expect(newKem.sig_kid).toBe(oldKem.sig_kid)
+    expect(getHandshakePins(aliceDb, hsId)!.local_kem_kid).toBe(newKem.kem_kid)
+
+    expect([200, 202]).toContain(await relayPost(rotWire, ALICE_TOKEN))
+    const bobIn = await ingest(lastStored(hsId)!, bobDb, bob)
+    expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
+    const bobPins = getHandshakePins(bobDb, hsId)!
+    expect(bobPins.peer_kem_kid).toBe(newKem.kem_kid)
+    expect(bobPins.peer_kem_keys).toEqual(newKem.kem_keys)
+
+    // Old-key packages are gone with the old seeds; new-key packages open.
+    await expect(openItemForHandshake(aliceDb, hsId, sealedToOld, 'wr.test.rotation', 'item')).rejects.toThrow()
+    const sealedToNew = await sealItem(decodeKemPublicKeys(bobPins.peer_kem_keys!), 'wr.test.rotation', 'item', { t: 2 }, new Uint8Array([4]))
+    const opened = await openItemForHandshake(aliceDb, hsId, sealedToNew, 'wr.test.rotation', 'item')
+    expect(Array.from(opened.plaintext)).toEqual([4])
+  })
+
+  it('refresh rotates the signing set only when both signatures verify', async () => {
+    const { alice, bob, aliceDb, bobDb, hsId, alicePins0 } = await formActive()
+    const oldKid = alicePins0.local_sig_kid!
+
+    // A rotation whose second signature (by the next key) is broken is refused; pins unchanged.
+    const bad = aliceRefresh(aliceDb, alice, bob, hsId, { rotate: { sig: true } })
+    const badWire = JSON.parse(JSON.stringify(bad.wire))
+    expect(badWire.sig_next).toBeDefined()
+    badWire.sig_next = JSON.parse(JSON.stringify(bad.wire.sig))
+    const badIn = await ingest(JSON.stringify(badWire), bobDb, bob)
+    expect(badIn.success).toBe(false)
+    expect(badIn.handshake_result?.reason).toBe('SIGNATURE_INVALID')
+    expect(getHandshakePins(bobDb, hsId)!.peer_sig_kid).toBe(oldKid)
+
+    // The real rotation (same prepared next set) verifies under both keys and re-pins.
+    const rot = aliceRefresh(aliceDb, alice, bob, hsId, { rotate: { sig: true } })
+    expect(rot.rotation?.next_sig?.sig_kid).toBe(bad.rotation?.next_sig?.sig_kid)
+    expect(rot.wire.core.sig_kid).toBe(oldKid)
+    commitSentV4(aliceDb, rot)
+    const newKid = rot.rotation!.next_sig!.sig_kid
+    expect(getHandshakeHybridPublicKeys(aliceDb, hsId)!.sig_kid).toBe(newKid)
+    const rotIn = await ingest(JSON.stringify(rot.wire), bobDb, bob)
+    expect(rotIn.success, JSON.stringify(rotIn.handshake_result ?? rotIn)).toBe(true)
+    expect(getHandshakePins(bobDb, hsId)!.peer_sig_kid).toBe(newKid)
+
+    // Later capsules are signed by the new key and verify; the old kid is no longer accepted.
+    const after = aliceRefresh(aliceDb, alice, bob, hsId)
+    commitSentV4(aliceDb, after)
+    expect(after.wire.core.sig_kid).toBe(newKid)
+    const staleKid = JSON.parse(JSON.stringify(after.wire))
+    staleKid.core.sig_kid = oldKid
+    const staleIn = await ingest(JSON.stringify(staleKid), bobDb, bob)
+    expect(staleIn.success).toBe(false)
+    expect(staleIn.handshake_result?.reason).toBe('SIGNATURE_INVALID')
+    const afterIn = await ingest(JSON.stringify(after.wire), bobDb, bob)
+    expect(afterIn.success, JSON.stringify(afterIn.handshake_result ?? afterIn)).toBe(true)
+  })
+
+  it('local revocation sends a signed revoke; the peer verifies it and revokes too', async () => {
+    const { alice, bob, aliceDb, bobDb, hsId } = await formActive()
+    // The queue needs a target; delivery itself goes through the relay below.
+    aliceDb.prepare('UPDATE handshakes SET p2p_endpoint = ? WHERE handshake_id = ?').run('http://127.0.0.1:9/beap/ingest', hsId)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('down', { status: 503 }))
+    try {
+      setSSOSessionProvider(() => alice)
+      const rev = (await handleHandshakeRPC('handshake.initiateRevocation', { handshakeId: hsId }, aliceDb)) as any
+      expect(rev.success).toBe(true)
+      expect(rev.peer_notified, JSON.stringify(rev)).toBe(true)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+    expect(getHandshakeRecord(aliceDb, hsId)!.state).toBe(HandshakeState.REVOKED)
+    const row = aliceDb
+      .prepare('SELECT capsule_json FROM outbound_capsule_queue WHERE handshake_id = ? ORDER BY id DESC LIMIT 1')
+      .get(hsId) as { capsule_json: string }
+    const revokeWire = JSON.parse(row.capsule_json)
+    expect(revokeWire.capsule_type).toBe('revoke')
+    expect(Object.keys(revokeWire).sort()).toEqual(['capsule_type', 'core', 'sig'])
+
+    // A revoke signed by anyone else is refused; the real one revokes Bob's side.
+    const mallory = makeDb()
+    createHandshakeHybridKeys(mallory, hsId)
+    const forged = buildWireV4(mallory, { ...(revokeWire.core as Record<string, unknown>), capsule_type: 'revoke' }, { prevCoreHash: revokeWire.core.prev_core_hash })
+    const forgedWire = JSON.parse(JSON.stringify(forged.wire))
+    forgedWire.core.sig_kid = revokeWire.core.sig_kid
+    const forgedIn = await ingest(JSON.stringify(forgedWire), bobDb, bob)
+    expect(forgedIn.success).toBe(false)
+    expect(getHandshakeRecord(bobDb, hsId)!.state).toBe(HandshakeState.ACTIVE)
+
+    expect([200, 202]).toContain(await relayPost(revokeWire, ALICE_TOKEN))
+    const bobIn = await ingest(lastStored(hsId)!, bobDb, bob)
+    expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
+    expect(getHandshakeRecord(bobDb, hsId)!.state).toBe(HandshakeState.REVOKED)
   })
 })

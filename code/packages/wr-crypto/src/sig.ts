@@ -107,6 +107,12 @@ function decodeSignature(json: unknown): { ed25519: Uint8Array; mldsa65: Uint8Ar
 export interface HybridSignOptions {
   /** Known-answer tests only: fixed ML-DSA randomness (32 zero bytes = deterministic variant). */
   mldsaRnd?: Uint8Array
+  /**
+   * When true (default), body.sig_kid must equal the kid of `seeds`. Set false only for an
+   * additional signature by a second key over the same body (a key rotation's `sig_next`); the
+   * verifier uses HybridVerifyOptions.requireBodyKid = false for it.
+   */
+  requireBodyKid?: boolean
 }
 
 /**
@@ -122,7 +128,9 @@ export function hybridSignBody(
 ): HybridSignatureJson {
   const pub = signerPublicKeys(seeds)
   if (body.sig_suite !== SIG_SUITE) throw new WrCryptoError('FORMAT', 'body.sig_suite must be ' + SIG_SUITE)
-  if (body.sig_kid !== signerKid(pub)) throw new WrCryptoError('FORMAT', 'body.sig_kid does not match the signing key')
+  if ((opts.requireBodyKid ?? true) && body.sig_kid !== signerKid(pub)) {
+    throw new WrCryptoError('FORMAT', 'body.sig_kid does not match the signing key')
+  }
   const m = signingInput(type, version, body)
   const { secretKey } = mldsa65Keypair(seeds.mldsa65)
   const sigEd = ed25519Sign(seeds.ed25519, m)

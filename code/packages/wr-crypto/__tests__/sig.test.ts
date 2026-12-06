@@ -164,9 +164,13 @@ describe('WR-SIG/1 negative tests', () => {
 
   it('a second signature by another key over the same body (rotation) verifies only with requireBodyKid=false', () => {
     const { sig, ...body } = signed
-    const sigNext = hybridSignBody(TYPE, 1, body, seeds) // same signer: kid matches
-    hybridVerifyBody(TYPE, 1, body, sigNext, pub, kid)
-    expect(() => hybridVerifyBody(TYPE, 1, body, sig, otherPub, signerKid(otherPub))).toThrow(/SIGNATURE/)
+    // body.sig_kid names the current key; the next key signs the same body.
+    expect(() => hybridSignBody(TYPE, 1, body, other)).toThrow(/FORMAT/)
+    const sigNext = hybridSignBody(TYPE, 1, body, other, { requireBodyKid: false })
+    hybridVerifyBody(TYPE, 1, body, sig, pub, kid)
+    hybridVerifyBody(TYPE, 1, body, sigNext, otherPub, signerKid(otherPub), { requireBodyKid: false })
+    expect(() => hybridVerifyBody(TYPE, 1, body, sigNext, otherPub, signerKid(otherPub))).toThrow(/SIGNATURE/)
+    expect(() => hybridVerifyBody(TYPE, 1, body, sig, otherPub, signerKid(otherPub), { requireBodyKid: false })).toThrow(/SIGNATURE/)
   })
 })
 

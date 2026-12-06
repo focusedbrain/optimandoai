@@ -39,7 +39,7 @@ import {
   type HandshakeCoreV4,
   type HandshakeWireV4,
 } from '@repo/ingestion-core'
-import { getHandshakeHybridPublicKeys, signBodyForHandshake } from './hybridKeyStore'
+import { getHandshakeHybridPublicKeys, signBodyForHandshake, signBodyWithNextSigner, type PendingKeyRotation } from './hybridKeyStore'
 
 /** Flat-capsule fields that never enter a v4 core (the legacy signature and key surface). */
 const NOT_IN_CORE: ReadonlySet<string> = new Set([
@@ -91,6 +91,8 @@ export interface BuildWireV4Options {
   prevCoreHash: string | null
   /** accept only: coreHash of the initiate this side accepts. */
   initiateCoreHash?: string
+  /** refresh only: publish prepared next key set(s) (prepareHandshakeKeyRotation). */
+  rotation?: PendingKeyRotation
 }
 
 export interface BuiltWireV4 {
@@ -111,6 +113,8 @@ export function buildWireV4(db: any, flat: Record<string, unknown>, opts: BuildW
   const keys = getHandshakeHybridPublicKeys(db, handshakeId)
   if (!keys) throw new HandshakeV4Error('NO_KEYS', 'no hybrid key sets for this handshake')
   const firstContact = type === 'initiate' || type === 'accept'
+  const rotation = opts.rotation && (opts.rotation.next_sig || opts.rotation.new_kem) ? opts.rotation : undefined
+  if (rotation && type !== 'refresh') throw new HandshakeV4Error('FORMAT', 'key rotation is carried by a refresh only')
 
   const body: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(flat)) {
@@ -124,10 +128,15 @@ export function buildWireV4(db: any, flat: Record<string, unknown>, opts: BuildW
     sig_kid: keys.sig_kid,
     ...(firstContact ? { sig_keys: keys.sig_keys, kem_keys: keys.kem_keys } : {}),
     ...(type === 'accept' ? { initiate_core_hash: opts.initiateCoreHash } : {}),
+    ...(rotation?.next_sig ? { next_sig_keys: rotation.next_sig.sig_keys } : {}),
+    ...(rotation?.new_kem ? { kem_keys: rotation.new_kem.kem_keys } : {}),
   })
   const core = jsonClean(body) as HandshakeCoreV4
   const sig = signBodyForHandshake(db, handshakeId, HANDSHAKE_CORE_OBJECT_TYPE, HANDSHAKE_CORE_VERSION, core)
-  const wire = { capsule_type: type, core, sig } as HandshakeWireV4
+  const sigNext = rotation?.next_sig
+    ? signBodyWithNextSigner(db, handshakeId, HANDSHAKE_CORE_OBJECT_TYPE, HANDSHAKE_CORE_VERSION, core)
+    : undefined
+  const wire = { capsule_type: type, core, sig, ...(sigNext ? { sig_next: sigNext } : {}) } as HandshakeWireV4
   const parsed = parseHandshakeV4Wire(wire)
   if (!parsed.ok) throw new HandshakeV4Error('FORMAT', `built capsule is not valid v4: ${parsed.reason}`)
   return { wire, coreHash: coreHashV4(core), sigKid: keys.sig_kid, kemKid: keys.kem_kid }

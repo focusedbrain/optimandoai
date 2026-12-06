@@ -131,7 +131,10 @@ export function parseHandshakeV4Wire(raw: unknown): HandshakeV4ParseResult {
   } else {
     if (typeof core.prev_core_hash !== 'string' || !HEX64.test(core.prev_core_hash)) return fail('core.prev_core_hash must be 64 lowercase hex')
     if (core.sig_keys !== undefined) return fail('core.sig_keys only on initiate and accept (rotation uses next_sig_keys)')
-    if (core.kem_keys !== undefined && (!isObj(core.kem_keys) || !exactMembers(core.kem_keys, KEM_KEYS_LEN))) return fail('core.kem_keys malformed')
+    if (core.kem_keys !== undefined) {
+      if (type !== 'refresh') return fail('core.kem_keys after first contact only on refresh (KEM rotation)')
+      if (!isObj(core.kem_keys) || !exactMembers(core.kem_keys, KEM_KEYS_LEN)) return fail('core.kem_keys malformed')
+    }
   }
   if (type === 'accept') {
     if (typeof core.initiate_core_hash !== 'string' || !HEX64.test(core.initiate_core_hash)) return fail('core.initiate_core_hash must be 64 lowercase hex')

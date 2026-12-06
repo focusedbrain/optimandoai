@@ -70,6 +70,12 @@ describe('parseHandshakeV4Wire', () => {
     expect(reason(wire('initiate', { sig_keys: { ed25519: b64u(31), mldsa65: b64u(1952) } }))).toMatch(/sig_keys/)
   })
 
+  it('allows a new KEM key set after first contact on refresh only', () => {
+    const kem = { kem_keys: { x25519: b64u(32), mlkem768: b64u(1184) } }
+    expect(reason(wire('refresh', kem))).toBe('ok')
+    for (const t of ['context_sync', 'revoke']) expect(reason(wire(t, kem)), t).toMatch(/only on refresh/)
+  })
+
   it('binds accept to an initiate hash and refresh to a previous core', () => {
     const a = wire('accept')
     delete (a.core as any).initiate_core_hash

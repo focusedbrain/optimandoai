@@ -12,7 +12,13 @@
  * advance the chain.
  */
 import { buildWireV4, type BuiltWireV4 } from './coreV4'
-import { createHandshakeHybridKeys, getHandshakeHybridPublicKeys } from './hybridKeyStore'
+import {
+  commitHandshakeKeyRotation,
+  createHandshakeHybridKeys,
+  getHandshakeHybridPublicKeys,
+  prepareHandshakeKeyRotation,
+  type PendingKeyRotation,
+} from './hybridKeyStore'
 import { getHandshakePins, setHandshakeV4Local } from './peerKeyPins'
 import { getHandshakeRecord } from './db'
 import { applyContextSyncInternalRoutingFromRecord } from './internalRelayOutboundGuards'
@@ -21,6 +27,13 @@ import { getCanonicalRelayDeviceId } from '../p2p/relayDeviceBinding'
 export interface EmittedV4 extends BuiltWireV4 {
   seq: number
   handshakeId: string
+  /** refresh with a key rotation: the published next set(s); they become current on commit. */
+  rotation?: PendingKeyRotation
+}
+
+export interface EmitV4Options {
+  /** refresh only: rotate this side's signing and/or KEM key set (design 3.3). */
+  rotate?: { sig?: boolean; kem?: boolean }
 }
 
 export class HandshakeEmitError extends Error {
@@ -40,7 +53,7 @@ export function ensureLocalHybridKeys(db: any, handshakeId: string) {
 
 const HEX64 = /^[0-9a-f]{64}$/
 
-export function emitHandshakeV4(db: any, capsule: object): EmittedV4 {
+export function emitHandshakeV4(db: any, capsule: object, opts: EmitV4Options = {}): EmittedV4 {
   if (!db) throw new HandshakeEmitError('NO_DB', 'a database is required to sign handshake capsules')
   const flat: Record<string, unknown> = { ...(capsule as Record<string, unknown>) }
   const type = flat.capsule_type
@@ -76,8 +89,14 @@ export function emitHandshakeV4(db: any, capsule: object): EmittedV4 {
   }
   flat.seq = seq
 
-  const built = buildWireV4(db, flat, { prevCoreHash, initiateCoreHash })
-  return { ...built, seq, handshakeId }
+  let rotation: PendingKeyRotation | undefined
+  if (opts.rotate?.sig || opts.rotate?.kem) {
+    if (type !== 'refresh') throw new HandshakeEmitError('BAD_CAPSULE', 'key rotation is carried by a refresh only')
+    rotation = prepareHandshakeKeyRotation(db, handshakeId, { sig: !!opts.rotate.sig, kem: !!opts.rotate.kem })
+  }
+
+  const built = buildWireV4(db, flat, { prevCoreHash, initiateCoreHash, rotation })
+  return { ...built, seq, handshakeId, ...(rotation ? { rotation } : {}) }
 }
 
 /**
@@ -88,6 +107,13 @@ export function commitSentV4(db: any, e: EmittedV4): void {
   db.prepare(
     'UPDATE handshakes SET last_seq_sent = ?, last_capsule_hash_sent = ? WHERE handshake_id = ? AND last_seq_sent <= ?',
   ).run(e.seq, e.coreHash, e.handshakeId, e.seq)
+  if (e.rotation) {
+    commitHandshakeKeyRotation(db, e.handshakeId, { sig: !!e.rotation.next_sig, kem: !!e.rotation.new_kem })
+    setHandshakeV4Local(db, e.handshakeId, {
+      ...(e.rotation.next_sig ? { local_sig_kid: e.rotation.next_sig.sig_kid } : {}),
+      ...(e.rotation.new_kem ? { local_kem_kid: e.rotation.new_kem.kem_kid } : {}),
+    })
+  }
   const type = e.wire.capsule_type
   if (type === 'initiate' || type === 'accept') {
     setHandshakeV4Local(db, e.handshakeId, {

@@ -35,6 +35,7 @@ import {
   buildInitiateCapsuleWithContent,
   buildAcceptCapsule,
   buildRefreshCapsule,
+  buildRevokeCapsule,
   buildContextSyncCapsuleWithContent,
 } from './capsuleBuilder'
 import { submitCapsuleViaRpc, deserializeCapsuleToRawInput } from './capsuleTransport'
@@ -115,7 +116,7 @@ import { processIncomingInput } from '../ingestion/ingestionPipeline'
 import { replayBufferedContextSync } from '../p2p/coordinationWs'
 import { canonicalRebuild } from './canonicalRebuild'
 import { verifyWireV4, viewFromCoreV4 } from './coreV4'
-import { commitSentV4, emitHandshakeV4, HandshakeEmitError } from './outboundV4'
+import { commitSentV4, emitHandshakeV4, HandshakeEmitError, type EmittedV4 } from './outboundV4'
 import { getHandshakePins } from './peerKeyPins'
 import { semanticSearch } from './embeddings'
 import { SEMANTIC_SEARCH_LOG_TAG } from './contextRetrievalTypes'
@@ -742,6 +743,58 @@ function getCounterpartyEmail(record: HandshakeRecord, session: SSOSession): str
 }
 
 /**
+ * Handshake v4: queue a signed capsule for the peer (its P2P endpoint, else the coordination
+ * relay), record it as sent, and start a drain. For capsules sent without an email account.
+ */
+function enqueueV4ToPeer(db: any, record: HandshakeRecord, emitted: EmittedV4): { enqueued: boolean; error?: string } {
+  const endpoint = record.p2p_endpoint?.trim() || getEffectiveRelayEndpoint(getP2PConfig(db), null)
+  if (!endpoint) return { enqueued: false, error: 'NO_P2P_ENDPOINT' }
+  const enq = enqueueOutboundCapsule(db, record.handshake_id, endpoint, emitted.wire)
+  if (!enq.enqueued) return { enqueued: false, error: (enq as { invariant?: string }).invariant ?? 'ENQUEUE_FAILED' }
+  commitSentV4(db, emitted)
+  processOutboundQueue(db, _getOidcToken).catch((e) => logProcessOutboundQueueFailure(`handshake.v4[${record.handshake_id}]`, e))
+  return { enqueued: true }
+}
+
+/**
+ * Design 3.3: local revocation sends a revoke signed by this side's key to the peer (best effort;
+ * the local revocation never depends on it). Needs a sent chain on this handshake: an acceptor
+ * that never accepted has nothing the peer could verify and sends nothing.
+ */
+function sendRevokeToPeer(db: any, session: SSOSession, handshakeId: string): { sent: boolean; reason?: string } {
+  try {
+    const record = getHandshakeRecord(db, handshakeId)
+    if (!record || record.state === HS.REVOKED) return { sent: false, reason: 'NO_RECORD' }
+    if (!getHandshakePins(db, handshakeId)?.local_sig_kid) return { sent: false, reason: 'NO_V4_KEYS' }
+    const localPub = record.local_public_key ?? ''
+    const localPriv = record.local_private_key ?? ''
+    if (!localPub || !localPriv) return { sent: false, reason: 'NO_LEGACY_KEYS' } // builder still signs legacy until 7e
+    const peerIsAcceptor = record.initiator.wrdesk_user_id === session.wrdesk_user_id
+    const counterpartyUserId = peerIsAcceptor ? record.acceptor?.wrdesk_user_id ?? '' : record.initiator.wrdesk_user_id
+    let localDev: string | undefined
+    try { localDev = getLocalDeviceIdForRelay() } catch { localDev = undefined }
+    const flat = buildRevokeCapsule(session, {
+      handshake_id: handshakeId,
+      counterpartyUserId,
+      counterpartyEmail: getCounterpartyEmail(record, session),
+      last_seq_sent: record.last_seq_sent ?? 0,
+      last_seq_received: record.last_seq_received,
+      last_capsule_hash_received: record.last_capsule_hash_received,
+      local_public_key: localPub,
+      local_private_key: localPriv,
+      ...(internalRelayCapsuleWireOptsFromRecord(record, localDev) ?? {}),
+    })
+    const emitted = emitHandshakeV4(db, flat)
+    const r = enqueueV4ToPeer(db, record, emitted)
+    return r.enqueued ? { sent: true } : { sent: false, reason: r.error }
+  } catch (err) {
+    const reason = err instanceof HandshakeEmitError ? err.code : 'BUILD_FAILED'
+    console.warn('[HANDSHAKE] revoke not sent to peer:', { handshake_id: handshakeId, reason })
+    return { sent: false, reason }
+  }
+}
+
+/**
  * Display-only projection of a staged Connect offer for the pending list.
  * NOT a relationship row — nothing is persisted; `connect_offer_id` marks it
  * so accept/decline route through the consent gate. `connect_offer_preview`
@@ -1001,10 +1054,11 @@ export async function handleHandshakeRPC(
             return { type: 'revocation-result', success: true, reason: ReasonCode.OK }
           }
         }
-        // Phase 4 (V5): silent revocation — no peer-notify capsule; the
-        // receiver-side ingress filter is the sole enforcement [VII.10.7.2].
+        // Handshake v4 (design 3.3): the peer receives a signed revoke (best effort, queued
+        // before the local state changes); the receiver-side ingress filter stays in force.
+        const peer = sendRevokeToPeer(db, session, handshakeId)
         await revokeHandshake(db, handshakeId, 'local-user', session.wrdesk_user_id)
-        return { type: 'revocation-result', success: true, reason: ReasonCode.OK }
+        return { type: 'revocation-result', success: true, reason: ReasonCode.OK, peer_notified: peer.sent, ...(peer.reason ? { peer_notify_reason: peer.reason } : {}) }
       } catch {
         return { type: 'revocation-result', success: false, reason: ReasonCode.INTERNAL_ERROR }
       }
@@ -3158,10 +3212,15 @@ export async function handleHandshakeRPC(
     }
 
     case 'handshake.refresh': {
-      const { handshake_id, context_block_proofs, fromAccountId } = params as {
+      const { handshake_id, context_block_proofs, fromAccountId, rotate_keys } = params as {
         handshake_id: string
         context_block_proofs?: ContextBlockProof[]
         fromAccountId: string
+        /** Handshake v4 key rotation carried by this refresh (design 3.3). */
+        rotate_keys?: 'sig' | 'kem' | 'both'
+      }
+      if (rotate_keys !== undefined && rotate_keys !== 'sig' && rotate_keys !== 'kem' && rotate_keys !== 'both') {
+        return { success: false, error: 'rotate_keys must be sig, kem or both' }
       }
 
       if (!handshake_id) {
@@ -3224,21 +3283,28 @@ export async function handleHandshakeRPC(
 
       // Handshake v4: signed wire, next link of this side's chain. The capsule is not fed to the
       // local pipeline (it is our own; it would never verify against the peer's pinned keys).
-      const v4Refresh = emitHandshakeV4(db, capsule)
+      // A rotation becomes current on this side only once the refresh has left (commitSentV4).
+      const v4Refresh = emitHandshakeV4(db, capsule, {
+        rotate: rotate_keys ? { sig: rotate_keys !== 'kem', kem: rotate_keys !== 'sig' } : undefined,
+      })
       let emailResult: any = null
+      let localResult: { success: boolean; error?: string }
       if (fromAccountId && counterpartyEmail) {
         emailResult = await sendCapsuleViaEmail(fromAccountId, counterpartyEmail, v4Refresh.wire)
+        if (emailResult?.success) commitSentV4(db, v4Refresh)
+        localResult = emailResult?.success ? { success: true } : { success: false, error: emailResult?.error ?? 'Email delivery failed' }
+      } else {
+        // No mail account: the peer's P2P endpoint or the coordination relay.
+        const q = enqueueV4ToPeer(db, record, v4Refresh)
+        localResult = q.enqueued ? { success: true } : { success: false, error: q.error }
       }
-      if (emailResult?.success) commitSentV4(db, v4Refresh)
-      const localResult = emailResult?.success
-        ? { success: true }
-        : { success: false, error: emailResult?.error ?? 'No delivery: refresh needs an email account' }
 
       return {
         type: 'handshake-refresh-result',
         success: localResult.success,
         handshake_id,
         capsule_hash: v4Refresh.coreHash,
+        ...(v4Refresh.rotation ? { rotated: { sig: !!v4Refresh.rotation.next_sig, kem: !!v4Refresh.rotation.new_kem } } : {}),
         email_sent: emailResult?.success ?? false,
         email_error: emailResult?.error,
         local_result: localResult,
@@ -4018,8 +4084,9 @@ export function registerHandshakeRoutes(app: any, getDb: () => any): void {
       const db = getDb()
       if (!db) return res.status(503).json({ error: 'vault_locked' })
       const session = _getSession()
+      const peer = session ? sendRevokeToPeer(db, session, req.params.id) : { sent: false }
       await revokeHandshake(db, req.params.id, 'local-user', session?.wrdesk_user_id)
-      res.json({ success: true })
+      res.json({ success: true, peer_notified: peer.sent })
     } catch (err: any) {
       res.status(500).json({ error: err?.message })
     }
