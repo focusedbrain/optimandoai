@@ -38,6 +38,8 @@ import {
   type SourceType,
 } from '@repo/ingestion-core'
 import type { FormationMeta } from './coreStore'
+import { loadSqlite, openEncrypted, setAsideDb } from '../db/sqlite'
+import { createWrappedKey, loadWrappedKey } from '../db/wrappedKey'
 import type { HandshakeCapsuleWire } from './capsuleBuilder'
 import type { SigningKeypair } from './signatureKeys'
 import type { SSOSession, HandshakeRecord, BeapKeyAgreementMaterial } from './types'
@@ -77,7 +79,9 @@ import {
 // ── Staging DB provider ───────────────────────────────────────────────────────
 // The staging store lives in its OWN SQLite file, outside both relationship
 // DB handles (vault DB and frozen ledger). main.ts may override the provider;
-// the default opens <userProfile>/.opengiraffe/connect-offers.db lazily.
+// the default opens <userProfile>/.opengiraffe/connect-offers.db lazily,
+// encrypted with its own safeStorage-wrapped key (connect-offers.key). Without
+// the key file an existing database cannot be read and is set aside.
 
 let _stagingDbProvider: (() => any) | null = null
 let _defaultStagingDb: any = null
@@ -89,17 +93,30 @@ export function setConnectOfferDbProvider(provider: (() => any) | null): void {
 export function getConnectOfferDb(): any {
   if (_stagingDbProvider) return _stagingDbProvider()
   if (!_defaultStagingDb) {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const Database = require('better-sqlite3')
     if (process.env.VITEST) {
       // Test runs must never stage offers into the developer's real profile
       // DB (they would leak into the app's pending list and across runs).
+      const Database = loadSqlite()
       _defaultStagingDb = new Database(':memory:')
     } else {
       const dir = path.join(process.env.USERPROFILE || process.env.HOME || '.', '.opengiraffe')
       fs.mkdirSync(dir, { recursive: true })
-      _defaultStagingDb = new Database(path.join(dir, 'connect-offers.db'))
-      _defaultStagingDb.pragma('journal_mode = WAL')
+      const dbPath = path.join(dir, 'connect-offers.db')
+      const keyPath = path.join(dir, 'connect-offers.key')
+      let key = loadWrappedKey(keyPath)
+      if (!key) {
+        if (fs.existsSync(dbPath)) setAsideDb(dbPath, 'nokey')
+        key = createWrappedKey(keyPath)
+      }
+      try {
+        _defaultStagingDb = openEncrypted(dbPath, key)
+      } catch (e: any) {
+        if (e?.code !== 'PLAINTEXT_FILE') throw e
+        setAsideDb(dbPath, 'plaintext')
+        _defaultStagingDb = openEncrypted(dbPath, key)
+      } finally {
+        key.fill(0)
+      }
     }
   }
   return _defaultStagingDb
