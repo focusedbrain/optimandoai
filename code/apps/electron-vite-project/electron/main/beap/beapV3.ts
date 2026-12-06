@@ -517,7 +517,7 @@ export async function openQBeapV3(raw: unknown, binding: OpenQBeapV3Binding): Pr
   let poae: PoaeRecordV2 | null = null
   if ('poae' in pkg) {
     poae = verifyPoaeRecordV2(pkg.poae, binding.peerSigKeys, binding.peerSigKid)
-    const expect = poaeFields(header as unknown as QBeapV3Header, payload.ct_sha256 as string[], pkg.inner as AeadBox)
+    const expect = poaeFields(header as unknown as QBeapV3Header, payload.ct_sha256 as string[], pkg.inner as unknown as AeadBox)
     const ok =
       poae.type === 'sender' &&
       poae.handshake_id === header.handshake_id &&
