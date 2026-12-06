@@ -639,7 +639,7 @@ function openAuthenticated(
  *   1. legacy handshakes keep the private key on the record (`local_x25519_private_key_b64`);
  *   2. post device-key migration it lives in the orchestrator-DB device key store
  *      (`getDeviceX25519KeyPair`, key_id `x25519_device_v1`), mirroring
- *      `decryptQBeapPackage.ts` and `ipc.ts` `beap.deriveSharedSecret`.
+ *      `decryptQBeapPackage.ts`. (Sealed RPC v3 replaces this in step 11.)
  *
  * Works in BOTH directions (sandbox opening the host's request; host opening the sandbox's
  * result) because each device opens with its own static device key. Fail-closed: if neither

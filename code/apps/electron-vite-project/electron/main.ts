@@ -3448,14 +3448,6 @@ app.whenReady().then(async () => {
         return (await handleIngestionRPC(method, p, db, ssoSession)) as Record<string, unknown>
       }
 
-      // beap.* methods (device key operations) — no vault or VSBT required.
-      // Reads from the orchestrator device_keys table via deviceKeyStore; the ledger DB
-      // argument is accepted by handleHandshakeRPC but unused by the beap.* cases.
-      if (method.startsWith('beap.')) {
-        const db = await getLedgerDbOrOpen()
-        return (await handleHandshakeRPC(method, p, db)) as Record<string, unknown>
-      }
-
       // Internal Sandbox clone targets: handshake ledger + SSO session (same as `handshake:list`).
       // No VSBT / vault unlock — see product invariant “Sandbox target discovery is ledger-based”.
       if (method === 'internalSandboxes.listAvailable') {
@@ -3609,8 +3601,8 @@ app.whenReady().then(async () => {
     })
 
     /**
-     * PQ HTTP auth for localhost orchestrator (e.g. POST /api/crypto/pq/mlkem768/encapsulate).
-     * Extension gets X-Launch-Secret via WebSocket; Electron renderer gets it only through this IPC + preload.
+     * X-Launch-Secret header for the renderer's localhost HTTP calls (orchestrator, LLM, parser).
+     * Extension gets it via WebSocket; the Electron renderer gets it only through this IPC + preload.
      */
     ipcMain.handle('crypto:getPqHeaders', async () => {
       return { 'X-Launch-Secret': launchSecretHex() }
@@ -3653,26 +3645,6 @@ app.whenReady().then(async () => {
       } catch (err: any) {
         return { success: false, error: err?.message ?? 'Send failed' }
       }
-    })
-
-    /** Read the X25519 device public key from the orchestrator DB — no private key exposed. */
-    ipcMain.handle('beap:getDevicePublicKey', async () => {
-      const db = await getLedgerDbOrOpen()
-      return handleHandshakeRPC('beap.getDevicePublicKey', {}, db)
-    })
-
-    /** X25519 ECDH in main process — private key never leaves main. Returns 32-byte shared secret. */
-    ipcMain.handle('beap:deriveSharedSecret', async (_e, args: unknown) => {
-      const db = await getLedgerDbOrOpen()
-      const a = args && typeof args === 'object' ? (args as Record<string, unknown>) : {}
-      return handleHandshakeRPC(
-        'beap.deriveSharedSecret',
-        {
-          peerPublicKeyB64: typeof a.peerPublicKeyB64 === 'string' ? a.peerPublicKeyB64 : '',
-          handshakeId: typeof a.handshakeId === 'string' ? a.handshakeId : '(unknown)',
-        },
-        db,
-      )
     })
 
     ipcMain.handle('handshake:submitCapsule', async (_e, jsonString: string) => {
@@ -5985,60 +5957,6 @@ app.whenReady().then(async () => {
     console.error('[BOOT] Failed to start early HTTP bridge:', err)
   }
 
-// ── Device key migration helper ───────────────────────────────────────────────
-/**
- * Build a WS-backed ExtensionRpcSender and run device key migration.
- * Returns true if migration completed, false if deferred (no extension connected).
- * Only the first connected socket is used for the export request.
- */
-async function runDeviceKeyMigration(
-  migrateDeviceKeyFromExtension: (sendRpc: any) => Promise<boolean>,
-  clients: any[],
-): Promise<boolean> {
-  if (!(globalThis as any).__og_beap_export_callbacks__) {
-    ;(globalThis as any).__og_beap_export_callbacks__ = new Map()
-  }
-
-  const sendRpc = clients.length > 0
-    ? async (method: string, _params: Record<string, unknown>): Promise<Record<string, unknown> | null> => {
-        if (method === 'beap.deleteDeviceKey') {
-          const msg = JSON.stringify({ type: 'BEAP_DELETE_DEVICE_KEY' })
-          for (const sock of clients) {
-            try { if (sock.readyState === 1) sock.send(msg) } catch {}
-          }
-          return { ok: true }
-        }
-        if (method !== 'beap.exportDeviceKey') return null
-        const requestId = `beap-export-${Date.now()}-${Math.random().toString(36).slice(2)}`
-        return new Promise<Record<string, unknown> | null>((resolve) => {
-          const timer = setTimeout(() => {
-            ;(globalThis as any).__og_beap_export_callbacks__?.delete(requestId)
-            resolve(null)
-          }, 8000)
-          ;(globalThis as any).__og_beap_export_callbacks__.set(requestId, (data: any) => {
-            clearTimeout(timer)
-            if (data.found && data.publicKeyB64 && data.privateKeyB64) {
-              resolve({ found: true, publicKeyB64: data.publicKeyB64, privateKeyB64: data.privateKeyB64 })
-            } else {
-              resolve({ found: false })
-            }
-          })
-          // Use only the first ready socket to avoid duplicate responses
-          const sock = clients.find(s => s.readyState === 1)
-          if (sock) {
-            try { sock.send(JSON.stringify({ type: 'BEAP_EXPORT_DEVICE_KEY', requestId })) } catch {}
-          } else {
-            clearTimeout(timer)
-            ;(globalThis as any).__og_beap_export_callbacks__?.delete(requestId)
-            resolve(null)
-          }
-        })
-      }
-    : null
-
-  return migrateDeviceKeyFromExtension(sendRpc)
-}
-
   // WS bridge for extension (127.0.0.1:51247) with safe startup
   try {
     console.log('[MAIN] ===== ATTEMPTING TO START WEBSOCKET SERVER =====')
@@ -6102,21 +6020,6 @@ async function runDeviceKeyMigration(
         socket.__wrPaired = true
         try { wsClients.push(socket) } catch {}
 
-        // Retry deferred device key migration now that an extension client is connected
-        if ((globalThis as any).__og_device_key_migration_pending__) {
-          ;(globalThis as any).__og_device_key_migration_pending__ = false
-          setTimeout(async () => {
-            try {
-              const { migrateDeviceKeyFromExtension } = await import('./main/device-keys/deviceKeyMigration')
-              const completed = await runDeviceKeyMigration(migrateDeviceKeyFromExtension, wsClients)
-              if (!completed) {
-                ;(globalThis as any).__og_device_key_migration_pending__ = true
-              }
-            } catch (err) {
-              console.error('[MAIN] Device key migration retry failed:', err)
-            }
-          }, 1500) // brief delay to let extension finish its own startup
-        }
         // Send immediate handshake message with the per-launch HTTP auth secret.
         // The extension background script stores this and attaches it as
         // X-Launch-Secret on every HTTP request to 127.0.0.1:51248.
@@ -6346,20 +6249,6 @@ async function runDeviceKeyMigration(
               return
             }
 
-            // ===== BEAP RPC HANDLING (device keys — no vault lock required) =====
-            if (msg.method && msg.method.startsWith('beap.')) {
-              console.log('[MAIN] Processing beap RPC:', msg.method)
-              try {
-                const db = getLedgerDb()
-                const response = await handleHandshakeRPC(msg.method, msg.params || {}, db)
-                socket.send(JSON.stringify({ id: msg.id, ...response }))
-              } catch (error: any) {
-                console.error('[MAIN] beap RPC error:', error)
-                socket.send(JSON.stringify({ id: msg.id, success: false, error: error.message || 'Unknown error' }))
-              }
-              return
-            }
-
             // ===== INGESTION RPC HANDLING =====
             if (msg.method && msg.method.startsWith('ingestion.')) {
               console.log('[MAIN] Processing ingestion RPC:', msg.method)
@@ -6404,17 +6293,6 @@ async function runDeviceKeyMigration(
                     phase: typeof msg.phase === 'string' ? msg.phase : undefined,
                   })
                 }
-              }
-              return
-            }
-
-            // ===== BEAP EXPORT DEVICE KEY RESPONSE (migration, Electron-side callback) =====
-            if (msg.type === 'BEAP_EXPORT_DEVICE_KEY_RESPONSE') {
-              const reqId = typeof msg.requestId === 'string' ? msg.requestId : ''
-              const cb = (globalThis as any).__og_beap_export_callbacks__?.get?.(reqId)
-              if (cb) {
-                (globalThis as any).__og_beap_export_callbacks__.delete(reqId)
-                cb(msg)
               }
               return
             }
@@ -7345,7 +7223,6 @@ async function runDeviceKeyMigration(
     const AUTH_EXEMPT_PATHS = new Set([
       '/api/health',               // Lightweight liveness probe, returns no sensitive data
       '/api/orchestrator/status',  // Availability check for getActiveAdapter (before WebSocket handshake)
-      '/api/crypto/pq/status',     // ML-KEM availability probe (boolean only; no secrets). Extension may call before WS supplies X-Launch-Secret; POST /mlkem768/* still require auth
       // Localhost-only: merge still requires matching inbox row + exact package JSON (or handshake fallback).
       '/api/inbox/merge-depackaged',
     ])
@@ -11750,198 +11627,6 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
         res.status(500).json({ 
           success: false, 
           error: error.message || 'Failed to rasterize PDF'
-        })
-      }
-    })
-    
-    // =================================================================
-    // Post-Quantum KEM Endpoints (ML-KEM-768)
-    // =================================================================
-    // Per canon A.3.054.10: "uses post-quantum encryption as the default for qBEAP"
-    // Per canon A.3.13: ".qBEAP MUST be encrypted using post-quantum-ready end-to-end cryptography"
-    
-    // GET /api/crypto/pq/status - Check if PQ crypto is available
-    httpApp.get('/api/crypto/pq/status', async (_req, res) => {
-      try {
-        // Dynamic import of @noble/post-quantum/ml-kem
-        const pq = await import('@noble/post-quantum/ml-kem')
-        const mlKem768Available = typeof pq.ml_kem768?.encapsulate === 'function'
-        
-        res.json({
-          success: true,
-          pq: {
-            available: mlKem768Available,
-            kem: 'ML-KEM-768',
-            library: '@noble/post-quantum',
-            version: '0.2.1'
-          }
-        })
-      } catch (error: any) {
-        console.error('[PQ-KEM] Error checking PQ status:', error.message)
-        res.json({
-          success: true,
-          pq: {
-            available: false,
-            kem: 'ML-KEM-768',
-            error: error.message || 'PQ library not available'
-          }
-        })
-      }
-    })
-    
-    // POST /api/crypto/pq/mlkem768/keypair - Generate a new ML-KEM-768 keypair
-    httpApp.post('/api/crypto/pq/mlkem768/keypair', async (_req, res) => {
-      try {
-        const pq = await import('@noble/post-quantum/ml-kem')
-        
-        // Generate keypair
-        const keypair = pq.ml_kem768.keygen()
-        
-        // Encode to base64
-        const publicKeyB64 = Buffer.from(keypair.publicKey).toString('base64')
-        const secretKeyB64 = Buffer.from(keypair.secretKey).toString('base64')
-        
-        // TODO: In production, store secretKey in vault with a keyId
-        // For MVP, return it (caller should store securely)
-        const keyId = `pq_mlkem768_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`
-        
-        console.log(`[PQ-KEM] Generated ML-KEM-768 keypair: ${keyId}`)
-        
-        res.json({
-          success: true,
-          kem: 'ML-KEM-768',
-          keyId,
-          publicKeyB64,
-          // WARNING: secretKeyB64 should be stored in vault in production
-          // Returning here for MVP only
-          secretKeyB64
-        })
-      } catch (error: any) {
-        console.error('[PQ-KEM] Error generating keypair:', error.message)
-        res.status(500).json({
-          success: false,
-          error: error.message || 'Failed to generate ML-KEM-768 keypair'
-        })
-      }
-    })
-    
-    // POST /api/crypto/pq/mlkem768/encapsulate - Encapsulate a shared secret
-    // Sender-side operation: creates ciphertext + shared secret using recipient's public key
-    httpApp.post('/api/crypto/pq/mlkem768/encapsulate', async (req, res) => {
-      try {
-        const { peerPublicKeyB64 } = req.body
-        
-        if (!peerPublicKeyB64 || typeof peerPublicKeyB64 !== 'string') {
-          res.status(400).json({
-            success: false,
-            error: 'peerPublicKeyB64 is required (base64-encoded ML-KEM-768 public key)'
-          })
-          return
-        }
-        
-        const pq = await import('@noble/post-quantum/ml-kem')
-        
-        // Decode peer's public key
-        const peerPublicKey = new Uint8Array(Buffer.from(peerPublicKeyB64, 'base64'))
-        
-        // Validate key size (ML-KEM-768 public key is 1184 bytes)
-        if (peerPublicKey.length !== 1184) {
-          res.status(400).json({
-            success: false,
-            error: `Invalid ML-KEM-768 public key size: expected 1184 bytes, got ${peerPublicKey.length}`
-          })
-          return
-        }
-        
-        // Encapsulate: generates ciphertext and shared secret
-        const { cipherText, sharedSecret } = pq.ml_kem768.encapsulate(peerPublicKey)
-        
-        // Encode results to base64
-        const ciphertextB64 = Buffer.from(cipherText).toString('base64')
-        const sharedSecretB64 = Buffer.from(sharedSecret).toString('base64')
-        
-        // DO NOT log shared secret (security requirement)
-        console.log(`[PQ-KEM] ML-KEM-768 encapsulation successful (ciphertext: ${cipherText.length} bytes)`)
-        
-        res.json({
-          success: true,
-          kem: 'ML-KEM-768',
-          ciphertextB64,
-          sharedSecretB64
-        })
-      } catch (error: any) {
-        console.error('[PQ-KEM] Error during encapsulation:', error.message)
-        res.status(500).json({
-          success: false,
-          error: error.message || 'Failed to encapsulate with ML-KEM-768'
-        })
-      }
-    })
-    
-    // POST /api/crypto/pq/mlkem768/decapsulate - Decapsulate a shared secret
-    // Recipient-side operation: recovers shared secret using local secret key
-    httpApp.post('/api/crypto/pq/mlkem768/decapsulate', async (req, res) => {
-      try {
-        const { ciphertextB64, secretKeyB64 } = req.body
-        
-        if (!ciphertextB64 || typeof ciphertextB64 !== 'string') {
-          res.status(400).json({
-            success: false,
-            error: 'ciphertextB64 is required (base64-encoded ML-KEM-768 ciphertext)'
-          })
-          return
-        }
-        
-        if (!secretKeyB64 || typeof secretKeyB64 !== 'string') {
-          res.status(400).json({
-            success: false,
-            error: 'secretKeyB64 is required (base64-encoded ML-KEM-768 secret key)'
-          })
-          return
-        }
-        
-        const pq = await import('@noble/post-quantum/ml-kem')
-        
-        // Decode inputs
-        const ciphertext = new Uint8Array(Buffer.from(ciphertextB64, 'base64'))
-        const secretKey = new Uint8Array(Buffer.from(secretKeyB64, 'base64'))
-        
-        // Validate sizes
-        if (ciphertext.length !== 1088) {
-          res.status(400).json({
-            success: false,
-            error: `Invalid ML-KEM-768 ciphertext size: expected 1088 bytes, got ${ciphertext.length}`
-          })
-          return
-        }
-        
-        if (secretKey.length !== 2400) {
-          res.status(400).json({
-            success: false,
-            error: `Invalid ML-KEM-768 secret key size: expected 2400 bytes, got ${secretKey.length}`
-          })
-          return
-        }
-        
-        // Decapsulate: recover shared secret
-        const sharedSecret = pq.ml_kem768.decapsulate(ciphertext, secretKey)
-        
-        // Encode result to base64
-        const sharedSecretB64 = Buffer.from(sharedSecret).toString('base64')
-        
-        // DO NOT log shared secret (security requirement)
-        console.log(`[PQ-KEM] ML-KEM-768 decapsulation successful`)
-        
-        res.json({
-          success: true,
-          kem: 'ML-KEM-768',
-          sharedSecretB64
-        })
-      } catch (error: any) {
-        console.error('[PQ-KEM] Error during decapsulation:', error.message)
-        res.status(500).json({
-          success: false,
-          error: error.message || 'Failed to decapsulate with ML-KEM-768'
         })
       }
     })

@@ -36,7 +36,7 @@ import {
   type SandboxDecryptOptions,
 } from '../beap-messages/sandbox'
 import type { SanitisedDecryptedPackage, RejectionReasonUI } from '../beap-messages/sandbox'
-import { getHandshake, getHandshakeMlkemSecret } from '../handshake/handshakeRpc'
+import { getHandshake } from '../handshake/handshakeRpc'
 import { parseBeapFile } from '../beap-messages/services/beapDecrypt'
 import { deriveSharedSecretX25519 } from '../beap-messages/services/x25519KeyAgreement'
 import { pqDecapsulate } from '../beap-messages/services/beapCrypto'
@@ -734,16 +734,6 @@ async function augmentVerifyOptionsForQBeap(
         // Handshake lookup failed — continue with original options (Gate 4 will use package header fallback)
       }
     }
-  }
-
-  if (
-    !mlkemSecretKeyB64?.trim() &&
-    handshakeId &&
-    handshakeId !== '__file_import__' &&
-    handshakeId !== '__email_import__'
-  ) {
-    const fromStore = await getHandshakeMlkemSecret(handshakeId)
-    if (fromStore) mlkemSecretKeyB64 = fromStore
   }
 
   // Host-side hybrid pre-decapsulation: sandbox cannot reach PQ service (127.0.0.1:51248)

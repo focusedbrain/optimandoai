@@ -5,11 +5,6 @@
  * Uses the existing VAULT_RPC message channel which is already wired up.
  */
 
-import {
-  getDeviceX25519PublicKey,
-  getPersistedDeviceX25519PublicKeyB64FromChromeStorage,
-} from '../beap-messages/services/x25519KeyAgreement'
-import { pqKemGenerateKeyPair, pqKemSupportedAsync } from '../beap-messages/services/beapCrypto'
 import { removeLocalMlkemSecret } from './mlkemHandshakeStorage'
 import {
   peerKeyMaterialFromBackendRow,
@@ -94,32 +89,6 @@ async function sendHandshakeRpc<T = unknown>(
   })
 }
 
-/** Get X25519 + ML-KEM public keys for handshake key agreement. Uses device X25519; generates ML-KEM if PQ available. */
-async function getKeyAgreementForHandshake(opts?: {
-  /** Prefer this X25519 public key (e.g. from chrome.storage) instead of `beap.getDevicePublicKey`. */
-  x25519PublicKeyB64Override?: string | null
-}): Promise<{
-  x25519PublicKeyB64: string
-  mlkem768PublicKeyB64: string | undefined
-  mlkem768SecretKeyB64: string | undefined
-}> {
-  const override = opts?.x25519PublicKeyB64Override?.trim()
-  const x25519PublicKeyB64 =
-    override && override.length > 0 ? override : await getDeviceX25519PublicKey()
-  let mlkem768PublicKeyB64: string | undefined
-  let mlkem768SecretKeyB64: string | undefined
-  try {
-    if (await pqKemSupportedAsync()) {
-      const kp = await pqKemGenerateKeyPair()
-      mlkem768PublicKeyB64 = kp.publicKeyB64
-      mlkem768SecretKeyB64 = kp.secretKeyB64
-    }
-  } catch {
-    // PQ not available — Electron may generate fallback public key only (receive-side qBEAP needs client-generated PQ + stored secret)
-  }
-  return { x25519PublicKeyB64, mlkem768PublicKeyB64, mlkem768SecretKeyB64 }
-}
-
 // ── Public API ──
 
 export async function listHandshakes(
@@ -149,24 +118,6 @@ export async function getHandshake(handshakeId: string): Promise<HandshakeRecord
   return normalizeRecord(res.record ?? (res as any))
 }
 
-/**
- * Fetch the ML-KEM-768 secret key for a handshake from the Electron DB.
- * Returns undefined if not found (handshake pre-dates secret storage, or DB unavailable).
- * Used by importPipeline.ts for host-side hybrid decapsulation in the sandbox decrypt path.
- */
-export async function getHandshakeMlkemSecret(handshakeId: string): Promise<string | undefined> {
-  if (!handshakeId?.trim()) return undefined
-  try {
-    const res = await sendHandshakeRpc<{ success: boolean; mlkemSecretB64?: string; error?: string }>(
-      'beap.getMlkemSecret',
-      { handshakeId },
-    )
-    return res.success && res.mlkemSecretB64?.trim() ? res.mlkemSecretB64.trim() : undefined
-  } catch {
-    return undefined
-  }
-}
-
 export async function initiateHandshake(
   receiverUserId: string,
   receiverEmail: string,
@@ -194,7 +145,6 @@ export async function initiateHandshake(
     counterparty_pairing_code?: string
   },
 ): Promise<HandshakeInitiateResponse> {
-  const keyAgreement = await getKeyAgreementForHandshake()
   const inferredCounterpartyRole = inferCounterpartyDeviceRole(
     options?.device_role,
     options?.counterparty_device_role,
@@ -203,9 +153,6 @@ export async function initiateHandshake(
     receiverUserId,
     receiverEmail,
     fromAccountId: fromAccountId ?? '',
-    senderX25519PublicKeyB64: keyAgreement.x25519PublicKeyB64,
-    senderMlkem768PublicKeyB64: keyAgreement.mlkem768PublicKeyB64,
-    senderMlkem768SecretKeyB64: keyAgreement.mlkem768SecretKeyB64,
     ...(options?.skipVaultContext ? { skipVaultContext: true } : {}),
     ...(options?.message ? { message: options.message } : {}),
     ...(options?.context_blocks && options.context_blocks.length > 0 ? { context_blocks: options.context_blocks } : {}),
@@ -228,13 +175,6 @@ export async function initiateHandshake(
       ? { counterparty_pairing_code: options.counterparty_pairing_code.trim() }
       : {}),
   })
-  // ML-KEM secret is persisted exclusively in the Electron DB (local_mlkem768_secret_key_b64).
-  // The senderMlkem768SecretKeyB64 field above ensures it was written by the ipc.ts handler.
-  // importPipeline.ts reads it back via beap.getMlkemSecret IPC — no chrome.storage copy needed.
-  if (!keyAgreement.mlkem768SecretKeyB64 && !res.electronGeneratedMlkemSecret) {
-    console.error('[KEY-AGREEMENT] initiateHandshake: NO ML-KEM secret available for', res.handshake_id,
-      '— PQ was unavailable at initiate time and Electron did not generate a fallback. Inbound hybrid qBEAP WILL FAIL.')
-  }
   return res
 }
 
@@ -259,7 +199,6 @@ export async function buildHandshakeForDownload(
     counterparty_pairing_code?: string
   },
 ): Promise<HandshakeBuildForDownloadResponse> {
-  const keyAgreement = await getKeyAgreementForHandshake()
   const rid = receiverEmail.trim().toLowerCase()
   const inferredCounterpartyRole = inferCounterpartyDeviceRole(
     options?.device_role,
@@ -268,9 +207,6 @@ export async function buildHandshakeForDownload(
   const res = await sendHandshakeRpc<HandshakeBuildForDownloadResponse>('handshake.buildForDownload', {
     receiverUserId: rid,
     receiverEmail: receiverEmail.trim(),
-    senderX25519PublicKeyB64: keyAgreement.x25519PublicKeyB64,
-    senderMlkem768PublicKeyB64: keyAgreement.mlkem768PublicKeyB64,
-    senderMlkem768SecretKeyB64: keyAgreement.mlkem768SecretKeyB64,
     ...(options?.skipVaultContext ? { skipVaultContext: true } : {}),
     ...(options?.message ? { message: options.message } : {}),
     ...(options?.context_blocks && options.context_blocks.length > 0 ? { context_blocks: options.context_blocks } : {}),
@@ -293,11 +229,6 @@ export async function buildHandshakeForDownload(
       ? { counterparty_pairing_code: options.counterparty_pairing_code.trim() }
       : {}),
   })
-  // ML-KEM secret stored in Electron DB — no chrome.storage copy.
-  if (!keyAgreement.mlkem768SecretKeyB64 && !res.electronGeneratedMlkemSecret && res.handshake_id) {
-    console.error('[KEY-AGREEMENT] buildHandshakeForDownload: NO ML-KEM secret available for', res.handshake_id,
-      '— PQ was unavailable at buildForDownload time and Electron did not generate a fallback. Inbound hybrid qBEAP WILL FAIL.')
-  }
   return res
 }
 
@@ -323,17 +254,10 @@ export async function acceptHandshake(
     expected_preview_hash?: string
   },
 ): Promise<HandshakeAcceptResponse> {
-  const x25519FromStorage = await getPersistedDeviceX25519PublicKeyB64FromChromeStorage()
-  const keyAgreement = await getKeyAgreementForHandshake(
-    x25519FromStorage ? { x25519PublicKeyB64Override: x25519FromStorage } : undefined,
-  )
   const res = await sendHandshakeRpc<HandshakeAcceptResponse>('handshake.accept', {
     handshake_id: handshakeId,
     sharing_mode: sharingMode,
     fromAccountId,
-    senderX25519PublicKeyB64: keyAgreement.x25519PublicKeyB64,
-    senderMlkem768PublicKeyB64: keyAgreement.mlkem768PublicKeyB64,
-    senderMlkem768SecretKeyB64: keyAgreement.mlkem768SecretKeyB64,
     ...(contextOpts?.context_blocks?.length ? { context_blocks: contextOpts.context_blocks } : {}),
     ...(contextOpts?.profile_ids?.length ? { profile_ids: contextOpts.profile_ids } : {}),
     ...(contextOpts?.profile_items?.length ? { profile_items: contextOpts.profile_items } : {}),
@@ -345,12 +269,6 @@ export async function acceptHandshake(
       : {}),
     ...(contextOpts?.expected_preview_hash ? { expected_preview_hash: contextOpts.expected_preview_hash } : {}),
   })
-
-  // ML-KEM secret stored in Electron DB — no chrome.storage copy.
-  if (!keyAgreement.mlkem768SecretKeyB64 && !res.electronGeneratedMlkemSecret) {
-    console.error('[KEY-AGREEMENT] acceptHandshake: NO ML-KEM secret available for', handshakeId,
-      '— PQ was unavailable at accept time and Electron did not generate a fallback. Inbound hybrid qBEAP WILL FAIL.')
-  }
 
   return res
 }

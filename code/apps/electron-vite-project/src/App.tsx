@@ -163,28 +163,6 @@ function App() {
     registerWrDeskOptimizerHttpBridge()
   }, [])
 
-  /**
-   * PQ KEM HTTP (`POST /api/crypto/pq/mlkem768/*`) requires `X-Launch-Secret`. The real extension
-   * sets headers via `initBeapPqAuth` → `BEAP_GET_PQ_HEADERS`. The dashboard installs a chrome shim
-   * with `sendMessage` but no MV3 `runtime.id`; the old guard `if (sendMessage) return` skipped this
-   * registration, so `_getPqHeaders()` was always {} and encapsulate returned 401.
-   * Only skip when `chrome.runtime.id` is set (actual extension context).
-   */
-  useEffect(() => {
-    const rt = typeof globalThis !== 'undefined'
-      ? (globalThis as unknown as { chrome?: { runtime?: { id?: string } } }).chrome?.runtime
-      : undefined
-    if (rt?.id) return
-    void import('@ext/beap-messages/services/beapCrypto').then(({ setPqAuthHeadersProvider }) => {
-      setPqAuthHeadersProvider(async () => {
-        const fn = window.handshakeView?.pqHeaders
-        if (typeof fn !== 'function') return {}
-        const headers = await fn()
-        return headers && typeof headers === 'object' ? headers : {}
-      })
-    })
-  }, [])
-
   useEffect(() => {
     const cleanup = window.analysisDashboard?.onThemeChange((theme: string) => {
       console.log('[APP] Theme changed from extension:', theme)

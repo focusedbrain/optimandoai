@@ -1869,299 +1869,50 @@ export class PQNotAvailableError extends Error {
   }
 }
 
-// Electron API base URL for PQ operations (must match main HTTP server port 51248)
-const ELECTRON_PQ_BASE_URL = 'http://127.0.0.1:51248'
+// The desktop app no longer offers ML-KEM over localhost HTTP: the keypair, encapsulate and
+// decapsulate routes returned secret keys and shared secrets, or took a secret key in the request
+// (design 4.4, removed in step 8). BEAP v3 is built, sealed and opened inside the desktop main
+// process (steps 9 and 10); until then the extension's qBEAP path reports PQ as unavailable.
 
-// Optional provider for auth headers (X-Launch-Secret) — set by extension init
-let _pqAuthHeadersProvider: (() => Promise<Record<string, string>>) | null = null
+const PQ_REMOVED_REASON =
+  'the localhost ML-KEM routes were removed; qBEAP is sealed and opened in the desktop app'
 
-/**
- * Set the provider for PQ API auth headers. Called by extension init (sidepanel/popup).
- * The provider should return { 'X-Launch-Secret': launchSecret } from the background.
- */
-export function setPqAuthHeadersProvider(provider: (() => Promise<Record<string, string>>) | null): void {
-  _pqAuthHeadersProvider = provider
+/** Kept so existing callers compile; the headers were only used by the removed PQ routes. */
+export function setPqAuthHeadersProvider(_provider: (() => Promise<Record<string, string>>) | null): void {
+  /* no-op */
 }
 
-async function _getPqHeaders(): Promise<Record<string, string>> {
-  if (_pqAuthHeadersProvider) {
-    try {
-      return await _pqAuthHeadersProvider()
-    } catch {
-      return {}
-    }
-  }
-  return {}
-}
-
-/**
- * Wait for background WebSocket to deliver X-Launch-Secret (required for POST /api/crypto/pq/mlkem768/*).
- * No-op when chrome is unavailable (e.g. unit tests).
- */
-async function ensurePqHttpAuthReady(): Promise<boolean> {
-  if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
-    return true
-  }
-  try {
-    const r = (await chrome.runtime.sendMessage({ type: 'BEAP_ENSURE_LAUNCH_SECRET' })) as { ok?: boolean } | undefined
-    if (typeof r?.ok === 'boolean') return r.ok
-    // No handler (e.g. tests) — proceed; POST may still 401 if headers missing
-    return true
-  } catch {
-    return false
-  }
-}
-
-// Cache for PQ availability status (to avoid repeated HTTP calls)
-let _pqAvailabilityCache: { available: boolean; checkedAt: number } | null = null
-const PQ_POSITIVE_CACHE_TTL_MS = 30000 // 30 seconds — success probes
-const PQ_NEGATIVE_CACHE_TTL_MS = 5000 // 5 seconds — failures recover quickly after Electron comes up
-
-/** Clear PQ availability cache (e.g. after fixing connectivity or auth). */
+/** Kept for callers; there is no cache any more. */
 export function invalidatePqAvailabilityCache(): void {
-  _pqAvailabilityCache = null
+  /* no-op */
 }
 
-function _pqCacheTtlFor(available: boolean): number {
-  return available ? PQ_POSITIVE_CACHE_TTL_MS : PQ_NEGATIVE_CACHE_TTL_MS
-}
-
-/**
- * Check if post-quantum KEM (ML-KEM-768) is supported.
- * 
- * Per canon A.3.054.10: "uses post-quantum encryption as the default for qBEAP"
- * Per canon A.3.13: ".qBEAP MUST be encrypted using post-quantum-ready end-to-end cryptography"
- * 
- * This function checks whether the Electron backend has ML-KEM-768 available.
- * Uses a cached result to avoid repeated HTTP calls.
- * 
- * @returns true if PQ KEM operations are available, false otherwise
- */
+/** Always false: the extension has no ML-KEM service any more. */
 export function pqKemSupported(): boolean {
-  if (_pqAvailabilityCache) {
-    const age = Date.now() - _pqAvailabilityCache.checkedAt
-    if (age < _pqCacheTtlFor(_pqAvailabilityCache.available)) {
-      return _pqAvailabilityCache.available
-    }
-  }
-
-  // Synchronous check: we can't make HTTP call here
-  // Return cached value if available, otherwise assume false
-  // The actual check happens in pqKemSupportedAsync()
-  return _pqAvailabilityCache?.available ?? false
+  return false
 }
 
-/**
- * Async check for PQ KEM availability.
- * This is the authoritative check that queries the Electron backend.
- * 
- * @returns true if PQ KEM operations are available
- */
+/** Always false: the extension has no ML-KEM service any more. */
 export async function pqKemSupportedAsync(): Promise<boolean> {
-  if (_pqAvailabilityCache) {
-    const age = Date.now() - _pqAvailabilityCache.checkedAt
-    if (age < _pqCacheTtlFor(_pqAvailabilityCache.available)) {
-      return _pqAvailabilityCache.available
-    }
-  }
-
-  try {
-    const extraHeaders = await _getPqHeaders()
-    const headers: Record<string, string> = { ...extraHeaders }
-    const response = await fetch(`${ELECTRON_PQ_BASE_URL}/api/crypto/pq/status`, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(5000)
-    })
-    
-    if (!response.ok) {
-      _pqAvailabilityCache = { available: false, checkedAt: Date.now() }
-      return false
-    }
-    
-    const data = await response.json()
-    const available = data.success && data.pq?.available === true
-    
-    _pqAvailabilityCache = { available, checkedAt: Date.now() }
-    return available
-  } catch (error) {
-    console.warn('[PQ-KEM] Electron not reachable for PQ status:', error)
-    _pqAvailabilityCache = { available: false, checkedAt: Date.now() }
-    return false
-  }
+  return false
 }
 
-/**
- * Generate a new ML-KEM-768 key pair via Electron backend.
- * 
- * @throws PQNotAvailableError if PQ is not supported
- * @returns Public and private key pair (base64-encoded) + keyId
- */
+/** @throws PQNotAvailableError always */
 export async function pqKemGenerateKeyPair(): Promise<{
   keyId: string
   publicKeyB64: string
   secretKeyB64: string
 }> {
-  // Check availability first
-  const available = await pqKemSupportedAsync()
-  if (!available) {
-    throw new PQNotAvailableError('pqKemGenerateKeyPair')
-  }
-
-  const authReady = await ensurePqHttpAuthReady()
-  if (!authReady) {
-    throw new PQNotAvailableError(
-      'pqKemGenerateKeyPair: launch secret not ready — ensure Optirando is running and connected',
-    )
-  }
-
-  try {
-    const extraHeaders = await _getPqHeaders()
-    const headers: Record<string, string> = { 'Content-Type': 'application/json', ...extraHeaders }
-    const response = await fetch(`${ELECTRON_PQ_BASE_URL}/api/crypto/pq/mlkem768/keypair`, {
-      method: 'POST',
-      headers,
-      signal: AbortSignal.timeout(10000)
-    })
-    
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      throw new PQNotAvailableError(`pqKemGenerateKeyPair: ${errorData.error || response.statusText}`)
-    }
-    
-    const data = await response.json()
-    
-    if (!data.success) {
-      throw new PQNotAvailableError(`pqKemGenerateKeyPair: ${data.error || 'Unknown error'}`)
-    }
-    
-    return {
-      keyId: data.keyId,
-      publicKeyB64: data.publicKeyB64,
-      secretKeyB64: data.secretKeyB64
-    }
-  } catch (error) {
-    if (error instanceof PQNotAvailableError) throw error
-    throw new PQNotAvailableError(`pqKemGenerateKeyPair: ${error instanceof Error ? error.message : 'Network error'}`)
-  }
+  throw new PQNotAvailableError(`pqKemGenerateKeyPair: ${PQ_REMOVED_REASON}`)
 }
 
-/**
- * Encapsulate a shared secret using the recipient's ML-KEM-768 public key.
- * 
- * This is the sender-side operation:
- * 1. Takes the recipient's PQ public key
- * 2. Generates a random shared secret
- * 3. Encapsulates it into a ciphertext that only the recipient can decapsulate
- * 
- * Per canon A.3.054.10 / A.3.13: Used for qBEAP post-quantum key agreement.
- * 
- * @param peerPublicKeyB64 - Recipient's ML-KEM-768 public key (base64-encoded)
- * @returns KEM ciphertext and shared secret
- * @throws PQNotAvailableError if PQ is not supported
- */
-export async function pqEncapsulate(peerPublicKeyB64: string): Promise<PQEncapsulationResult> {
-  // Check availability first
-  const available = await pqKemSupportedAsync()
-  if (!available) {
-    throw new PQNotAvailableError('pqEncapsulate')
-  }
-
-  const authReady = await ensurePqHttpAuthReady()
-  if (!authReady) {
-    throw new PQNotAvailableError(
-      'pqEncapsulate: launch secret not ready — ensure Optirando is running and connected',
-    )
-  }
-
-  try {
-    const extraHeaders = await _getPqHeaders()
-    const headers: Record<string, string> = { 'Content-Type': 'application/json', ...extraHeaders }
-    const response = await fetch(`${ELECTRON_PQ_BASE_URL}/api/crypto/pq/mlkem768/encapsulate`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ peerPublicKeyB64 }),
-      signal: AbortSignal.timeout(10000)
-    })
-    
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      throw new PQNotAvailableError(`pqEncapsulate: ${errorData.error || response.statusText}`)
-    }
-    
-    const data = await response.json()
-    
-    if (!data.success) {
-      throw new PQNotAvailableError(`pqEncapsulate: ${data.error || 'Unknown error'}`)
-    }
-    
-    // Convert base64 shared secret to Uint8Array
-    const sharedSecretBytes = fromBase64(data.sharedSecretB64)
-    
-    return {
-      kemCiphertextB64: data.ciphertextB64,
-      sharedSecretBytes
-    }
-  } catch (error) {
-    if (error instanceof PQNotAvailableError) throw error
-    throw new PQNotAvailableError(`pqEncapsulate: ${error instanceof Error ? error.message : 'Network error'}`)
-  }
+/** @throws PQNotAvailableError always */
+export async function pqEncapsulate(_peerPublicKeyB64: string): Promise<PQEncapsulationResult> {
+  throw new PQNotAvailableError(`pqEncapsulate: ${PQ_REMOVED_REASON}`)
 }
 
-/**
- * Decapsulate a shared secret using the recipient's ML-KEM-768 private key.
- * 
- * This is the recipient-side operation:
- * 1. Takes the KEM ciphertext from the sender
- * 2. Uses local private key to recover the shared secret
- * 
- * @param kemCiphertextB64 - KEM ciphertext from sender (base64-encoded)
- * @param secretKeyB64 - Recipient's ML-KEM-768 secret key (base64-encoded)
- * @returns Recovered shared secret
- * @throws PQNotAvailableError if PQ is not supported
- */
-export async function pqDecapsulate(kemCiphertextB64: string, secretKeyB64: string): Promise<PQDecapsulationResult> {
-  // Check availability first
-  const available = await pqKemSupportedAsync()
-  if (!available) {
-    throw new PQNotAvailableError('pqDecapsulate')
-  }
-
-  const authReady = await ensurePqHttpAuthReady()
-  if (!authReady) {
-    throw new PQNotAvailableError(
-      'pqDecapsulate: launch secret not ready — ensure Optirando is running and connected',
-    )
-  }
-
-  try {
-    const extraHeaders = await _getPqHeaders()
-    const headers: Record<string, string> = { 'Content-Type': 'application/json', ...extraHeaders }
-    const response = await fetch(`${ELECTRON_PQ_BASE_URL}/api/crypto/pq/mlkem768/decapsulate`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ ciphertextB64: kemCiphertextB64, secretKeyB64 }),
-      signal: AbortSignal.timeout(10000)
-    })
-    
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      throw new PQNotAvailableError(`pqDecapsulate: ${errorData.error || response.statusText}`)
-    }
-    
-    const data = await response.json()
-    
-    if (!data.success) {
-      throw new PQNotAvailableError(`pqDecapsulate: ${data.error || 'Unknown error'}`)
-    }
-    
-    // Convert base64 shared secret to Uint8Array
-    const sharedSecretBytes = fromBase64(data.sharedSecretB64)
-    
-    return { sharedSecretBytes }
-  } catch (error) {
-    if (error instanceof PQNotAvailableError) throw error
-    throw new PQNotAvailableError(`pqDecapsulate: ${error instanceof Error ? error.message : 'Network error'}`)
-  }
+/** @throws PQNotAvailableError always */
+export async function pqDecapsulate(_kemCiphertextB64: string, _secretKeyB64: string): Promise<PQDecapsulationResult> {
+  throw new PQNotAvailableError(`pqDecapsulate: ${PQ_REMOVED_REASON}`)
 }
 

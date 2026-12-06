@@ -1,19 +1,11 @@
 /**
- * X25519 Key Agreement for BEAP
+ * X25519 Key Agreement for BEAP (extension side)
  *
- * After the device key migration (Step 4), the X25519 private key lives in the
- * Electron orchestrator DB, not in chrome.storage.local.
- *
- * This module routes all key operations through Electron via VAULT_RPC:
- *   - `getDeviceX25519PublicKey()` → `beap.getDevicePublicKey` RPC
- *   - `deriveSharedSecretX25519()` → `beap.deriveSharedSecret` RPC (ECDH in main process)
- *
- * The private key NEVER travels to the extension. ECDH is performed in
- * Electron main process and only the shared secret is returned.
- *
- * Throws on missing key — does NOT silently regenerate. If the key is absent,
- * the error propagates to the caller (BeapPackageBuilder / handshakeRpc) which
- * must surface it to the user.
+ * The device key RPCs (`beap.getDevicePublicKey`, `beap.deriveSharedSecret`) were removed in
+ * step 8 of the hybrid-crypto work (design 4.4): the ECDH call was an unrestricted oracle.
+ * BEAP v3 packages are built, sealed and opened in the desktop main process with per-handshake
+ * key sets. The two functions below remain only so existing callers compile; they always throw.
+ * This module is deleted with the legacy builder and decrypt paths (step 16).
  */
 
 import { x25519 } from '@noble/curves/ed25519'
@@ -54,72 +46,16 @@ export class DeviceKeyNotFoundError extends Error {
 }
 
 // =============================================================================
-// IPC helpers
-// =============================================================================
-
-let _rpcCounter = 0
-
-/**
- * Send a VAULT_RPC beap.* method to Electron and return the response.
- * Uses chrome.runtime.sendMessage → background.ts → WebSocket → Electron.
- */
-async function sendBeapRpc<T extends Record<string, unknown>>(
-  method: string,
-  params: Record<string, unknown> = {},
-  timeoutMs = 12_000,
-): Promise<T> {
-  if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
-    throw new Error(`[X25519] Chrome runtime not available (method: ${method})`)
-  }
-
-  return new Promise<T>((resolve, reject) => {
-    const id = `x25519-rpc-${Date.now()}-${++_rpcCounter}`
-    const timer = setTimeout(() => {
-      reject(new Error(`[X25519] RPC timeout: ${method}`))
-    }, timeoutMs + 2_000)
-
-    chrome.runtime.sendMessage(
-      { type: 'VAULT_RPC', id, method, params },
-      (response: any) => {
-        clearTimeout(timer)
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message))
-          return
-        }
-        if (!response) {
-          reject(new Error(`[X25519] Empty response from ${method}`))
-          return
-        }
-        resolve(response as T)
-      },
-    )
-  })
-}
-
-// =============================================================================
 // Public API — device key operations via IPC
 // =============================================================================
 
 /**
- * Get the device's X25519 public key from the Electron orchestrator DB.
- * Throws `DeviceKeyNotFoundError` if the key is absent.
- * NEVER generates a new key.
+ * The device X25519 key RPC (`beap.getDevicePublicKey`) was removed in step 8 (design 4.4).
+ * Handshakes carry per-handshake key sets generated in the desktop app.
+ * @throws Error always
  */
 export async function getDeviceX25519PublicKey(): Promise<string> {
-  const response = await sendBeapRpc<{ success: boolean; publicKey?: string; error?: string; code?: string }>(
-    'beap.getDevicePublicKey',
-    {},
-  )
-  if (!response.success) {
-    if (response.code === 'DEVICE_KEY_NOT_FOUND') {
-      throw new DeviceKeyNotFoundError(response.error)
-    }
-    throw new Error(`[X25519] beap.getDevicePublicKey failed: ${response.error ?? 'unknown error'}`)
-  }
-  if (!response.publicKey) {
-    throw new Error('[X25519] beap.getDevicePublicKey: success but no publicKey in response')
-  }
-  return response.publicKey
+  throw new Error('[X25519] The device key RPC was removed; keys live in the desktop app')
 }
 
 /** chrome.storage.local key for the legacy device keypair; see `background.ts` (BEAP_EXPORT_DEVICE_KEY). */
@@ -149,51 +85,15 @@ export async function getPersistedDeviceX25519PublicKeyB64FromChromeStorage(): P
 }
 
 /**
- * Derive shared secret via X25519 ECDH. ECDH happens in Electron main process —
- * the private key never travels to the extension.
- *
- * @param peerPublicKeyBase64 - Peer's X25519 public key (base64, 32 bytes)
- * @param handshakeId - Handshake ID for audit logging (required)
- * @returns X25519KeyAgreementResult with shared secret (32 bytes)
- * @throws DeviceKeyNotFoundError if device key is absent
- * @throws Error if peer public key is invalid or ECDH fails
+ * The X25519 ECDH RPC (`beap.deriveSharedSecret`) was removed in step 8: it was an unrestricted
+ * key-agreement oracle (design 4.4). BEAP v3 opens and seals packages inside the desktop app.
+ * @throws Error always
  */
 export async function deriveSharedSecretX25519(
-  peerPublicKeyBase64: string,
-  handshakeId = '(unknown)',
+  _peerPublicKeyBase64: string,
+  _handshakeId = '(unknown)',
 ): Promise<X25519KeyAgreementResult> {
-  if (!peerPublicKeyBase64 || peerPublicKeyBase64.length === 0) {
-    throw new Error('[X25519] Peer public key is required for ECDH key agreement')
-  }
-
-  const response = await sendBeapRpc<{
-    success: boolean
-    sharedSecretB64?: string
-    error?: string
-    code?: string
-  }>('beap.deriveSharedSecret', { peerPublicKeyB64: peerPublicKeyBase64, handshakeId })
-
-  if (!response.success) {
-    if (response.code === 'DEVICE_KEY_NOT_FOUND') {
-      throw new DeviceKeyNotFoundError(response.error)
-    }
-    throw new Error(`[X25519] beap.deriveSharedSecret failed: ${response.error ?? 'unknown error'}`)
-  }
-  if (!response.sharedSecretB64) {
-    throw new Error('[X25519] beap.deriveSharedSecret: success but no sharedSecretB64 in response')
-  }
-
-  const binary = safeAtob(response.sharedSecretB64)
-  const sharedSecret = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) sharedSecret[i] = binary.charCodeAt(i)
-
-  if (sharedSecret.length !== 32) {
-    throw new Error(`[X25519] Unexpected shared secret length: ${sharedSecret.length} (expected 32)`)
-  }
-
-  console.log('[X25519] ECDH key agreement completed via Electron main (handshake:', handshakeId, ')')
-
-  return { sharedSecret, method: 'X25519_ECDH' }
+  throw new Error('[X25519] The ECDH RPC was removed; qBEAP is opened in the desktop app')
 }
 
 // =============================================================================

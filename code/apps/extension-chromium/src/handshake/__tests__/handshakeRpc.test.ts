@@ -7,19 +7,6 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
-vi.mock('../../beap-messages/services/x25519KeyAgreement', () => ({
-  getDeviceX25519PublicKey: vi.fn().mockResolvedValue('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='),
-  getPersistedDeviceX25519PublicKeyB64FromChromeStorage: vi.fn().mockResolvedValue(null),
-}))
-
-vi.mock('../../beap-messages/services/beapCrypto', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../beap-messages/services/beapCrypto')>()
-  return {
-    ...actual,
-    pqKemSupportedAsync: vi.fn().mockResolvedValue(false),
-  }
-})
-
 // Mock chrome.runtime.sendMessage
 const mockSendMessage = vi.fn()
 const mockChrome = {
@@ -42,10 +29,6 @@ import {
   normalizeRecord,
 } from '../handshakeRpc'
 import type { HandshakeRecord } from '../rpcTypes'
-import {
-  getDeviceX25519PublicKey,
-  getPersistedDeviceX25519PublicKeyB64FromChromeStorage,
-} from '../../beap-messages/services/x25519KeyAgreement'
 
 function mockRpcResponse(response: any) {
   mockSendMessage.mockImplementation((_msg: any, cb: (res: any) => void) => {
@@ -253,17 +236,15 @@ describe('acceptHandshake', () => {
     expect(call.params.sharing_mode).toBe('receive-only')
   })
 
-  it('accept prefers chrome.storage device X25519 public key when present', async () => {
-    const storagePub = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB='
-    vi.mocked(getDeviceX25519PublicKey).mockClear()
-    vi.mocked(getPersistedDeviceX25519PublicKeyB64FromChromeStorage).mockResolvedValueOnce(storagePub)
+  it('accept carries no key material (main generates the per-handshake key sets)', async () => {
     mockRpcResponse({ handshake_id: 'hs-001', status: 'ACTIVE' })
 
     await acceptHandshake('hs-001', 'reciprocal', 'acct-1')
 
-    const call = mockSendMessage.mock.calls[0][0]
-    expect(call.params.senderX25519PublicKeyB64).toBe(storagePub)
-    expect(vi.mocked(getDeviceX25519PublicKey)).not.toHaveBeenCalled()
+    const params = mockSendMessage.mock.calls[0][0].params
+    for (const k of ['senderX25519PublicKeyB64', 'senderMlkem768PublicKeyB64', 'senderMlkem768SecretKeyB64']) {
+      expect(params).not.toHaveProperty(k)
+    }
   })
 
   it('forwards the rendered preview hash of a staged offer, and nothing when there is none', async () => {
@@ -316,6 +297,9 @@ describe('initiateHandshake', () => {
     expect(call.method).toBe('handshake.initiate')
     expect(call.params.receiverEmail).toBe('receiver@test.com')
     expect(call.params.fromAccountId).toBe('acct-1')
+    for (const k of ['senderX25519PublicKeyB64', 'senderMlkem768PublicKeyB64', 'senderMlkem768SecretKeyB64']) {
+      expect(call.params).not.toHaveProperty(k)
+    }
   })
 
   it('initiate passes profile_items, context_blocks, policy_selections when provided', async () => {

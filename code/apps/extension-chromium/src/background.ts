@@ -1726,51 +1726,6 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
                 try { chrome.runtime.sendMessage(message) } catch {}
               })
             } 
-            // ===== DEVICE KEY MIGRATION HANDLERS (Electron -> Extension) =====
-            else if (data.type === 'BEAP_EXPORT_DEVICE_KEY') {
-              // Electron is requesting the X25519 device keypair for one-time migration
-              const requestId = typeof data.requestId === 'string' ? data.requestId : ''
-              ;(async () => {
-                try {
-                  const stored = await chrome.storage.local.get('beap_x25519_device_keypair')
-                  const kp = stored.beap_x25519_device_keypair
-                  if (
-                    kp &&
-                    typeof kp === 'object' &&
-                    typeof kp.publicKey === 'string' && kp.publicKey.length > 0 &&
-                    typeof kp.privateKey === 'string' && kp.privateKey.length > 0
-                  ) {
-                    try {
-                      ws.send(JSON.stringify({
-                        type: 'BEAP_EXPORT_DEVICE_KEY_RESPONSE',
-                        requestId,
-                        found: true,
-                        publicKeyB64: kp.publicKey,
-                        privateKeyB64: kp.privateKey,
-                      }))
-                    } catch { /* ws closed */ }
-                  } else {
-                    try {
-                      ws.send(JSON.stringify({ type: 'BEAP_EXPORT_DEVICE_KEY_RESPONSE', requestId, found: false }))
-                    } catch { /* ws closed */ }
-                  }
-                } catch {
-                  try {
-                    ws.send(JSON.stringify({ type: 'BEAP_EXPORT_DEVICE_KEY_RESPONSE', requestId, found: false }))
-                  } catch { /* ws closed */ }
-                }
-              })()
-            } else if (data.type === 'BEAP_DELETE_DEVICE_KEY') {
-              // Electron has confirmed migration - clean up chrome.storage
-              ;(async () => {
-                try {
-                  await chrome.storage.local.remove('beap_x25519_device_keypair')
-                  console.log('[BG] BEAP_DELETE_DEVICE_KEY: removed beap_x25519_device_keypair from chrome.storage')
-                } catch (e) {
-                  console.warn('[BG] BEAP_DELETE_DEVICE_KEY: failed to remove key:', e)
-                }
-              })()
-            }
             // ===== MAILGUARD HANDLERS =====
             else if (data.type === 'MAILGUARD_ACTIVATED') {
               chrome.tabs.query({}, (tabs) => {
