@@ -19,6 +19,7 @@ import type {
 } from './types.js';
 import { INGESTION_CONSTANTS } from './types.js';
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from './sealedServiceRpcConstants.js';
+import { isHandshakeV4Wire, parseHandshakeV4Wire } from './handshakeV4.js';
 
 const VALID_CAPSULE_TYPES = new Set([
   'accept',
@@ -847,6 +848,10 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
     return runValidationMessagePackage(candidate, obj);
   }
 
+  if (isHandshakeV4Wire(obj)) {
+    return runValidationHandshakeV4(candidate, obj);
+  }
+
   const depth = measureJsonDepth(obj);
   if (depth > INGESTION_CONSTANTS.MAX_JSON_DEPTH) {
     return fail('STRUCTURAL_INTEGRITY_FAILURE', `JSON depth ${depth} exceeds limit ${INGESTION_CONSTANTS.MAX_JSON_DEPTH}`);
@@ -1002,6 +1007,44 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
   const validated = createValidatedCapsule(candidate, validatedPayload);
   return { success: true, validated };
 }
+
+/**
+ * Handshake capsule v4 (`{capsule_type, core, sig}`, see handshakeV4.ts). Structure only; the
+ * hybrid signature is verified in desktop main against the key set the capsule type calls for.
+ * Downstream routing reads a flat view built from the core alone; the original wire travels
+ * along unchanged in `wire_v4`, and enforcement verifies and projects from that, not from the view.
+ */
+function runValidationHandshakeV4(candidate: CandidateCapsuleEnvelope, obj: Record<string, unknown>): ValidationResult {
+  const depth = measureJsonDepth(obj);
+  if (depth > INGESTION_CONSTANTS.MAX_JSON_DEPTH) {
+    return fail('STRUCTURAL_INTEGRITY_FAILURE', `JSON depth ${depth} exceeds limit ${INGESTION_CONSTANTS.MAX_JSON_DEPTH}`);
+  }
+  const fieldCount = { n: 0 };
+  if (!countFields(obj, INGESTION_CONSTANTS.MAX_FIELDS, fieldCount)) {
+    return fail('STRUCTURAL_INTEGRITY_FAILURE', `Field count exceeds limit ${INGESTION_CONSTANTS.MAX_FIELDS}`);
+  }
+  const payloadSize = Buffer.byteLength(JSON.stringify(obj));
+  const cap = obj.capsule_type === 'context_sync' ? HANDSHAKE_V4_CONTEXT_SYNC_MAX_BYTES : HANDSHAKE_V4_MAX_BYTES;
+  if (payloadSize > cap) {
+    return fail('PAYLOAD_SIZE_EXCEEDED', `Handshake capsule size ${payloadSize} exceeds limit ${cap}`);
+  }
+  const parsed = parseHandshakeV4Wire(obj);
+  if (!parsed.ok) return fail('STRUCTURAL_INTEGRITY_FAILURE', `handshake v4: ${parsed.reason}`);
+  const core = sanitizeObject(parsed.wire.core as unknown as Record<string, unknown>);
+  const validatedPayload = {
+    ...core,
+    capsule_type: parsed.wire.capsule_type,
+    content_type: 'handshake_capsule' as const,
+    schema_version: 4,
+    handshake_id: parsed.wire.core.handshake_id,
+    wire_v4: parsed.wire,
+  } as unknown as ValidatedCapsulePayload;
+  return { success: true, validated: createValidatedCapsule(candidate, validatedPayload) };
+}
+
+/** Gate-2 caps for a v4 handshake capsule (design 3.3): 64 KB; context_sync (sealed content) 1 MiB. */
+const HANDSHAKE_V4_MAX_BYTES = 64 * 1024;
+const HANDSHAKE_V4_CONTEXT_SYNC_MAX_BYTES = 1024 * 1024;
 
 function createValidatedCapsule(
   candidate: CandidateCapsuleEnvelope,

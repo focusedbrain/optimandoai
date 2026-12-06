@@ -84,6 +84,15 @@ export type {
   CoreSignatureMode,
   EnvelopeParseResult,
 } from './coreRecord.js';
+// Handshake capsule wire format v4 (hybrid-signed core)
+export {
+  isHandshakeV4Wire,
+  parseHandshakeV4Wire,
+  HANDSHAKE_CORE_OBJECT_TYPE,
+  HANDSHAKE_CORE_VERSION,
+  HANDSHAKE_SIG_SUITE,
+} from './handshakeV4.js';
+export type { HandshakeCoreV4, HandshakeWireV4, HandshakeV4CapsuleType, HandshakeV4ParseResult, HandshakeV4KeySetJson } from './handshakeV4.js';
 // Phase 3 — profile registry with fail-closed dispatch (B1–B4, B7) [VII.4.1–4.2]
 export {
   resolveProfile,
