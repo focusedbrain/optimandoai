@@ -5,7 +5,7 @@
  * These handlers expose email operations to the renderer process.
  */
 
-import { isRemoteMailChangesEnabled } from './mailSafetySwitch'
+import { remoteMailChangesReadyToSend } from './mailSafetySwitch'
 import { ipcMain, BrowserWindow, shell, dialog, app } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import {
@@ -2085,6 +2085,9 @@ Rules:
             }
           }
 
+          // Mail safety switch: OFF → hold; ON → first drop everything computed while it was off.
+          const mailSendOk = remoteMailChangesReadyToSend(db)
+
           const rows = db
             .prepare(
               `SELECT q.id, q.message_id, q.account_id, q.email_message_id,
@@ -2100,7 +2103,7 @@ Rules:
 
           if (rows.length === 0) return
 
-          if (!isRemoteMailChangesEnabled()) {
+          if (!mailSendOk) {
             logHeldOrchestratorQueueRows(db, 'simple_drain')
             return
           }

@@ -18,7 +18,7 @@
  *   `processing`), clears attempts/last_error — compatible with supersede (other ops are already closed).
  */
 
-import { isRemoteMailChangesEnabled, logHeldRemoteMailChange } from './mailSafetySwitch'
+import { isRemoteMailChangesEnabled, logHeldRemoteMailChange, remoteMailChangesReadyToSend } from './mailSafetySwitch'
 import { randomUUID } from 'crypto'
 import { prepareSealedOperationalUpdate } from '../sealed-storage/index'
 import type {
@@ -402,7 +402,7 @@ export interface ProcessOrchestratorRemoteBatchResult {
   deferredDueToPull?: number
   /**
    * Rows left `pending` because the mail safety switch is off. Not counted in `pendingRemaining`,
-   * so drain chains stop instead of re-polling; they resume when the switch is turned on.
+   * so drain chains stop instead of re-polling. Turning the switch on drops them (see mailSafetySwitch).
    */
   heldBySafetySwitch?: number
 }
@@ -412,7 +412,7 @@ export interface ProcessOrchestratorRemoteBatchResult {
  */
 /**
  * Mail safety switch OFF: log the pending queue rows (what would be sent) without touching them.
- * Rows stay `pending`; they are sent once the switch is turned on. Returns the pending count.
+ * Rows stay `pending` while the switch is off; turning it on drops them (never sent). Returns the pending count.
  */
 export function logHeldOrchestratorQueueRows(db: any, site: string, limit: number = 200): number {
   try {
@@ -458,7 +458,7 @@ export async function processOrchestratorRemoteQueueBatch(
     return result
   }
 
-  if (!isRemoteMailChangesEnabled()) {
+  if (!remoteMailChangesReadyToSend(db)) {
     result.heldBySafetySwitch = logHeldOrchestratorQueueRows(db, 'orchestrator_drain_batch')
     return result
   }
@@ -1304,7 +1304,7 @@ export async function drainOrchestratorRemoteQueueBounded(
     return { processedTotal: 0, failedTotal: 0, pendingRemaining: countPending(), timedOut: false }
   }
 
-  if (!isRemoteMailChangesEnabled()) {
+  if (!remoteMailChangesReadyToSend(db)) {
     // Mail safety switch off: log what is queued, send nothing, do not schedule a follow-up drain.
     logHeldOrchestratorQueueRows(db, 'orchestrator_drain_bounded')
     return { processedTotal: 0, failedTotal: 0, pendingRemaining: countPending(), timedOut: false }

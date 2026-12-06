@@ -20,6 +20,9 @@ const { gatewayMock } = vi.hoisted(() => ({
     getProviderSync: vi.fn(() => 'gmail'),
     getAccountConfig: vi.fn(),
     listAccounts: vi.fn(async () => []),
+    forceReconnect: vi.fn(async () => undefined),
+    clearOrchestratorTransientAccountError: vi.fn(),
+    updateAccount: vi.fn(async () => undefined),
   },
 }))
 vi.mock('../gateway', () => ({ emailGateway: gatewayMock }))
@@ -31,12 +34,25 @@ vi.mock('../ingestionOwnership', async (importOriginal) => {
 
 import {
   MAIL_SAFETY_CONFIG_KEY,
+  MAIL_SAFETY_DROPPED_REASON,
+  MAIL_SAFETY_ENABLED_AT_KEY,
   MAIL_SAFETY_ENV,
   MAIL_SAFETY_FILE_ENV,
+  getRemoteMailChangesEnabledSince,
   isRemoteMailChangesEnabled,
   resetMailSafetyLogDedupe,
   setRemoteMailChangesEnabled,
 } from '../mailSafetySwitch'
+
+let Database: typeof import('better-sqlite3').default | null = null
+try {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const D = require('better-sqlite3') as typeof import('better-sqlite3').default
+  new D(':memory:').close()
+  Database = D
+} catch {
+  Database = null
+}
 import { executePendingDeletions } from '../remoteDeletion'
 import {
   drainOrchestratorRemoteQueueBounded,
@@ -90,14 +106,34 @@ describe('setting', () => {
     expect(isRemoteMailChangesEnabled()).toBe(false)
   })
 
-  it('setter keeps other keys in the file', () => {
+  it('setter keeps other keys in the file and records enabledAt only while on', () => {
     const file = process.env[MAIL_SAFETY_FILE_ENV]!
     fs.writeFileSync(file, JSON.stringify({ other: 42 }))
     setRemoteMailChangesEnabled(true)
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
-    expect(raw).toEqual({ other: 42, [MAIL_SAFETY_CONFIG_KEY]: true })
+    expect(raw.other).toBe(42)
+    expect(raw[MAIL_SAFETY_CONFIG_KEY]).toBe(true)
+    expect(typeof raw[MAIL_SAFETY_ENABLED_AT_KEY]).toBe('string')
     setRemoteMailChangesEnabled(false)
     expect(isRemoteMailChangesEnabled()).toBe(false)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))[MAIL_SAFETY_ENABLED_AT_KEY]).toBeUndefined()
+  })
+
+  it('enabledAt: recorded on first sight of ON (env or hand-edited file), cleared on sight of OFF', () => {
+    const file = process.env[MAIL_SAFETY_FILE_ENV]!
+    expect(getRemoteMailChangesEnabledSince()).toBeNull()
+    process.env[MAIL_SAFETY_ENV] = '1'
+    const t1 = getRemoteMailChangesEnabledSince(process.env, () => new Date('2026-12-06T10:00:00.000Z'))
+    expect(t1).toBe('2026-12-06T10:00:00.000Z')
+    // Stable while it stays on.
+    expect(getRemoteMailChangesEnabledSince(process.env, () => new Date('2026-12-06T11:00:00.000Z'))).toBe(t1)
+    process.env[MAIL_SAFETY_ENV] = '0'
+    expect(getRemoteMailChangesEnabledSince()).toBeNull()
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))[MAIL_SAFETY_ENABLED_AT_KEY]).toBeUndefined()
+    process.env[MAIL_SAFETY_ENV] = '1'
+    expect(getRemoteMailChangesEnabledSince(process.env, () => new Date('2026-12-06T12:00:00.000Z'))).toBe(
+      '2026-12-06T12:00:00.000Z',
+    )
   })
 
   it('unknown values and a corrupt file mean OFF', () => {
@@ -240,5 +276,117 @@ describe('IMAP provider', () => {
     expect(p.imapEnsureMailbox).not.toHaveBeenCalled()
     expect(r.ok).toBe(false)
     expect(r.entries.every((e: { exists: boolean }) => e.exists === false)).toBe(true)
+  })
+})
+
+describe.skipIf(!Database)('turning the switch on drops everything held while it was off (real SQLite)', () => {
+  function createDb() {
+    const db = new Database!(':memory:')
+    db.exec(`
+      CREATE TABLE inbox_messages (
+        id TEXT PRIMARY KEY, email_message_id TEXT, imap_remote_mailbox TEXT, imap_rfc_message_id TEXT,
+        remote_orchestrator_last_error TEXT, remote_deleted INTEGER DEFAULT 0, remote_deleted_at TEXT
+      );
+      CREATE TABLE deletion_queue (
+        id TEXT PRIMARY KEY, message_id TEXT NOT NULL, account_id TEXT NOT NULL, email_message_id TEXT NOT NULL,
+        provider_type TEXT NOT NULL, queued_at TEXT NOT NULL, grace_period_ends TEXT NOT NULL,
+        executed INTEGER DEFAULT 0, executed_at TEXT, execution_error TEXT, cancelled INTEGER DEFAULT 0
+      );
+      CREATE TABLE remote_orchestrator_mutation_queue (
+        id TEXT PRIMARY KEY, message_id TEXT NOT NULL, account_id TEXT NOT NULL, email_message_id TEXT NOT NULL,
+        provider_type TEXT NOT NULL, operation TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','processing','completed','failed')),
+        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        imap_remote_mailbox TEXT, imap_rfc_message_id TEXT,
+        UNIQUE(message_id, operation)
+      );
+    `)
+    return db
+  }
+
+  function addMessage(db: any, id: string) {
+    db.prepare('INSERT INTO inbox_messages (id, email_message_id) VALUES (?, ?)').run(id, 'e-' + id)
+  }
+  function addDeletion(db: any, id: string, queuedAt: string) {
+    addMessage(db, 'msg-' + id)
+    db.prepare(
+      `INSERT INTO deletion_queue (id, message_id, account_id, email_message_id, provider_type, queued_at, grace_period_ends)
+       VALUES (?, ?, 'acc', ?, 'gmail', ?, ?)`,
+    ).run(id, 'msg-' + id, 'e-msg-' + id, queuedAt, queuedAt)
+  }
+  function addOrchestratorRow(db: any, id: string, operation: string, at: string) {
+    addMessage(db, 'msg-' + id)
+    db.prepare(
+      `INSERT INTO remote_orchestrator_mutation_queue
+        (id, message_id, account_id, email_message_id, provider_type, operation, status, attempts, created_at, updated_at)
+       VALUES (?, ?, 'acc', ?, 'gmail', ?, 'pending', 0, ?, ?)`,
+    ).run(id, 'msg-' + id, 'e-msg-' + id, operation, at, at)
+  }
+
+  it('held moves, label changes and deletions are dropped and logged per kind; only later changes are sent', async () => {
+    const db = createDb()
+    const longAgo = '2026-01-01T00:00:00.000Z'
+
+    // 1. Switch OFF: changes are computed and queued, nothing is sent.
+    addOrchestratorRow(db, 'o1', 'archive', longAgo)
+    addOrchestratorRow(db, 'o2', 'archive', longAgo)
+    addOrchestratorRow(db, 'o3', 'pending_delete', longAgo)
+    addDeletion(db, 'd1', longAgo)
+    addDeletion(db, 'd2', longAgo)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect((await executePendingDeletions(db)).held).toBe(2)
+      expect((await processOrchestratorRemoteQueueBatch(db)).heldBySafetySwitch).toBe(3)
+      expect(gatewayMock.deleteMessage).not.toHaveBeenCalled()
+      expect(gatewayMock.applyOrchestratorRemoteOperation).not.toHaveBeenCalled()
+
+      // 2. Switch ON. Then the app computes one new move and one new deletion.
+      setRemoteMailChangesEnabled(true)
+      await new Promise((r) => setTimeout(r, 5))
+      const after = new Date().toISOString() // computed after the switch went on, already due
+      addOrchestratorRow(db, 'o-new', 'pending_review', after)
+      addDeletion(db, 'd-new', after)
+
+      // 3. Next tick: the backlog is dropped, only the new changes are sent.
+      const del = await executePendingDeletions(db)
+      const batch = await processOrchestratorRemoteQueueBatch(db)
+
+      expect(gatewayMock.deleteMessage).toHaveBeenCalledTimes(1)
+      expect(gatewayMock.deleteMessage).toHaveBeenCalledWith('acc', 'e-msg-d-new', expect.any(Object))
+      expect(del.executed).toBe(1)
+      expect(gatewayMock.applyOrchestratorRemoteOperation).toHaveBeenCalledTimes(1)
+      expect(gatewayMock.applyOrchestratorRemoteOperation).toHaveBeenCalledWith(
+        'acc',
+        'e-msg-o-new',
+        'pending_review',
+        expect.any(Object),
+      )
+      expect(batch.processed).toBe(1)
+
+      const dropped = db
+        .prepare(`SELECT id, status, last_error FROM remote_orchestrator_mutation_queue WHERE id IN ('o1','o2','o3') ORDER BY id`)
+        .all() as Array<{ status: string; last_error: string }>
+      expect(dropped.every((r) => r.status === 'completed' && r.last_error === MAIL_SAFETY_DROPPED_REASON)).toBe(true)
+      const droppedDel = db
+        .prepare(`SELECT cancelled, executed, execution_error FROM deletion_queue WHERE id IN ('d1','d2')`)
+        .all() as Array<{ cancelled: number; executed: number; execution_error: string }>
+      expect(droppedDel.every((r) => r.cancelled === 1 && r.executed === 0 && r.execution_error === MAIL_SAFETY_DROPPED_REASON)).toBe(true)
+
+      // Count per kind is logged.
+      const dropLines = log.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('dropped'))
+      expect(dropLines.some((l) => l.includes('delete=2'))).toBe(true)
+      expect(dropLines.some((l) => l.includes('archive=2') && l.includes('pending_delete=1'))).toBe(true)
+
+      // 4. Later ticks do not resurrect the dropped changes.
+      gatewayMock.deleteMessage.mockClear()
+      gatewayMock.applyOrchestratorRemoteOperation.mockClear()
+      await executePendingDeletions(db)
+      await processOrchestratorRemoteQueueBatch(db)
+      expect(gatewayMock.deleteMessage).not.toHaveBeenCalled()
+      expect(gatewayMock.applyOrchestratorRemoteOperation).not.toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+      db.close()
+    }
   })
 })

@@ -4,8 +4,14 @@
  *
  * With the switch OFF, the app still computes these actions (lifecycle tick, auto-sort mirror,
  * folder consolidation, deletion queue) and keeps them in their queues, but only logs what it
- * would send. Nothing is sent to the provider. Queued rows stay pending: turning the switch ON
- * later sends what is still queued.
+ * would send. Nothing is sent to the provider.
+ *
+ * Turning the switch ON does NOT release that backlog: every change computed while the switch was
+ * off (queue rows last written before `enabledAt`) is dropped and the count per kind is logged.
+ * Only changes computed after the switch was turned on are sent. See {@link remoteMailChangesReadyToSend}.
+ * `enabledAt` is stored next to the setting; the setter records the exact moment, otherwise the
+ * first check that sees the switch ON records it (so a hand-edited file or env errs on the side
+ * of dropping more, never sending more).
  *
  * Setting (first match wins):
  *   1. env WRDESK_ALLOW_REMOTE_MAIL_CHANGES = 1/true/on/yes (ON) or 0/false/off/no (OFF)
@@ -60,15 +66,26 @@ export function getMailSafetyFilePath(env: Record<string, string | undefined> = 
   }
 }
 
-function readPersisted(filePath: string | null): boolean | null {
+export const MAIL_SAFETY_ENABLED_AT_KEY = 'enabledAt'
+
+function readSettingsFile(filePath: string | null): Record<string, unknown> | null {
   if (!filePath) return null
   try {
     if (!fs.existsSync(filePath)) return null
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>
-    return parseSwitch(raw?.[MAIL_SAFETY_CONFIG_KEY])
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
   } catch {
     return null
   }
+}
+
+function writeSettingsFile(filePath: string, data: Record<string, unknown>): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8')
+}
+
+function readPersisted(filePath: string | null): boolean | null {
+  return parseSwitch(readSettingsFile(filePath)?.[MAIL_SAFETY_CONFIG_KEY])
 }
 
 /** True only when the user has turned remote mail changes ON. Default: false. */
@@ -78,18 +95,145 @@ export function isRemoteMailChangesEnabled(env: Record<string, string | undefine
   return readPersisted(getMailSafetyFilePath(env)) === true
 }
 
-/** Persist the switch (for a future settings UI / IPC). Keeps other keys in the file. */
+/**
+ * Persist the switch (for a future settings UI / IPC). Keeps other keys in the file.
+ * Turning it on records `enabledAt` = now (kept if it was already on); turning it off clears it.
+ */
 export function setRemoteMailChangesEnabled(enabled: boolean, filePath: string | null = getMailSafetyFilePath()): void {
   if (!filePath) throw new Error('mail safety: no settings path (Electron userData unavailable)')
-  let current: Record<string, unknown> = {}
-  try {
-    if (fs.existsSync(filePath)) current = JSON.parse(fs.readFileSync(filePath, 'utf8')) ?? {}
-  } catch {
-    current = {}
-  }
+  const current = readSettingsFile(filePath) ?? {}
+  const wasOn = parseSwitch(current[MAIL_SAFETY_CONFIG_KEY]) === true
   current[MAIL_SAFETY_CONFIG_KEY] = enabled
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, JSON.stringify(current, null, 2), 'utf8')
+  if (enabled) {
+    if (!wasOn || typeof current[MAIL_SAFETY_ENABLED_AT_KEY] !== 'string') {
+      current[MAIL_SAFETY_ENABLED_AT_KEY] = new Date().toISOString()
+    }
+  } else {
+    delete current[MAIL_SAFETY_ENABLED_AT_KEY]
+  }
+  writeSettingsFile(filePath, current)
+  memoryEnabledAt = enabled ? (current[MAIL_SAFETY_ENABLED_AT_KEY] as string) : null
+}
+
+/** Used only when there is no settings file path (no Electron userData). */
+let memoryEnabledAt: string | null = null
+
+/**
+ * Observe the switch and return the moment it was turned on (ISO), or null while it is off.
+ * Seeing it OFF clears a stored `enabledAt`; seeing it ON without one records "now".
+ */
+export function getRemoteMailChangesEnabledSince(
+  env: Record<string, string | undefined> = process.env,
+  now: () => Date = () => new Date(),
+): string | null {
+  const filePath = getMailSafetyFilePath(env)
+  const file = readSettingsFile(filePath)
+  const stored = typeof file?.[MAIL_SAFETY_ENABLED_AT_KEY] === 'string' ? (file![MAIL_SAFETY_ENABLED_AT_KEY] as string) : null
+
+  if (!isRemoteMailChangesEnabled(env)) {
+    memoryEnabledAt = null
+    if (stored && filePath && file) {
+      delete file[MAIL_SAFETY_ENABLED_AT_KEY]
+      try {
+        writeSettingsFile(filePath, file)
+      } catch {
+        /* best effort */
+      }
+    }
+    return null
+  }
+
+  if (stored) return stored
+  if (!filePath && memoryEnabledAt) return memoryEnabledAt
+  const at = now().toISOString()
+  if (filePath) {
+    try {
+      writeSettingsFile(filePath, { ...(file ?? {}), [MAIL_SAFETY_ENABLED_AT_KEY]: at })
+    } catch {
+      memoryEnabledAt = at
+    }
+  } else {
+    memoryEnabledAt = at
+  }
+  console.log(`[MAIL_SAFETY] switch observed ON; changes computed before ${at} will be dropped, not sent`)
+  return at
+}
+
+export const MAIL_SAFETY_DROPPED_REASON = 'Dropped: computed while the mail safety switch was off'
+
+export interface DroppedHeldRemoteMailChanges {
+  /** Orchestrator queue rows (moves / label changes) by operation. */
+  byOperation: Record<string, number>
+  /** Final deletions from deletion_queue. */
+  deletions: number
+  total: number
+}
+
+/**
+ * Drop every queued remote change that was last computed before `enabledAt`:
+ * - remote_orchestrator_mutation_queue: pending rows with updated_at < enabledAt → status 'completed'
+ *   with {@link MAIL_SAFETY_DROPPED_REASON} (a completed row also stops the "unmirrored" re-enqueue).
+ * - deletion_queue: open rows with queued_at < enabledAt → cancelled = 1 (the message stays deleted
+ *   locally; nothing is deleted on the server).
+ * Logs the count per kind. Idempotent.
+ */
+export function dropHeldRemoteMailChanges(db: any, enabledAtIso: string, nowIso: string = new Date().toISOString()): DroppedHeldRemoteMailChanges {
+  const out: DroppedHeldRemoteMailChanges = { byOperation: {}, deletions: 0, total: 0 }
+  if (!db) return out
+  try {
+    const ops = db
+      .prepare(
+        `SELECT operation, COUNT(*) AS c FROM remote_orchestrator_mutation_queue
+         WHERE status = 'pending' AND updated_at < ? GROUP BY operation`,
+      )
+      .all(enabledAtIso) as Array<{ operation: string; c: number }>
+    if (ops.length > 0) {
+      db.prepare(
+        `UPDATE remote_orchestrator_mutation_queue
+         SET status = 'completed', last_error = ?, updated_at = ?
+         WHERE status = 'pending' AND updated_at < ?`,
+      ).run(MAIL_SAFETY_DROPPED_REASON, nowIso, enabledAtIso)
+      for (const o of ops) {
+        out.byOperation[o.operation] = (out.byOperation[o.operation] ?? 0) + o.c
+        out.total += o.c
+      }
+    }
+  } catch (e: any) {
+    console.warn('[MAIL_SAFETY] could not drop held orchestrator rows:', e?.message ?? e)
+  }
+  try {
+    const del = db
+      .prepare(`SELECT COUNT(*) AS c FROM deletion_queue WHERE executed = 0 AND cancelled = 0 AND queued_at < ?`)
+      .get(enabledAtIso) as { c: number } | undefined
+    const n = del?.c ?? 0
+    if (n > 0) {
+      db.prepare(
+        `UPDATE deletion_queue SET cancelled = 1, execution_error = ?
+         WHERE executed = 0 AND cancelled = 0 AND queued_at < ?`,
+      ).run(MAIL_SAFETY_DROPPED_REASON, enabledAtIso)
+      out.deletions = n
+      out.total += n
+    }
+  } catch (e: any) {
+    console.warn('[MAIL_SAFETY] could not drop held deletions:', e?.message ?? e)
+  }
+  if (out.total > 0) {
+    const parts = Object.entries(out.byOperation).map(([op, c]) => `${op}=${c}`)
+    if (out.deletions > 0) parts.push(`delete=${out.deletions}`)
+    console.log(`[MAIL_SAFETY] switch is on: dropped ${out.total} change(s) held while it was off (not sent): ${parts.join(', ')}`)
+  }
+  return out
+}
+
+/**
+ * Call at the start of every path that sends queued remote changes.
+ * Switch OFF → false (send nothing). Switch ON → drops the held backlog first, then true.
+ */
+export function remoteMailChangesReadyToSend(db: any): boolean {
+  const since = getRemoteMailChangesEnabledSince()
+  if (!since) return false
+  dropHeldRemoteMailChanges(db, since)
+  return true
 }
 
 const loggedHeld = new Set<string>()
