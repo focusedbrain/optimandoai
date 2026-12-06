@@ -77,7 +77,15 @@ export interface LedgerSweepSummary {
  * One-time (idempotent) sweep before/under the freeze. Safe to call on every
  * open — a clean ledger sweeps to a no-op.
  */
-export function sweepLedgerForFreeze(db: any, opts?: { sidecarDir?: string }): LedgerSweepSummary {
+export function sweepLedgerForFreeze(
+  db: any,
+  opts?: {
+    /** Legacy: write the copy-out as a JSON file in this directory (plaintext; tests only). */
+    sidecarDir?: string
+    /** Write the copy-out into ledger_meta inside the (encrypted) DB instead of a file. */
+    dumpIntoMeta?: boolean
+  },
+): LedgerSweepSummary {
   const summary: LedgerSweepSummary = {
     keyRowsSwept: 0,
     undocumentedTablesRemoved: [],
@@ -127,7 +135,18 @@ export function sweepLedgerForFreeze(db: any, opts?: { sidecarDir?: string }): L
         summary.errors.push(`copy_out:${table}: ${e?.message}`)
       }
     }
-    if (opts?.sidecarDir) {
+    if (opts?.dumpIntoMeta) {
+      try {
+        const metaKey = `wr_ledger_sweep_dump:${Date.now()}`
+        db.prepare(`INSERT OR REPLACE INTO ledger_meta (key, value) VALUES (?, ?)`).run(
+          metaKey,
+          JSON.stringify({ swept_at: new Date().toISOString(), tables: quarantine }),
+        )
+        summary.sidecarPath = `ledger_meta:${metaKey}`
+      } catch (e: any) {
+        summary.errors.push(`meta_dump: ${e?.message}`)
+      }
+    } else if (opts?.sidecarDir) {
       try {
         const path = join(opts.sidecarDir, `handshake-ledger-sweep-${Date.now()}.json`)
         writeFileSync(path, JSON.stringify({ swept_at: new Date().toISOString(), tables: quarantine }, null, 2))
@@ -139,7 +158,7 @@ export function sweepLedgerForFreeze(db: any, opts?: { sidecarDir?: string }): L
     // Drop only what was copied out without error (copy-before-remove).
     for (const table of audit.undocumented) {
       if (!(table in quarantine)) continue
-      if (opts?.sidecarDir && !summary.sidecarPath) continue
+      if ((opts?.sidecarDir || opts?.dumpIntoMeta) && !summary.sidecarPath) continue
       try {
         db.prepare(`DROP TABLE IF EXISTS "${table.replace(/"/g, '""')}"`).run()
         summary.undocumentedTablesRemoved.push(table)

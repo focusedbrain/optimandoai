@@ -91,12 +91,9 @@ function runElectronNode(scriptPath, args = []) {
 }
 
 function configureCoordinationOnMachine(relayIp) {
+  // The ledger need not exist yet: the worker leaves the relay URLs in a pending file that the
+  // app applies the next time it opens the ledger (after login).
   const dbPath = ledgerDbPath()
-  if (!fs.existsSync(dbPath)) {
-    throw new Error(
-      `Handshake ledger not found at ${dbPath} — launch WR Desk and log in once on this machine, then re-run.`,
-    )
-  }
   const urls = relayUrls(relayIp)
   const worker = path.join(__dirname, 'configure-coordination-worker.cjs')
   const out = runElectronNode(worker, [

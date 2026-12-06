@@ -15,6 +15,7 @@ function main() {
   const urls = configureCoordinationOnMachine(relayIp)
   console.log(`coordination_url=${urls.coordination_url}`)
   console.log(`coordination_ws_url=${urls.coordination_ws_url}`)
+  console.log('applied when WR Desk next opens the ledger (log in, or restart WR Desk if it is running)')
 }
 
 try {

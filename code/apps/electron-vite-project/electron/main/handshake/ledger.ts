@@ -27,73 +27,34 @@
  *   - Closes on SSO logout (key discarded from memory)
  *
  * Protection model:
- *   - Encrypted at rest with a key derived from the SSO session token
- *   - Key is held in memory only while the session is active
+ *   - Encrypted at rest (db/sqlite.ts: SQLCipher v4 scheme, raw 256-bit key) with a random DEK
+ *     per account, wrapped by OS secure storage (safeStorage) in
+ *     `handshake-ledger.<account>.key` next to the DB. The account part is a hash of the stable
+ *     session token; the token itself is not key material any more (it is derived from
+ *     non-secret identifiers and could be guessed).
+ *   - The outer seal key for sealed inbox rows is derived from the DEK.
+ *   - Secure storage unavailable (or Linux basic_text) => ledger unavailable (fail closed).
  */
 
 import { dirname, join } from 'path'
-import { fileURLToPath } from 'url'
 import { existsSync, mkdirSync } from 'fs'
-import { createRequire } from 'module'
 import { homedir } from 'os'
-import { createHash, createHmac } from 'crypto'
+import { createHash } from 'crypto'
 import { migrateHandshakeTables, LEDGER_SCHEMA_FREEZE_VERSION } from './db'
 import { sweepLedgerForFreeze, assertLedgerHygiene } from './ledgerHygiene'
 import { ensureEvidenceSchema } from './evidenceChain'
 import { bindKeyProvider, unbindKeyProvider } from '../sealed-storage/index'
 import { deriveLedgerSealKey } from '../sealed-storage/ledgerSealKey'
+import { EncryptedDbError, isPlaintextSqliteFile, openEncrypted, setAsideDb } from '../db/sqlite'
+import { createWrappedKey, loadWrappedKey } from '../db/wrappedKey'
+import { applyPendingP2pConfig } from '../p2p/pendingP2pConfig'
 
-const _require = createRequire(import.meta.url)
+// ── DEK file ──────────────────────────────────────────────────────────────────
 
-const moduleDir = dirname(fileURLToPath(import.meta.url))
-
-// ── SQLite loader (same pattern as orchestrator-db) ──────────────────────────
-
-let _DatabaseConstructor: any = null
-
-async function loadSQLite(): Promise<any> {
-  if (_DatabaseConstructor) return _DatabaseConstructor
-  try {
-    try {
-      _DatabaseConstructor = _require('better-sqlite3')
-    } catch {
-      const path = _require('path')
-      // Try app-local node_modules first (pnpm workspace — not in flat node_modules)
-      try {
-        _DatabaseConstructor = _require(path.join(moduleDir, '..', 'node_modules', 'better-sqlite3'))
-      } catch {
-        const { app } = _require('electron')
-        const resourcesPath = path.dirname(app.getAppPath())
-        try {
-          _DatabaseConstructor = _require(
-            path.join(resourcesPath, 'app.asar.unpacked', 'node_modules', 'better-sqlite3'),
-          )
-        } catch {
-          _DatabaseConstructor = _require(
-            path.join(resourcesPath, 'node_modules', 'better-sqlite3'),
-          )
-        }
-      }
-    }
-    if (typeof _DatabaseConstructor !== 'function') {
-      throw new Error('Could not find Database constructor in better-sqlite3')
-    }
-    return _DatabaseConstructor
-  } catch (err: any) {
-    throw new Error(`[LEDGER] better-sqlite3 not available: ${err?.message}`)
-  }
-}
-
-// ── Key derivation ────────────────────────────────────────────────────────────
-
-/**
- * Derive a 32-byte AES key from the SSO session token using HMAC-SHA256.
- * The fixed context string binds the key to this specific use case.
- */
-function deriveKeyFromSessionToken(sessionToken: string): Buffer {
-  return createHmac('sha256', sessionToken)
-    .update('beap-handshake-ledger-v1')
-    .digest()
+/** Path of the wrapped ledger DEK for one account (stable session token). */
+export function getLedgerKeyPath(sessionToken: string): string {
+  const account = createHash('sha256').update(`wr-ledger-key-file|${sessionToken}`).digest('hex').slice(0, 16)
+  return join(dirname(getLedgerPath()), `handshake-ledger.${account}.key`)
 }
 
 // ── DB path ───────────────────────────────────────────────────────────────────
@@ -205,28 +166,35 @@ export async function openLedger(sessionToken: string): Promise<any> {
   closeLedger()
 
   const dbPath = getLedgerPath()
-  const key = deriveKeyFromSessionToken(sessionToken)
-  const hexKey = key.toString('hex')
+  const keyPath = getLedgerKeyPath(sessionToken)
 
-  const Database = await loadSQLite()
-  const db = new Database(dbPath)
-
-  db.pragma(`key = "x'${hexKey}'"`)
-  db.pragma('cipher_page_size = 4096')
-  db.pragma('kdf_iter = 64000')
-  db.pragma('cipher_hmac_algorithm = HMAC_SHA512')
-  db.pragma('cipher_kdf_algorithm = PBKDF2_HMAC_SHA512')
-  db.pragma('journal_mode = WAL')
-  db.pragma('synchronous = NORMAL')
-  db.pragma('foreign_keys = ON')
-  db.pragma('cache_size = -4000')
-  db.pragma('temp_store = MEMORY')
-
-  // Verify the key is correct (catches wrong-session re-opens)
+  let key: Buffer
+  let db: any
   try {
-    db.prepare('SELECT count(*) FROM sqlite_master').get()
+    const existing = loadWrappedKey(keyPath)
+    if (existing) {
+      key = existing
+    } else {
+      if (existsSync(dbPath)) {
+        if (!isPlaintextSqliteFile(dbPath)) {
+          // Encrypted under another account's key (or this account's key file is gone).
+          // Preserve the file; the ledger is unavailable for this account.
+          console.error(`[LEDGER] Ledger file exists but this account has no key for it. Ledger file preserved. Path: ${dbPath}`)
+          return null
+        }
+        setAsideDb(dbPath, 'plaintext')
+      }
+      key = createWrappedKey(keyPath)
+      console.log('[LEDGER] Generated a new safeStorage-wrapped ledger key')
+    }
+    try {
+      db = openEncrypted(dbPath, key, { cacheSizeKiB: 4000 })
+    } catch (e: any) {
+      if (!(e instanceof EncryptedDbError) || e.code !== 'PLAINTEXT_FILE') throw e
+      setAsideDb(dbPath, 'plaintext')
+      db = openEncrypted(dbPath, key, { cacheSizeKiB: 4000 })
+    }
   } catch (verifyErr: any) {
-    db.close()
     // Key verification failed — preserve the file so no data is lost.
     // Callers receive null and surface "ledger unavailable" to the user.
     // Use resetLedger() explicitly (via a future recovery UI) if the file
@@ -235,7 +203,7 @@ export async function openLedger(sessionToken: string): Promise<any> {
       ? verifyErr.message.replace(/x'[0-9a-fA-F]+'/g, '<key_redacted>')
       : 'unknown error'
     console.error(
-      `[LEDGER] Failed to open ledger with current session key. ` +
+      `[LEDGER] Failed to open ledger (wrong key, unusable secure storage or unreadable key file). ` +
       `Ledger file preserved. Error: ${safeMsg} Path: ${dbPath}`,
     )
     return null
@@ -262,7 +230,8 @@ export async function openLedger(sessionToken: string): Promise<any> {
   // relationship rows, undocumented tables copied out to a sidecar and
   // dropped, then assert documented-tables-only + integrity.
   try {
-    const sweep = sweepLedgerForFreeze(db, { sidecarDir: dirname(dbPath) })
+    // Copy-out goes into ledger_meta inside the encrypted DB, never to a plaintext sidecar file.
+    const sweep = sweepLedgerForFreeze(db, { dumpIntoMeta: true })
     if (sweep.keyRowsSwept > 0 || sweep.undocumentedTablesRemoved.length > 0 || sweep.errors.length > 0) {
       console.log('[LEDGER] Freeze sweep:', {
         key_rows_swept: sweep.keyRowsSwept,
@@ -279,6 +248,13 @@ export async function openLedger(sessionToken: string): Promise<any> {
     console.warn('[LEDGER] Freeze sweep warning:', err?.message)
   }
 
+  // Relay settings left by the dev session tooling (cannot write the encrypted DB itself).
+  try {
+    applyPendingP2pConfig(db, dirname(dbPath))
+  } catch (err: any) {
+    console.warn('[LEDGER] Pending relay settings warning:', err?.message)
+  }
+
   // Drain any WAL left by the previous session so reads stay fast.
   // PASSIVE: copies WAL frames that have no readers blocking them; safe to ignore errors.
   try { db.pragma('wal_checkpoint(PASSIVE)') } catch { /* ignore — non-critical */ }
@@ -287,13 +263,13 @@ export async function openLedger(sessionToken: string): Promise<any> {
   _ledgerSessionId = sessionToken
   console.log('[LEDGER] Handshake ledger opened')
 
-  // Bind the outer (ledger-derived) seal key provider.  The seal key is
-  // derived from the same stable session token used for DB encryption (a
-  // SHA-256 hash of sub+iss), so it is stable across bearer-token refreshes.
-  // Different info string ('ledger-seal-key-v1') ensures this key is
-  // cryptographically independent from the DB encryption key.
+  // Bind the outer (ledger) seal key provider. The seal key is derived from the ledger DEK
+  // (random, safeStorage-wrapped) with its own info string, so it is independent of the DB key
+  // and not guessable from account identifiers.
   // Fresh derivation per getKey() — computeSeal/sealedQuery zeroize working key copies only.
-  bindKeyProvider(() => deriveLedgerSealKey(sessionToken), 'outer')
+  const sealSource = Buffer.from(key)
+  key.fill(0)
+  bindKeyProvider(() => deriveLedgerSealKey(sealSource), 'outer')
   console.log('[SEAL] ledger seal key bound')
 
   return db
