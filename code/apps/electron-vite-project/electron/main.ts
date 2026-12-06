@@ -3400,7 +3400,7 @@ app.whenReady().then(async () => {
         return { ...response }
       }
 
-      if (method.startsWith('handshake.')) {
+      if (method.startsWith('handshake.') || method === 'beap.composeAndSend') {
         const vsForHandshake = (globalThis as any).__og_vault_service_ref
         const vaultDb = vsForHandshake?.getDb?.() ?? vsForHandshake?.db ?? null
         const ledgerDb = getLedgerDb()
@@ -3416,6 +3416,7 @@ app.whenReady().then(async () => {
           'handshake.initiateRevocation',
           'handshake.delete',
           'handshake.isActive',
+          'beap.composeAndSend',
         ]
         if (!db && !skipVaultContext) {
           return { success: false, error: 'No active session. Please log in first.' }
@@ -3524,6 +3525,18 @@ app.whenReady().then(async () => {
         return await handleHandshakeRPC('handshake.sendBeapViaP2P', payload, db)
       } catch (err: any) {
         console.error('[MAIN] handshake:sendBeapViaP2P error:', err?.message)
+        return { success: false, error: err?.message ?? 'Send failed' }
+      }
+    })
+
+    /** Step 9: main builds, seals, signs and delivers a BEAP v3 package (renderer sends content only). */
+    ipcMain.handle('beap:composeAndSend', async (_e, payload: unknown) => {
+      try {
+        const db = await getLedgerDbOrOpen()
+        if (!db) return { success: false, error: 'Database unavailable' }
+        return await handleHandshakeRPC('beap.composeAndSend', payload, db)
+      } catch (err: any) {
+        console.error('[MAIN] beap:composeAndSend error:', err?.message)
         return { success: false, error: err?.message ?? 'Send failed' }
       }
     })
@@ -5720,6 +5733,11 @@ app.whenReady().then(async () => {
     try {
       const { emailGateway } = await import('./main/email/gateway')
       setEmailSendFn(emailGateway.sendEmail.bind(emailGateway))
+      {
+        const { setDefaultEmailAccountResolver } = await import('./main/handshake/emailTransport')
+        const { pickDefaultEmailAccountRowId } = await import('./main/email/domain/accountRowPicker')
+        setDefaultEmailAccountResolver(async () => pickDefaultEmailAccountRowId(await emailGateway.listAccounts()) ?? null)
+      }
       setEmailFunctions(
         emailGateway.listMessages.bind(emailGateway),
         emailGateway.getMessage.bind(emailGateway),
@@ -6120,7 +6138,7 @@ app.whenReady().then(async () => {
             }
 
             // ===== HANDSHAKE RPC HANDLING =====
-            if (msg.method && msg.method.startsWith('handshake.')) {
+            if (msg.method && (msg.method.startsWith('handshake.') || msg.method === 'beap.composeAndSend')) {
               console.log('[MAIN] Processing handshake RPC:', msg.method)
               try {
                 const vsForHandshake = (globalThis as any).__og_vault_service_ref
@@ -6128,7 +6146,7 @@ app.whenReady().then(async () => {
                 const ledgerDb = getLedgerDb()
                 const db = ledgerDb ?? vaultDb
                 const skipVaultContext = msg.params?.skipVaultContext === true
-                const vaultRequiredMethods = ['handshake.list', 'handshake.accept', 'handshake.refresh', 'handshake.queryStatus', 'handshake.requestContextBlocks', 'handshake.authorizeAction', 'handshake.initiateRevocation', 'handshake.delete', 'handshake.isActive']
+                const vaultRequiredMethods = ['handshake.list', 'handshake.accept', 'handshake.refresh', 'handshake.queryStatus', 'handshake.requestContextBlocks', 'handshake.authorizeAction', 'handshake.initiateRevocation', 'handshake.delete', 'handshake.isActive', 'beap.composeAndSend']
                 if (!db && !skipVaultContext) {
                   socket.send(JSON.stringify({
                     id: msg.id,

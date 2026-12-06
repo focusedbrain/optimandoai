@@ -899,6 +899,11 @@ contextBridge.exposeInMainWorld('handshakeView', {
       ...(msgId ? { _beapMsgId: msgId } : {}),
     })
   },
+  /** Step 9: main builds, seals, signs and delivers a BEAP v3 package. Content only, no keys, no package. */
+  composeAndSend: (params: unknown) => {
+    if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('composeAndSend: expected object')
+    return ipcRenderer.invoke('beap:composeAndSend', { ...(params as Record<string, unknown>), sendSource: 'user_package_builder' })
+  },
   checkHandshakeSendReady: (handshakeId: unknown) => {
     return ipcRenderer.invoke('handshake:checkSendReady', { handshakeId: assertString(handshakeId, 'handshakeId') })
   },

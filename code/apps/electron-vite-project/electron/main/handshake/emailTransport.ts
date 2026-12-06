@@ -92,3 +92,53 @@ export async function sendCapsuleViaEmail(
     }
   }
 }
+
+// ── BEAP v3 packages by email (beap.composeAndSend) ──────────────────────────
+
+/** Resolves the account a BEAP email goes out from when the caller names none (main wires the gateway). */
+export type DefaultEmailAccountResolver = () => Promise<string | null>
+
+let _defaultAccountResolver: DefaultEmailAccountResolver | null = null
+
+export function setDefaultEmailAccountResolver(fn: DefaultEmailAccountResolver | null): void {
+  _defaultAccountResolver = fn
+}
+
+/**
+ * Send a built BEAP package as a `.beap` JSON attachment. The subject and body are transport text
+ * only; the sealed content travels in the attachment.
+ */
+export async function sendBeapPackageViaEmail(args: {
+  fromAccountId?: string
+  to: string
+  subject: string
+  bodyText: string
+  filename: string
+  packageJson: string
+}): Promise<EmailTransportResult> {
+  if (!_emailSendFn) {
+    return { success: false, error: 'Email send function not configured. Connect an email account first.' }
+  }
+  let accountId = args.fromAccountId?.trim() || null
+  if (!accountId && _defaultAccountResolver) accountId = await _defaultAccountResolver()
+  if (!accountId) return { success: false, error: 'No email account connected. Connect in Settings or use Download.' }
+  if (!args.to?.trim()) return { success: false, error: 'No recipient email specified' }
+  const payload: SendEmailPayload = {
+    to: [args.to.trim()],
+    subject: args.subject,
+    bodyText: args.bodyText,
+    attachments: [
+      {
+        filename: args.filename,
+        mimeType: 'application/json',
+        contentBase64: Buffer.from(args.packageJson, 'utf-8').toString('base64'),
+      },
+    ],
+  }
+  try {
+    const result = await _emailSendFn(accountId, payload)
+    return { success: result.success, messageId: result.messageId, error: result.error }
+  } catch (err: any) {
+    return { success: false, error: err?.message ?? 'Email send failed' }
+  }
+}
