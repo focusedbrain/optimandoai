@@ -5,6 +5,7 @@
  */
 
 import { networkInterfaces } from 'os'
+import { getResolvedDeploymentEndpoints, PRODUCTION_DEPLOYMENT_ENDPOINTS } from '../config/deploymentEndpoints'
 
 export type RelayMode = 'local' | 'remote' | 'disabled'
 
@@ -48,13 +49,32 @@ export const DEFAULT_P2P_CONFIG: P2PConfig = {
   remote_relay_mtls_cert: null,
   remote_relay_mtls_key: null,
   relay_cert_fingerprint: null,
-  coordination_url: 'https://relay.optirando.com',
-  coordination_ws_url: 'wss://relay.optirando.com/beap/ws',
+  coordination_url: PRODUCTION_DEPLOYMENT_ENDPOINTS.coordinationUrl,
+  coordination_ws_url: PRODUCTION_DEPLOYMENT_ENDPOINTS.coordinationWsUrl,
   coordination_enabled: true,
   use_coordination: true,
 }
 
+/**
+ * Apply explicit deployment overrides (env WRDESK_COORDINATION_URL / WRDESK_COORDINATION_WS_URL or
+ * deployment-endpoints.json). An explicit override wins over the stored p2p_config row; without one
+ * the stored value (or the production default) is used unchanged.
+ */
+export function applyDeploymentEndpointOverrides(config: P2PConfig): P2PConfig {
+  const { values, sources } = getResolvedDeploymentEndpoints()
+  const out = { ...config }
+  if (sources.coordinationUrl !== 'default') out.coordination_url = values.coordinationUrl
+  if (sources.coordinationWsUrl !== 'default') out.coordination_ws_url = values.coordinationWsUrl
+  return out
+}
+
+/** Effective config: stored row (or defaults) with deployment endpoint overrides applied. */
 export function getP2PConfig(db: any): P2PConfig {
+  return applyDeploymentEndpointOverrides(readStoredP2PConfig(db))
+}
+
+/** Stored row (or defaults) without deployment overrides; used when persisting so overrides never reach the DB. */
+export function readStoredP2PConfig(db: any): P2PConfig {
   const fallback = { ...DEFAULT_P2P_CONFIG }
   if (!db) return fallback
   try {
@@ -192,7 +212,7 @@ export function computeLocalP2PEndpoint(config: P2PConfig): string {
 
 export function upsertP2PConfig(db: any, config: Partial<P2PConfig>): void {
   if (!db) return
-  const existing = getP2PConfig(db)
+  const existing = readStoredP2PConfig(db)
   const merged = { ...DEFAULT_P2P_CONFIG, ...existing, ...config }
   db.prepare(
     `INSERT INTO p2p_config (id, enabled, port, bind_address, tls_enabled, tls_cert_path, tls_key_path, local_p2p_endpoint,

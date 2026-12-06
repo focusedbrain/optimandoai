@@ -2,6 +2,7 @@ import { loadRefreshToken, clearRefreshToken, saveRefreshToken } from './tokenSt
 import { getCachedUserInfo, setCachedUserInfo } from './sessionCache';
 export { getCachedUserInfo } from './sessionCache';
 import { refreshWithKeycloak } from './refresh';
+import { oidc } from './oidcConfig';
 import { extractSsoTierFromRoles, mapRolesToTier, resolveTier, type Tier } from './capabilities';
 
 // ============================================================================
@@ -132,10 +133,10 @@ function extractRoles(payload: Record<string, unknown>): string[] {
     roles.push(...realmAccess.roles);
   }
   
-  // Extract client roles: resource_access.wrdesk-orchestrator.roles
+  // Extract client roles: resource_access[<OIDC client id>].roles
   const resourceAccess = payload.resource_access as Record<string, { roles?: string[] }> | undefined;
   if (resourceAccess) {
-    const clientRoles = resourceAccess['wrdesk-orchestrator']?.roles;
+    const clientRoles = resourceAccess[oidc.clientId]?.roles;
     if (clientRoles && Array.isArray(clientRoles)) {
       roles.push(...clientRoles);
     }

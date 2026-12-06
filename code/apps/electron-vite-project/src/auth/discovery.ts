@@ -4,13 +4,16 @@ import { oidc } from './oidcConfig';
 // OIDC Discovery - Keycloak Well-Known Endpoint
 // ============================================================================
 // Fetches and caches OIDC configuration from:
-// https://auth.optirando.com/realms/wrdesk/.well-known/openid-configuration
+// <issuer>/.well-known/openid-configuration (issuer from deployment endpoints;
+// production default https://auth.optirando.com/realms/wrdesk)
 //
 // Caches in memory to avoid repeated network calls.
 // Returns clear error objects for UI display on failure.
 // ============================================================================
 
-const DISCOVERY_URL = `${oidc.issuer}/.well-known/openid-configuration`;
+function discoveryUrl(): string {
+  return `${oidc.issuer}/.well-known/openid-configuration`;
+}
 
 // Cache TTL: 1 hour (discovery endpoints rarely change)
 const CACHE_TTL_MS = 60 * 60 * 1000;
@@ -94,7 +97,7 @@ export async function fetchDiscovery(forceRefresh = false): Promise<DiscoveryRes
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
 
-    const response = await fetch(DISCOVERY_URL, {
+    const response = await fetch(discoveryUrl(), {
       method: 'GET',
       headers: { 'Accept': 'application/json' },
       signal: controller.signal,
