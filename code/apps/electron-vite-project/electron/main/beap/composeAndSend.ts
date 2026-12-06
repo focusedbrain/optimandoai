@@ -81,6 +81,13 @@ export interface ComposeDeps {
 
 export const BEAP_TEMPLATE_ID = { template: 'beap-default', version: 3 } as const
 
+/** Inner envelope when the caller sends none: no processing offered, nothing retained (receiver enforces the shape). */
+export const DEFAULT_INNER = {
+  schema_version: 1,
+  processing_events: null,
+  retention_declarations: { semantic: 'NONE', actuating: 'NONE' },
+} as const
+
 const fail = (code: string, error: string): ComposeAndSendResult => ({ success: false, code, error })
 
 function hashJson(v: unknown): string {
@@ -165,7 +172,7 @@ export async function composeAndSend(db: any, params: ComposeAndSendParams, deps
         signer,
         content: params.content,
         attachments,
-        inner: params.inner ?? { processing_events: null },
+        inner: params.inner ?? DEFAULT_INNER,
         templateHash,
         policyHash,
         purpose: params.purpose ?? 'message',

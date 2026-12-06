@@ -29,13 +29,17 @@ import { decryptQBeapPackage, type DecryptedQBeapContent } from '../beap/decrypt
 import { getHandshakeRecord } from '../handshake/db'
 import { classifyLivePbeapTrust, pbeapTrustMetadata } from '../depackaging-microvm/livePbeapTrust'
 import type { ProvenanceMetadata } from '@repo/ingestion-core'
+import { isBeapV3Package } from '@repo/ingestion-core'
+import { beapV3RowMetadata, receiveBeapV3, type ReceivedV3Attachment } from '../beap/receiveBeapV3'
+import { writeEncryptedAttachmentFile } from './attachmentBlobCrypto'
+import { unlinkSync } from 'fs'
 import { evaluateAutoresponder } from '../beap/autoresponderEvaluator'
 import { logAutoresponderDecision } from '../beap/autoresponderAudit'
 import { makeInboxAttachmentStorageId, buildQuarantineCanonicalJson, findPairedSandboxHandshake } from './messageRouter'
 import { validatorOrchestrator } from '../validator-process/orchestrator'
 import { isSeamValidationCutoverEnabled } from '../critical-jobs/featureFlags'
 import type { ReasonCode } from '../vault/capabilityBroker'
-import { prepareSealedInsert, prepareSealedOperationalUpdate, computeSeal } from '../sealed-storage/index'
+import { prepareSealedInsert, prepareSealedOperationalUpdate, computeSeal, runSealedTransaction } from '../sealed-storage/index'
 import type { KeySource } from '../sealed-storage/index'
 import { getHandshakeClassification } from '../vault/vaultCanon'
 import { resealWithDecryptedContent } from './sealedContentUpdate'
@@ -642,7 +646,7 @@ interface P2PInboxPlaceholderParams {
   rawCapsuleJson: string
 }
 
-function writeP2PInboxPlaceholder(db: any, p: P2PInboxPlaceholderParams): void {
+function writeP2PInboxPlaceholder(db: any, p: P2PInboxPlaceholderParams): boolean {
   try {
     db.prepare(P2P_INBOX_PLACEHOLDER_INSERT_SQL).run(
       p.rowId,
@@ -660,8 +664,10 @@ function writeP2PInboxPlaceholder(db: any, p: P2PInboxPlaceholderParams): void {
       p.sealKeySource,
     )
     console.log(`[BEAP_DELIVERY] placeholder_written messageId=${p.rowId} reason=${p.pendingReasonCode} handshake=${p.handshakeId}`)
+    return true
   } catch (err: unknown) {
     console.warn('[P2P-INLINE] writeP2PInboxPlaceholder failed:', (err as Error)?.message ?? err)
+    return false
   }
 }
 
@@ -681,6 +687,72 @@ export interface P2PInlineResult {
   /** Vault capability code, or an ingress admission block [VII.2.7]. */
   reasonCode?: ReasonCode | `ingress_admission_${string}`
   retryable?: boolean
+  /** The raw package is kept locally (pending placeholder) and will be retried from there. */
+  stored?: boolean
+}
+
+/**
+ * Relay acknowledgement after inline processing (crypto-design section 6): acknowledge once the
+ * package is stored (inbox, quarantine, pending placeholder) or the failure is permanent
+ * (verification failures go to quarantine). A retryable failure with nothing stored (storage,
+ * validator, database) is not acknowledged, so the relay delivers it again.
+ */
+export function shouldAckRelayAfterInline(r: P2PInlineResult): boolean {
+  if (r.outcome === 'inbox' || r.outcome === 'quarantine') return true
+  if (r.stored === true) return true
+  return r.retryable === false
+}
+
+/** An attachment file written (encrypted) before its inbox row; removed again if the row fails. */
+interface StoredAttachmentFile {
+  attId: string
+  filename: string
+  mime: string
+  sizeBytes: number
+  contentId: string | null
+  storagePath: string
+  encKey: string
+  ivB64: string
+  tagB64: string
+  sha256Hex: string
+}
+
+function removeAttachmentFiles(files: ReadonlyArray<StoredAttachmentFile>): void {
+  for (const f of files) {
+    try {
+      unlinkSync(f.storagePath)
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+/** Encrypt and write the attachment files of a received v3 package. Throws (after cleanup) on failure. */
+function writeV3AttachmentFiles(rowId: string, atts: ReadonlyArray<ReceivedV3Attachment>): StoredAttachmentFile[] {
+  const out: StoredAttachmentFile[] = []
+  try {
+    for (const a of atts) {
+      const attId = randomUUID()
+      const buf = Buffer.from(a.bytes)
+      const w = writeEncryptedAttachmentFile(rowId, attId, a.filename, buf)
+      out.push({
+        attId,
+        filename: a.filename,
+        mime: a.mime,
+        sizeBytes: buf.length,
+        contentId: a.content_id,
+        storagePath: w.storagePath,
+        encKey: w.encryptionKeyStored,
+        ivB64: w.ivB64,
+        tagB64: w.tagB64,
+        sha256Hex: createHash('sha256').update(buf).digest('hex'),
+      })
+    }
+  } catch (e) {
+    removeAttachmentFiles(out)
+    throw e
+  }
+  return out
 }
 
 function buildP2PProvenance(
@@ -725,13 +797,15 @@ interface P2PInboxWriteParams {
   validationReason: string | null
   /** Which key provider was used to compute the seal. Determines seal_key_source tag. */
   sealProviderSource: KeySource
+  /** Attachment files already written; their rows are inserted in the same transaction. */
+  attachments?: ReadonlyArray<StoredAttachmentFile>
 }
 
 function writeP2PInboxRow(db: any, p: P2PInboxWriteParams): P2PInlineResult {
   const sealKeySource = p.sealProviderSource === 'outer' ? 'ledger' : 'vmk'
   const insertInbox = prepareSealedInsert(db, P2P_INBOX_INSERT_SQL)
-  insertInbox.run(
-    [
+  const atts = p.attachments ?? []
+  const bindArgs = [
       p.rowId,
       p.sourceType,
       p.handshakeId,
@@ -747,8 +821,8 @@ function writeP2PInboxRow(db: any, p: P2PInboxWriteParams): P2PInlineResult {
       p.packageJson,
       p.depackagedJson,
       p.depackagedMetadata || null,
-      0,
-      0,
+      atts.length > 0 ? 1 : 0,
+      atts.length,
       p.receivedAt,
       p.now,
       p.transportFolder,
@@ -759,15 +833,40 @@ function writeP2PInboxRow(db: any, p: P2PInboxWriteParams): P2PInlineResult {
       p.seal,
       p.sealInputJson,
       sealKeySource,
-    ],
-    {
-      seal: p.seal,
-      seal_input_json: p.sealInputJson,
-      canonical_json: p.depackagedJson,
-      row_id: p.rowId,
-    },
-    p.sealProviderSource,
-  )
+    ]
+  const sealParams = {
+    seal: p.seal,
+    seal_input_json: p.sealInputJson,
+    canonical_json: p.depackagedJson,
+    row_id: p.rowId,
+  }
+  if (atts.length === 0) {
+    insertInbox.run(bindArgs, sealParams, p.sealProviderSource)
+  } else {
+    const insertAtt = db.prepare(`
+      INSERT INTO inbox_attachments (id, message_id, filename, content_type, size_bytes, content_id, storage_path, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    const updateEnc = db.prepare(
+      `UPDATE inbox_attachments SET encryption_key = ?, encryption_iv = ?, encryption_tag = ?, storage_encrypted = 1, content_sha256 = ? WHERE id = ?`,
+    )
+    try {
+      runSealedTransaction(
+        db,
+        insertInbox,
+        bindArgs,
+        sealParams,
+        atts.map((a) => () => {
+          insertAtt.run(a.attId, p.rowId, a.filename, a.mime, a.sizeBytes, a.contentId, a.storagePath, p.now)
+          updateEnc.run(a.encKey, a.ivB64, a.tagB64, a.sha256Hex, a.attId)
+        }),
+        p.sealProviderSource,
+      )
+    } catch (e) {
+      removeAttachmentFiles(atts)
+      throw e
+    }
+  }
   console.log(`[BEAP_DELIVERY] inbox_row_inserted messageId=${p.rowId} seal_key_source=${sealKeySource} handshake=${p.handshakeId}`)
   return { outcome: 'inbox', rowId: p.rowId }
 }
@@ -1043,7 +1142,9 @@ async function processBeapPackageInlineInternal(
   // Detect sandbox clone early so receiver logs use [CLONE_RECEIVE] prefix.
   const outerMetaForCloneDetect = pkg.metadata as Record<string, unknown> | undefined
   const inboxResponsePathForCloneDetect = outerMetaForCloneDetect?.inbox_response_path as Record<string, unknown> | undefined
-  const isSandboxClone = !options.isSandboxDecryptedBlob && inboxResponsePathForCloneDetect?.sandbox_clone === true
+  // BEAP v3: no cleartext metadata; the clone flag comes from the signed header / sealed inner envelope.
+  const isV3 = isBeapV3Package(pkg)
+  let isSandboxClone = !isV3 && !options.isSandboxDecryptedBlob && inboxResponsePathForCloneDetect?.sandbox_clone === true
   if (isSandboxClone) {
     console.log(`[CLONE_RECEIVE] ingest_received cloneId=clone-${rowId.slice(0, 8)} messageId=${rowId} handshake=${handshakeId}`)
   }
@@ -1060,7 +1161,7 @@ async function processBeapPackageInlineInternal(
       )
 
       const _transportSenderEarly = options.transportSender ?? null
-      writeP2PInboxPlaceholder(db, {
+      const placeholderStored = writeP2PInboxPlaceholder(db, {
         rowId,
         handshakeId,
         transportSender: _transportSenderEarly,
@@ -1078,6 +1179,7 @@ async function processBeapPackageInlineInternal(
         error: capability.userMessage || capability.reasonCode,
         reasonCode: capability.reasonCode,
         retryable: capability.retryStrategy !== 'user_action',
+        stored: placeholderStored,
       }
     }
   }
@@ -1106,7 +1208,7 @@ async function processBeapPackageInlineInternal(
   let preview = extractP2PBeapInboxPreview(packageJson)
 
   // ── Outbound echo check ────────────────────────────────────────────────────
-  if (isOutboundQbeapEcho(packageJson, handshakeId, db)) {
+  if (!isV3 && isOutboundQbeapEcho(packageJson, handshakeId, db)) {
     const { depackaged_json: dpJson, depackaged_metadata: dpMeta } = buildOutboundQbeapDepackagedJson(
       packageJson,
       { id: rowId, subject: preview.subject, from_address: transportSender, body_text: preview.body_text },
@@ -1152,10 +1254,60 @@ async function processBeapPackageInlineInternal(
   let depackageError: string | null = null
   let depackagedMetadata: string | null = null
   let decryptedQbeap: DecryptedQBeapContent | null = null
-  const cloneEmailResponsePath =
+  let cloneEmailResponsePath =
     isSandboxClone && inboxResponsePathForCloneDetect?.original_response_path === 'email'
+  let v3Files: StoredAttachmentFile[] = []
 
-  if (pkgEncoding === 'qBEAP') {
+  if (isV3) {
+    // ── BEAP v3 (crypto-design section 6): verify against the pinned peer key, then open ─────
+    const rv = await receiveBeapV3(db, packageJson, handshakeId)
+    if (!rv.ok) {
+      if (rv.code === 'BEAP_V3_OWN_PACKAGE') {
+        console.log(`[BEAP_DELIVERY] v3_own_package_dropped messageId=${rowId} handshake=${handshakeId}`)
+        return { outcome: 'error', rowId, error: rv.reason, retryable: false }
+      }
+      console.warn(`[BEAP_DELIVERY] v3_rejected messageId=${rowId} code=${rv.code} handshake=${handshakeId}`)
+      const q = await writeP2PQuarantineRow(db, packageJson, handshakeId, {
+        rejectionReason: `${rv.code}: ${rv.reason}`,
+        transportSender,
+        receivedAt,
+        transportFolder,
+        now,
+        session: options.session,
+        isSandboxFinalState: options.isSandboxDecryptedBlob === true,
+        sandboxFinalStateHandshakeId: handshakeId,
+      })
+      return { ...q, error: rv.reason, retryable: false }
+    }
+    const rec = rv.received
+    isSandboxClone =
+      !options.isSandboxDecryptedBlob && (rec.purpose === 'sandbox_clone' || rec.inboxResponsePath?.sandbox_clone === true)
+    cloneEmailResponsePath = isSandboxClone && rec.inboxResponsePath?.original_response_path === 'email'
+    if (isSandboxClone) {
+      console.log(`[CLONE_RECEIVE] ingest_received cloneId=clone-${rowId.slice(0, 8)} messageId=${rowId} handshake=${handshakeId}`)
+    }
+    canonicalJson = rec.depackagedJson
+    depackagedMetadata = JSON.stringify(beapV3RowMetadata(rec, sourceType, now))
+    let body = rec.bodyText.trim()
+    if (isSandboxClone) body = stripSandboxCloneLeadInBodyText(body)
+    preview = {
+      ...preview,
+      subject: rec.subject.trim() || preview.subject,
+      body_text: body ? body.slice(0, 50_000) : preview.body_text,
+    }
+    pkgEncoding = rec.encoding
+    try {
+      v3Files = writeV3AttachmentFiles(rowId, rec.attachments)
+    } catch (e) {
+      // Storage failure: retryable, nothing written, the relay is not acknowledged.
+      return {
+        outcome: 'error',
+        rowId,
+        error: `attachment storage failed: ${e instanceof Error ? e.message : String(e)}`,
+        retryable: true,
+      }
+    }
+  } else if (pkgEncoding === 'qBEAP') {
     try {
       const decr = await decryptQBeapPackage(packageJson, handshakeId, db, {
         reportFailure: reportQbeapDecryptFailure('P2P-INLINE'),
@@ -1264,6 +1416,7 @@ async function processBeapPackageInlineInternal(
           validatorVersion: 'outer-ledger-v1',
           validationReason: 'non_confidential_ledger_sealed',
           sealProviderSource,
+          attachments: v3Files,
         })
         if (inlineResult.outcome === 'inbox') {
           if (isSandboxClone) {
@@ -1327,6 +1480,7 @@ async function processBeapPackageInlineInternal(
           validatedAt: sealed.validated_at, validatorVersion: sealed.validator_version,
           validationReason: null,
           sealProviderSource,
+          attachments: v3Files,
         })
         if (inlineResult.outcome === 'inbox') {
           if (isSandboxClone) {
@@ -1349,6 +1503,7 @@ async function processBeapPackageInlineInternal(
   }
 
   // ── Quarantine path ────────────────────────────────────────────────────────
+  removeAttachmentFiles(v3Files)
   const rejectionReason = depackageError ?? 'depackage_failed'
   console.warn('[P2P-INLINE] Routing to quarantine, reason:', rejectionReason, 'handshake:', handshakeId)
   return writeP2PQuarantineRow(db, packageJson, handshakeId, {
