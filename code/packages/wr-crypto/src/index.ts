@@ -1,2 +1,5 @@
 export * from './bytes.js'
 export * from './primitives.js'
+export * from './canonical.js'
+export * from './strictJson.js'
+export * from './sig.js'
