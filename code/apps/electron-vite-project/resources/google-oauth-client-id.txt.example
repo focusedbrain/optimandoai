@@ -1,0 +1,5 @@
+# Standard "Connect Google": Google Cloud *Desktop* OAuth client id on the next non-comment line; pair with google-oauth-client-secret.txt (Google requires both with PKCE).
+# Copy this file to google-oauth-client-id.txt (gitignored) and replace the last line with your real client id.
+# Google Console -> this client -> Authorized redirect URIs: add http://127.0.0.1:51249/callback (and 51250-51258 if port fallback is used).
+# CI: GOOGLE_OAUTH_CLIENT_ID or WR_DESK_GOOGLE_OAUTH_CLIENT_ID (prepare-google-oauth-resource.cjs writes google-oauth-client-id.txt before build).
+REPLACE_WITH_CLIENT_ID.apps.googleusercontent.com

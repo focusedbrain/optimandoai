@@ -1,10 +1,15 @@
 /**
- * Runs before `vite build` / electron-builder (see package.json `build`, `rebuild`, etc.).
- * Ensures gitignored `resources/google-oauth-client-*.txt` can exist with real values for packaging via extraResources.
+ * Runs before `vite build` / electron-builder (see package.json `prebuild`, `predist`, etc.).
  *
- * Client id: env overwrites file when set; in strict CI, placeholder on-disk id fails.
- * Client secret: OPTIONAL at build time — missing secret warns only (never exits). Builds succeed without
- * `resources/google-oauth-client-secret.txt` / GOOGLE_OAUTH_CLIENT_SECRET; end users may supply the Desktop pairing secret at runtime (encrypted local storage).
+ * The Google OAuth Desktop client id and client secret are NOT tracked in git. They come from:
+ *   1. environment: GOOGLE_OAUTH_CLIENT_ID / WR_DESK_GOOGLE_OAUTH_CLIENT_ID and
+ *      GOOGLE_OAUTH_CLIENT_SECRET / WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET (env wins), or
+ *   2. untracked local files resources/google-oauth-client-id.txt and
+ *      resources/google-oauth-client-secret.txt (see the *.example files beside them; both are gitignored).
+ *
+ * When a value comes from the environment it is written to the matching resources file so that
+ * electron-builder's extraResources picks it up. If either value is missing or still a placeholder,
+ * the build fails with exit code 1. Values are never printed; only a fingerprint of the client id is.
  */
 
 const fs = require('fs')
@@ -16,7 +21,7 @@ const targetSecret = path.join(root, 'resources', 'google-oauth-client-secret.tx
 
 function firstDataLine(text) {
   for (const line of text.split(/\r?\n/)) {
-    let t = line.trim().replace(/^\uFEFF/, '')
+    const t = line.trim().replace(/^﻿/, '')
     if (!t || t.startsWith('#')) continue
     return t
   }
@@ -55,69 +60,72 @@ function oauthClientIdFingerprint(id) {
   return `${t.slice(0, 12)}…${t.slice(-8)}`
 }
 
+function readFileValue(p) {
+  try {
+    return fs.existsSync(p) ? firstDataLine(fs.readFileSync(p, 'utf8')) : ''
+  } catch {
+    return ''
+  }
+}
+
+function writeValue(p, value) {
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, `${value}\n`, 'utf8')
+}
+
 const envId = (process.env.GOOGLE_OAUTH_CLIENT_ID || process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_ID || '').trim()
 const envSecret = (
   process.env.GOOGLE_OAUTH_CLIENT_SECRET || process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET || ''
 ).trim()
-const strict =
-  process.env.WR_DESK_REQUIRE_GOOGLE_OAUTH_CLIENT_ID === '1' ||
-  process.env.CI === 'true' ||
-  process.env.GITHUB_ACTIONS === 'true'
 
+const problems = []
+
+// --- client id ---
 if (envId) {
-  fs.mkdirSync(path.dirname(targetId), { recursive: true })
-  fs.writeFileSync(targetId, `${envId}\n`, 'utf8')
-  console.log(
-    '[prepare-google-oauth] Wrote resources/google-oauth-client-id.txt from environment; client_id fingerprint:',
-    oauthClientIdFingerprint(envId),
-  )
-} else if (strict && fs.existsSync(targetId)) {
-  const line = firstDataLine(fs.readFileSync(targetId, 'utf8'))
-  if (isPlaceholderLine(line)) {
-    console.error(
-      '[prepare-google-oauth] FATAL: GOOGLE_OAUTH_CLIENT_ID is not set and resources/google-oauth-client-id.txt still contains a placeholder. Release builds must inject a real Google OAuth client id.',
-    )
-    process.exit(1)
+  if (isPlaceholderLine(envId)) {
+    problems.push('GOOGLE_OAUTH_CLIENT_ID is set but is not a valid "*.apps.googleusercontent.com" client id.')
+  } else {
+    writeValue(targetId, envId)
+    console.log('[prepare-google-oauth] Client id taken from environment; fingerprint:', oauthClientIdFingerprint(envId))
   }
-  console.log(
-    '[prepare-google-oauth] Using existing resources/google-oauth-client-id.txt (non-placeholder); fingerprint:',
-    oauthClientIdFingerprint(line),
-  )
 } else {
-  console.log('[prepare-google-oauth] Skipped client id (no env); on-disk file used if present')
-}
-
-let secretReady = false
-if (fs.existsSync(targetSecret)) {
-  const secLine = firstDataLine(fs.readFileSync(targetSecret, 'utf8'))
-  if (!isPlaceholderSecretLine(secLine)) {
-    secretReady = true
-    console.log('[prepare-google-oauth] Using existing resources/google-oauth-client-secret.txt (non-placeholder)')
-  }
-}
-
-if (!secretReady && envSecret) {
-  fs.mkdirSync(path.dirname(targetSecret), { recursive: true })
-  fs.writeFileSync(targetSecret, `${envSecret}\n`, 'utf8')
-  secretReady = true
-  console.log('[prepare-google-oauth] Wrote resources/google-oauth-client-secret.txt from environment')
-}
-
-if (!secretReady) {
-  console.warn(
-    '[prepare-google-oauth] Google OAuth client secret will not be embedded for this build (no env var and no valid resources/google-oauth-client-secret.txt). ' +
-      'Build continues; end users can paste the Desktop pairing secret in-app (stored encrypted locally, not bundled).',
-  )
-}
-
-if (strict && fs.existsSync(targetId)) {
-  const idLine = firstDataLine(fs.readFileSync(targetId, 'utf8'))
-  const secExists = fs.existsSync(targetSecret)
-  const secLine = secExists ? firstDataLine(fs.readFileSync(targetSecret, 'utf8')) : ''
-  if (!isPlaceholderLine(idLine) && (!secExists || isPlaceholderSecretLine(secLine))) {
-    console.warn(
-      '[prepare-google-oauth] Packaging note: valid OAuth client id on disk but client secret missing or placeholder. ' +
-        'CI may set WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET, or rely on per-machine Integrations setup.',
+  const line = readFileValue(targetId)
+  if (isPlaceholderLine(line)) {
+    problems.push(
+      'Google OAuth client id missing: set GOOGLE_OAUTH_CLIENT_ID (or WR_DESK_GOOGLE_OAUTH_CLIENT_ID), ' +
+        'or create resources/google-oauth-client-id.txt from resources/google-oauth-client-id.txt.example.',
     )
+  } else {
+    console.log('[prepare-google-oauth] Client id taken from local resources file; fingerprint:', oauthClientIdFingerprint(line))
   }
 }
+
+// --- client secret ---
+if (envSecret) {
+  if (isPlaceholderSecretLine(envSecret)) {
+    problems.push('GOOGLE_OAUTH_CLIENT_SECRET is set but looks like a placeholder.')
+  } else {
+    writeValue(targetSecret, envSecret)
+    console.log('[prepare-google-oauth] Client secret taken from environment (value not printed).')
+  }
+} else {
+  const line = readFileValue(targetSecret)
+  if (isPlaceholderSecretLine(line)) {
+    problems.push(
+      'Google OAuth client secret missing: set GOOGLE_OAUTH_CLIENT_SECRET (or WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET), ' +
+        'or create resources/google-oauth-client-secret.txt from resources/google-oauth-client-secret.txt.example.',
+    )
+  } else {
+    console.log('[prepare-google-oauth] Client secret taken from local resources file (value not printed).')
+  }
+}
+
+if (problems.length > 0) {
+  console.error('')
+  console.error('[prepare-google-oauth] BUILD STOPPED: the Google OAuth Desktop client is not configured.')
+  for (const p of problems) console.error('  - ' + p)
+  console.error('  Both files are gitignored and must never be committed.')
+  console.error('')
+  process.exit(1)
+}
+

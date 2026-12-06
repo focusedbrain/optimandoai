@@ -40,7 +40,7 @@ function tesseractCoreWasmPath() {
 // tesseract.js resolves its own Node-compatible worker from the asarUnpacked package.
 // Only the WASM core needs to be extracted as an extraResource.
 
-/** Includes gitignored `google-oauth-client-id.txt` / `google-oauth-client-secret.txt` (filled by prepare-google-oauth-resource.cjs) outside asar. */
+/** Includes gitignored `google-oauth-client-id.txt` / `google-oauth-client-secret.txt` (required; checked by prepare-google-oauth-resource.cjs) outside asar. */
 const extraResources = [
   { from: 'resources', to: '.', filter: ['**/*'] },
 ]

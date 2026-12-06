@@ -1,8 +1,11 @@
 # Vite ephemeral config (sometimes dropped next to vite.config.ts)
 **/vite.config.ts.timestamp-*.mjs
 
-# google-oauth-client-secret.txt is now tracked (Desktop client secrets are not confidential;
-# PKCE provides the security). Bundling alongside the client id so fresh devices work out of the box.
+# Google OAuth Desktop client id + secret: local only, never committed. Loaded from the environment
+# or from these untracked files at build time (apps/electron-vite-project/scripts/prepare-google-oauth-resource.cjs);
+# the build fails if either is missing. The *.example files beside them stay tracked.
+apps/electron-vite-project/resources/google-oauth-client-id.txt
+apps/electron-vite-project/resources/google-oauth-client-secret.txt
 
 # Node and build artifacts
 node_modules/
