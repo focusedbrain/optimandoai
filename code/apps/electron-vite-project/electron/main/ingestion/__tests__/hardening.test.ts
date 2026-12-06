@@ -12,6 +12,7 @@ import type {
   TransportMetadata,
 } from '../types'
 import { INGESTION_CONSTANTS } from '../types'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
 
 function makeProvenance(): ProvenanceMetadata {
   return {
@@ -35,20 +36,16 @@ function makeCandidate(payload: unknown, overrides?: Partial<CandidateCapsuleEnv
   }
 }
 
-function validInitiate(): Record<string, unknown> {
-  return {
-    schema_version: 1,
+/** Structurally valid handshake v4 initiate wire (the only handshake form the validator accepts). */
+function validInitiate(): any {
+  return toV4Wire({
     capsule_type: 'initiate',
     handshake_id: 'hs-001',
+    relationship_id: 'rel-001',
     sender_id: 'user-1',
-    capsule_hash: 'a'.repeat(64),
     timestamp: new Date().toISOString(),
     wrdesk_policy_hash: 'b'.repeat(64),
-    seq: 1,
-    // Phase B: initiate now requires sender_public_key (64-char hex) and sender_signature (128-char hex).
-    sender_public_key: 'c'.repeat(64),
-    sender_signature: 'd'.repeat(128),
-  }
+  })
 }
 
 const emptyTransport: TransportMetadata = {}
@@ -181,18 +178,9 @@ describe('Hardening — DoS / Parser Protections', () => {
 
   // Additional: Field count limit
   test('object with too many fields rejected', () => {
-    const payload: Record<string, unknown> = {
-      schema_version: 1,
-      capsule_type: 'initiate',
-      handshake_id: 'hs-001',
-      sender_id: 'user-1',
-      capsule_hash: 'a'.repeat(64),
-      timestamp: new Date().toISOString(),
-      wrdesk_policy_hash: 'b'.repeat(64),
-      seq: 1,
-    }
+    const payload = validInitiate()
     for (let i = 0; i < 600; i++) {
-      payload[`field_${i}`] = `value_${i}`
+      payload.core[`field_${i}`] = `value_${i}`
     }
     const result = validateCapsule(makeCandidate(payload))
     expect(result.success).toBe(false)
@@ -203,10 +191,8 @@ describe('Hardening — DoS / Parser Protections', () => {
 
   // prototype key in nested object stripped by sanitizer
   test('prototype key in nested object stripped from ValidatedCapsule', () => {
-    const payload: Record<string, unknown> = {
-      ...validInitiate(),
-      nested: { constructor: 'evil', normal_key: 'safe' },
-    }
+    const payload = validInitiate()
+    payload.core.nested = { constructor: 'evil', normal_key: 'safe' }
     const result = validateCapsule(makeCandidate(payload))
     expect(result.success).toBe(true)
     if (result.success) {

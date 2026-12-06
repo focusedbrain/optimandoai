@@ -82,7 +82,6 @@ export interface HandshakeCapsuleCanonical {
   readonly senderIdentity: CanonicalSenderIdentity
   readonly receiverIdentity: CanonicalReceiverIdentity | null
   readonly capsule_hash: string
-  readonly context_hash: string
   readonly context_commitment: string | null
   readonly nonce: string
   readonly timestamp: string
@@ -121,7 +120,7 @@ export interface HandshakeCapsuleCanonical {
   /**
    * Internal initiate capsules only — 6-digit decimal pairing code of the intended
    * receiver device. Sole peer identifier under the pairing-code routing model;
-   * not part of capsule_hash / context_hash inputs (advisory routing field).
+   * signed with the rest of the v4 core.
    */
   readonly receiver_pairing_code?: string
 }
@@ -181,7 +180,6 @@ const FIELD_RULES: Record<string, FieldRule> = {
   receiver_id: { type: 'regex', pattern: /^[a-zA-Z0-9_@.+-]{1,256}$/, maxLength: 256 },
   receiver_email: { type: 'email' },
   capsule_hash: { type: 'regex', pattern: /^[a-f0-9]{64}$/ },
-  context_hash: { type: 'regex', pattern: /^[a-f0-9]{64}$/ },
   nonce: { type: 'regex', pattern: /^[a-f0-9]{64}$/ },
   timestamp: { type: 'iso8601' },
   seq: { type: 'integer', min: 0, max: 2_147_483_647 },
@@ -580,7 +578,7 @@ function rebuildFlat(raw: unknown): RebuildResult {
   const REQUIRED_FIELDS = [
     'schema_version', 'capsule_type', 'handshake_id', 'relationship_id',
     'sender_id', 'sender_wrdesk_user_id', 'sender_email', 'receiver_id',
-    'receiver_email', 'capsule_hash', 'context_hash', 'nonce', 'timestamp',
+    'receiver_email', 'capsule_hash', 'nonce', 'timestamp',
     'seq', 'external_processing', 'reciprocal_allowed', 'wrdesk_policy_hash',
     'wrdesk_policy_version',
   ]

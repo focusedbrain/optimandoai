@@ -21,13 +21,11 @@ import { INGESTION_CONSTANTS } from './types.js';
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from './sealedServiceRpcConstants.js';
 import { isHandshakeV4Wire, parseHandshakeV4Wire } from './handshakeV4.js';
 
+/** Handshake capsule types: accepted only as signed v4 wires (runValidationHandshakeV4). */
+const HANDSHAKE_CAPSULE_TYPES = new Set(['accept', 'context_sync', 'initiate', 'refresh', 'revoke']);
+
 const VALID_CAPSULE_TYPES = new Set([
-  'accept',
-  'context_sync',
-  'initiate',
   'internal_draft',
-  'refresh',
-  'revoke',
   SEALED_SERVICE_RPC_CAPSULE_TYPE,
 ]);
 
@@ -47,60 +45,6 @@ interface RequiredFieldSpec {
 }
 
 const REQUIRED_FIELDS_BY_TYPE: Record<string, RequiredFieldSpec[]> = {
-  initiate: [
-    { field: 'handshake_id' },
-    { field: 'sender_id' },
-    { field: 'capsule_hash' },
-    { field: 'timestamp' },
-    { field: 'wrdesk_policy_hash' },
-    { field: 'seq' },
-    { field: 'sender_public_key' },
-    { field: 'sender_signature' },
-  ],
-  accept: [
-    { field: 'handshake_id' },
-    { field: 'sender_id' },
-    { field: 'capsule_hash' },
-    { field: 'timestamp' },
-    { field: 'sharing_mode' },
-    { field: 'wrdesk_policy_hash' },
-    { field: 'seq' },
-    { field: 'sender_public_key' },
-    { field: 'sender_signature' },
-    { field: 'countersigned_hash' },
-  ],
-  refresh: [
-    { field: 'handshake_id' },
-    { field: 'sender_id' },
-    { field: 'capsule_hash' },
-    { field: 'timestamp' },
-    { field: 'wrdesk_policy_hash' },
-    { field: 'seq' },
-    { field: 'prev_hash' },
-    { field: 'sender_public_key' },
-    { field: 'sender_signature' },
-  ],
-  revoke: [
-    { field: 'handshake_id' },
-    { field: 'sender_id' },
-    { field: 'capsule_hash' },
-    { field: 'timestamp' },
-    { field: 'sender_public_key' },
-    { field: 'sender_signature' },
-  ],
-  context_sync: [
-    { field: 'handshake_id' },
-    { field: 'sender_id' },
-    { field: 'capsule_hash' },
-    { field: 'timestamp' },
-    { field: 'wrdesk_policy_hash' },
-    { field: 'seq' },
-    { field: 'prev_hash' },
-    { field: 'context_hash' },
-    { field: 'context_commitment', nullable: true },
-    { field: 'sender_public_key' },
-    { field: 'sender_signature' },
-  ],
   internal_draft: [{ field: 'timestamp' }],
   [SEALED_SERVICE_RPC_CAPSULE_TYPE]: [
     { field: 'handshake_id' },
@@ -872,6 +816,9 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
   if (!('capsule_type' in obj)) {
     return fail('MISSING_REQUIRED_FIELD', 'Missing required field: capsule_type');
   }
+  if (typeof obj.capsule_type === 'string' && HANDSHAKE_CAPSULE_TYPES.has(obj.capsule_type)) {
+    return fail('SCHEMA_VERSION_UNSUPPORTED', 'Handshake capsules must use the v4 wire format');
+  }
   if (typeof obj.capsule_type !== 'string' || !VALID_CAPSULE_TYPES.has(obj.capsule_type)) {
     return fail('INVALID_ENUM_VALUE', `Invalid capsule_type: ${obj.capsule_type}`);
   }
@@ -957,22 +904,6 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
     }
     if (obj.prev_hash.length !== 64) {
       return fail('HASH_BINDING_MISMATCH', `prev_hash wrong length: expected 64, got ${(obj.prev_hash as string).length}`);
-    }
-  }
-
-  if ('sender_public_key' in obj && obj.sender_public_key !== undefined) {
-    if (typeof obj.sender_public_key !== 'string' || !HEX_REGEX.test(obj.sender_public_key) || obj.sender_public_key.length !== 64) {
-      return fail('STRUCTURAL_INTEGRITY_FAILURE', 'sender_public_key must be exactly 64-char hex');
-    }
-  }
-  if ('sender_signature' in obj && obj.sender_signature !== undefined) {
-    if (typeof obj.sender_signature !== 'string' || !HEX_REGEX.test(obj.sender_signature) || obj.sender_signature.length !== 128) {
-      return fail('STRUCTURAL_INTEGRITY_FAILURE', 'sender_signature must be exactly 128-char hex');
-    }
-  }
-  if ('countersigned_hash' in obj && obj.countersigned_hash !== undefined) {
-    if (typeof obj.countersigned_hash !== 'string' || !HEX_REGEX.test(obj.countersigned_hash) || obj.countersigned_hash.length !== 128) {
-      return fail('STRUCTURAL_INTEGRITY_FAILURE', 'countersigned_hash must be exactly 128-char hex');
     }
   }
 

@@ -2199,17 +2199,6 @@ function overlayKeysFromStoreBatch(db: any, records: HandshakeRecord[]): Handsha
   })
 }
 
-export function updateHandshakeSigningKeys(
-  db: any,
-  handshakeId: string,
-  keys: { local_public_key: string; local_private_key: string },
-): void {
-  db.prepare(
-    'UPDATE handshakes SET local_public_key = ?, local_private_key = ? WHERE handshake_id = ?',
-  ).run(keys.local_public_key, hasKeyStore(db) ? null : keys.local_private_key, handshakeId)
-  upsertHandshakeKeys(db, handshakeId, { local_private_key: keys.local_private_key })
-}
-
 /**
  * True when the dedicated key store exists on this DB handle (post-v73).
  * Checked via sqlite_master (positive evidence) rather than probing the
@@ -2226,28 +2215,6 @@ function hasKeyStore(db: any): boolean {
   } catch {
     return false
   }
-}
-
-export function updateHandshakeCounterpartyKey(
-  db: any,
-  handshakeId: string,
-  counterparty_public_key: string,
-): void {
-  // Protocol: explicit counterparty set/replace (unit tests, harness repair, rare manual key repair).
-  // Intentionally not guarded by warnIfCounterpartyKeySuspiciousOverwrite — replacing a stored
-  // value is the purpose of this entry point.
-  const prev = getHandshakeRecord(db, handshakeId)
-  logHandshakeKeyBinding({
-    source_function: 'updateHandshakeCounterpartyKey',
-    handshake_id: handshakeId,
-    local_role: prev?.local_role,
-    old_counterparty: prev?.counterparty_public_key,
-    new_counterparty: counterparty_public_key,
-    record: prev,
-  })
-  db.prepare(
-    'UPDATE handshakes SET counterparty_public_key = ? WHERE handshake_id = ?',
-  ).run(counterparty_public_key, handshakeId)
 }
 
 export function insertHandshakeRecord(db: any, record: HandshakeRecord, formation?: FormationMeta): void {
@@ -2474,45 +2441,6 @@ export function needsCanonicalRelayDeviceIdForCoordination(db: any): boolean {
     return Boolean(row)
   } catch {
     return false
-  }
-}
-
-/**
- * BEAP package blobs (if any) for a handshake — used by the offline
- * `counterpartyRepair` dev tool to recover a wire `sender_public_key` when the row
- * is poisoned. Read-only; does not touch verification.
- *
- * Phase B, PR B-4: queries `inbox_messages.beap_package_json` now that
- * `p2p_pending_beap` has been dropped in schema v66.  Retains the old
- * `p2p_pending_beap` fallback for databases that haven't yet run v66.
- */
-export function getP2pPendingPackageJsonsForHandshake(db: any, handshakeId: string): string[] {
-  try {
-    // Primary path: sealed inbox rows written by processBeapPackageInline (B-4+).
-    const inboxRows = db.prepare(
-      `SELECT beap_package_json AS j FROM inbox_messages
-       WHERE handshake_id = ? AND beap_package_json IS NOT NULL
-         AND trim(coalesce(beap_package_json,'')) != ''`,
-    ).all(handshakeId) as Array<{ j: string }>
-    if (inboxRows.length > 0) return inboxRows.map((r) => r.j)
-  } catch {
-    /* fall through to legacy path */
-  }
-  try {
-    // Legacy fallback: pre-v66 DBs that still have the staging table.
-    const tableExists = db.prepare(
-      `SELECT name FROM sqlite_master WHERE type='table' AND name='p2p_pending_beap'`
-    ).get()
-    if (!tableExists) return []
-    const cols = getColumnNames(db, 'p2p_pending_beap')
-    if (!cols.has('package_json') && !cols.has('raw_package')) return []
-    const col = cols.has('package_json') ? 'package_json' : 'raw_package'
-    const rows = db.prepare(
-      `SELECT ${col} AS j FROM p2p_pending_beap WHERE handshake_id = ? AND trim(coalesce(${col},'')) != ''`,
-    ).all(handshakeId) as Array<{ j: string }>
-    return rows.map((r) => r.j)
-  } catch {
-    return []
   }
 }
 

@@ -10,7 +10,7 @@ import Database from 'better-sqlite3'
 import { migrateHandshakeTables, getHandshakeRecord } from '../db'
 import { migrateIngestionTables } from '../../ingestion/persistenceDb'
 import { installInMemoryConnectOffers, uninstallInMemoryConnectOffers, submitCapsuleThroughConsentGate } from './connectOfferConsentTestKit'
-import { buildInitiateCapsuleWithKeypair, buildRefreshCapsule } from '../capsuleBuilder'
+import { buildInitiateCapsule, buildRefreshCapsule } from '../capsuleBuilder'
 import { buildTestSession } from '../sessionFactory'
 import { createHandshakeHybridKeys } from '../hybridKeyStore'
 import { buildWireV4 } from '../coreV4'
@@ -38,14 +38,14 @@ function aliceInitiate() {
   const alice = session('aliceuser')
   const bob = session('bobuser')
   const aliceDb = makeDb()
-  const { capsule, keypair } = buildInitiateCapsuleWithKeypair(alice, {
+  const capsule = buildInitiateCapsule(alice, {
     receiverUserId: bob.wrdesk_user_id,
     receiverEmail: bob.email,
     reciprocal_allowed: true,
   })
   const pub = createHandshakeHybridKeys(aliceDb, capsule.handshake_id)
   const built = buildWireV4(aliceDb, capsule as unknown as Record<string, unknown>, { prevCoreHash: null })
-  return { alice, bob, pub, built, handshakeId: capsule.handshake_id, legacy: capsule, keypair }
+  return { alice, bob, pub, built, handshakeId: capsule.handshake_id, legacy: capsule }
 }
 
 describe('handshake v4 initiate, receiving side', () => {
@@ -82,7 +82,7 @@ describe('handshake v4 initiate, receiving side', () => {
   })
 
   it('refuses an old-format capsule for a v4 handshake (v4 only, no downgrade)', async () => {
-    const { alice, bob, built, handshakeId, keypair } = aliceInitiate()
+    const { alice, bob, built, handshakeId } = aliceInitiate()
     const bobDb = makeDb()
     const r = await submitCapsuleThroughConsentGate(JSON.stringify(built.wire), bobDb, bob)
     expect(r.success).toBe(true)
@@ -91,14 +91,12 @@ describe('handshake v4 initiate, receiving side', () => {
       counterpartyUserId: bob.wrdesk_user_id,
       counterpartyEmail: bob.email,
       last_seq_received: 0,
-      last_capsule_hash_received: built.coreHash,
-      local_public_key: keypair.publicKey,
-      local_private_key: keypair.privateKey,
     })
     const before = getHandshakeRecord(bobDb, handshakeId)
     const r2 = await submitCapsuleThroughConsentGate(JSON.stringify(legacyRefresh), bobDb, bob)
     expect(r2.success).toBe(false)
-    expect(r2.error).toBe('Capsule rejected')
+    // The ingestion validator refuses flat handshake capsules before any pipeline step.
+    expect(r2.error).toContain('v4 wire format')
     const after = getHandshakeRecord(bobDb, handshakeId)
     expect(after?.last_seq_received).toBe(before?.last_seq_received)
     expect(after?.last_capsule_hash_received).toBe(before?.last_capsule_hash_received)
@@ -111,6 +109,7 @@ describe('handshake v4 initiate, receiving side', () => {
 
     const old = (await handleHandshakeRPC('handshake.importCapsule', { capsuleJson: JSON.stringify(legacy) }, bobDb)) as any
     expect(old.success).toBe(false)
+    // Refused by the ingestion validator (flat handshake capsules are not accepted at all).
     expect(old.reason).toBe('UNSUPPORTED_CAPSULE_VERSION')
 
     const changed = JSON.parse(JSON.stringify(built.wire))

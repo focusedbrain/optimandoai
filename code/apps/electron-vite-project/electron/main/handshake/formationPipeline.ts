@@ -41,7 +41,9 @@ import type { FormationMeta } from './coreStore'
 import { loadSqlite, openEncrypted, setAsideDb } from '../db/sqlite'
 import { createWrappedKey, loadWrappedKey } from '../db/wrappedKey'
 import type { HandshakeCapsuleWire } from './capsuleBuilder'
-import type { SigningKeypair } from './signatureKeys'
+
+/** The initiator's own initiate as signed: builder fields plus the v4 view (capsule_hash = core hash). */
+export type SignedInitiateView = HandshakeCapsuleWire & { readonly capsule_hash: string }
 import type { SSOSession, HandshakeRecord, BeapKeyAgreementMaterial } from './types'
 import type { ContextBlockForCommitment } from './contextCommitment'
 import { HandshakeState as HS, INPUT_LIMITS, buildDefaultReceiverPolicy } from './types'
@@ -456,10 +458,9 @@ export interface FormInitiatorResult {
  */
 export function formInitiatorRelationship(
   db: any,
-  capsule: HandshakeCapsuleWire,
+  capsule: SignedInitiateView,
   session: SSOSession,
   localBlocks: ContextBlockForCommitment[],
-  keypair: SigningKeypair,
   formationArgs: {
     capture_method: string
     ingress_path: string
@@ -556,8 +557,8 @@ export function formInitiatorRelationship(
       p2p_endpoint: senderP2PEndpoint,
       local_p2p_auth_token: localP2pAuthToken,
       counterparty_p2p_token: null,
-      local_public_key: keypair.publicKey,
-      local_private_key: keypair.privateKey,
+      local_public_key: null,
+      local_private_key: null,
       receiver_email: capsule.receiver_email ?? null,
       ...(beapKeys
         ? {

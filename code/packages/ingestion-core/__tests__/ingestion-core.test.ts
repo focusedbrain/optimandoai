@@ -13,10 +13,12 @@ import {
   type RawInput,
   type TransportMetadata,
 } from '@repo/ingestion-core';
+import { toV4Wire } from '../test-fixtures/handshakeV4Wire';
 
 const emptyTransport: TransportMetadata = {};
 
-function validBeapPayload(): Record<string, unknown> {
+/** Pre-v4 flat handshake capsule (refused by the validator). */
+function flatInitiate(): Record<string, unknown> {
   return {
     schema_version: 1,
     capsule_type: 'initiate',
@@ -29,6 +31,11 @@ function validBeapPayload(): Record<string, unknown> {
     sender_public_key: 'c'.repeat(64),
     sender_signature: 'd'.repeat(128),
   };
+}
+
+/** A structurally valid handshake v4 initiate wire. */
+function validBeapPayload(): Record<string, unknown> {
+  return toV4Wire(flatInitiate());
 }
 
 describe('ingestion-core', () => {
@@ -63,6 +70,14 @@ describe('ingestion-core', () => {
     if (result.success) {
       expect(result.distribution!.target).toBe('sandbox_sub_orchestrator');
       expect(result.validated!.capsule.capsule_type).toBe('internal_draft');
+    }
+  });
+
+  test('validateInput: flat (pre-v4) handshake capsule → SCHEMA_VERSION_UNSUPPORTED', () => {
+    const result = validateInput({ body: JSON.stringify(flatInitiate()) }, 'email', emptyTransport);
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.validation_reason_code).toBe('SCHEMA_VERSION_UNSUPPORTED');
     }
   });
 

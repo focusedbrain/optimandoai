@@ -1,21 +1,21 @@
 import { describe, test, expect, vi } from 'vitest'
 import { processIncomingInput } from '../ingestionPipeline'
 import type { RawInput, TransportMetadata } from '../types'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
 
-function validBeapPayload(): Record<string, unknown> {
+function flatInitiateFields(): Record<string, unknown> {
   return {
-    schema_version: 1,
     capsule_type: 'initiate',
     handshake_id: 'hs-001',
     sender_id: 'user-1',
-    capsule_hash: 'a'.repeat(64),
     timestamp: new Date().toISOString(),
     wrdesk_policy_hash: 'b'.repeat(64),
-    seq: 1,
-    // Phase B: initiate now requires sender_public_key (64-char hex) and sender_signature (128-char hex).
-    sender_public_key: 'c'.repeat(64),
-    sender_signature: 'd'.repeat(128),
   }
+}
+
+/** A structurally valid handshake v4 initiate wire. */
+function validBeapPayload(): Record<string, unknown> {
+  return toV4Wire(flatInitiateFields())
 }
 
 const emptyTransport: TransportMetadata = {}
@@ -108,13 +108,11 @@ describe('Integration — Full Pipeline', () => {
 
   // Test 8: Accept capsule routes to handshake_pipeline
   test('accept capsule routes to handshake_pipeline', async () => {
-    const payload = {
-      ...validBeapPayload(),
+    const payload = toV4Wire({
+      ...flatInitiateFields(),
       capsule_type: 'accept',
       sharing_mode: 'receive-only',
-      // Phase B: accept also requires countersigned_hash (128-char hex).
-      countersigned_hash: 'e'.repeat(128),
-    }
+    })
     const rawInput: RawInput = { body: JSON.stringify(payload) }
     const result = await processIncomingInput(rawInput, 'email', emptyTransport)
     expect(result.success).toBe(true)

@@ -32,8 +32,8 @@ import {
 // and re-runs the one pipeline behind the consent gate.
 beforeEach(() => installInMemoryConnectOffers())
 afterEach(() => uninstallInMemoryConnectOffers())
-import { updateHandshakeSigningKeys, updateHandshakeRecord, getHandshakeRecord } from '../db'
-import { mockKeypairFields, MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
+import { updateHandshakeRecord, getHandshakeRecord } from '../db'
+import { MOCK_EXTENSION_X25519_PUBLIC_B64 } from './mockKeypair'
 import type { SSOSession } from '../types'
 import { HandshakeState } from '../types'
 
@@ -418,7 +418,6 @@ describe('Handshake IPC — handshake.refresh', () => {
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'reciprocal',
-      initiator_capsule_hash: initiateCoreHash!,
     })
     const acceptRes = await handleIngestionRPC(
       'ingestion.ingest',
@@ -444,7 +443,6 @@ describe('Handshake IPC — handshake.refresh', () => {
     const sender = senderSession()
     setSSOSessionProvider(() => sender)
     const handshakeId = await createActiveHandshake()
-    updateHandshakeSigningKeys(db, handshakeId, mockKeypairFields())
 
     const result = await handleHandshakeRPC('handshake.refresh', {
       handshake_id: handshakeId,
@@ -470,7 +468,6 @@ describe('Handshake IPC — handshake.refresh', () => {
     const sender = senderSession()
     setSSOSessionProvider(() => sender)
     const handshakeId = await createActiveHandshake()
-    updateHandshakeSigningKeys(db, handshakeId, mockKeypairFields())
 
     // Manually update the record state to REVOKED
     const record = db.getHandshake(handshakeId)

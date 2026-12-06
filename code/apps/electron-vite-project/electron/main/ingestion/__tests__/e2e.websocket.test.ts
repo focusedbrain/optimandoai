@@ -12,10 +12,14 @@ import { describe, test, expect, beforeEach } from 'vitest'
 import { sendIngestionRpc, sendHandshakeRpc } from './helpers/testWsClient'
 import { createTestDb, type TestDb } from './helpers/testDb'
 import {
-  validBeapCapsule,
+  validBeapCapsule as flatBeapCapsule,
   malformedJsonString,
   oversizedBody,
 } from './fixtures/capsules'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
+
+/** Handshake capsules travel only as v4 wires; the shared fixture is the flat field set. */
+const validBeapCapsule = () => toV4Wire(flatBeapCapsule())
 import { migrateIngestionTables } from '../persistenceDb'
 
 let db: TestDb
@@ -134,13 +138,11 @@ describe('E2E WebSocket — ingestion.ingest RPC', () => {
 
   // Additional: accept capsule via RPC
   test('W-extra: accept capsule → validated, routed to handshake_pipeline', async () => {
-    const acceptPayload = {
-      ...validBeapCapsule(),
+    const acceptPayload = toV4Wire({
+      ...flatBeapCapsule(),
       capsule_type: 'accept',
       sharing_mode: 'receive-only',
-      // Phase B: accept capsules also require countersigned_hash
-      countersigned_hash: 'e'.repeat(128),
-    }
+    })
 
     const result = await sendIngestionRpc(
       'ingestion.ingest',

@@ -20,6 +20,7 @@ import {
 } from '../beapSync'
 import { buildTestSession } from '../../handshake/sessionFactory'
 import { buildInitiateCapsule } from '../../handshake/capsuleBuilder'
+import { signFirstContactV4 } from '../../handshake/__tests__/v4TestSigner'
 import { createHandshakeTestDb } from '../../handshake/__tests__/handshakeTestDb'
 import { migrateIngestionTables } from '../../ingestion/persistenceDb'
 import type { SanitizedMessage, SanitizedMessageDetail } from '../types'
@@ -92,7 +93,7 @@ describe('BEAP Email Sync — Detection', () => {
       buildTestSession({ wrdesk_user_id: 'sender-001' }),
       { receiverUserId: 'receiver-001', receiverEmail: 'receiver@test.com' },
     )
-    const json = JSON.stringify(capsule)
+    const json = signFirstContactV4(capsule).json
     const result = detectBeapInBody(json)
     expect(result.detected).toBe(true)
     expect(result.capsuleJson).toBe(json)
@@ -134,7 +135,7 @@ describe('BEAP Email Sync — Pipeline Submission', () => {
   test('T13: email with BEAP content → submitted to ingestion', async () => {
     const sender = buildTestSession({ wrdesk_user_id: 'sender-001', email: 'sender@test.com' })
     const capsule = buildInitiateCapsule(sender, { receiverUserId: 'receiver-001', receiverEmail: 'receiver@test.com' })
-    const json = JSON.stringify(capsule)
+    const json = signFirstContactV4(capsule).json
 
     const session = makeSSOSession()
     const detail = makeBeapMessageDetail(json)
@@ -156,7 +157,7 @@ describe('BEAP Email Sync — Pipeline Submission', () => {
   test('T17: duplicate email (same message_id) → not reprocessed', async () => {
     const sender = buildTestSession({ wrdesk_user_id: 'sender-001', email: 'sender@test.com' })
     const capsule = buildInitiateCapsule(sender, { receiverUserId: 'receiver-001', receiverEmail: 'receiver@test.com' })
-    const json = JSON.stringify(capsule)
+    const json = signFirstContactV4(capsule).json
     const session = makeSSOSession()
 
     const detail = makeBeapMessageDetail(json, 'msg-dedup')
@@ -181,7 +182,7 @@ describe('BEAP Email Sync — Cycle', () => {
   test('runBeapSyncCycle processes BEAP emails and skips non-BEAP', async () => {
     const sender = buildTestSession({ wrdesk_user_id: 'sender-001', email: 'sender@test.com' })
     const capsule = buildInitiateCapsule(sender, { receiverUserId: 'receiver-001', receiverEmail: 'receiver@test.com' })
-    const json = JSON.stringify(capsule)
+    const json = signFirstContactV4(capsule).json
     const session = makeSSOSession()
 
     const beapMsg = makeMessage('BEAP Handshake: initiate [hs-test]', 'msg-beap')

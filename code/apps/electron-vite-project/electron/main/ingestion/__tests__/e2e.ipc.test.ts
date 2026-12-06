@@ -12,10 +12,14 @@ import { describe, test, expect, beforeEach } from 'vitest'
 import { IpcHarness } from './helpers/testIpcHarness'
 import { createTestDb, type TestDb } from './helpers/testDb'
 import {
-  validBeapCapsule,
+  validBeapCapsule as flatBeapCapsule,
   malformedJsonString,
   oversizedBody,
 } from './fixtures/capsules'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
+
+/** Handshake capsules travel only as v4 wires; the shared fixture is the flat field set. */
+const validBeapCapsule = () => toV4Wire(flatBeapCapsule())
 import { migrateIngestionTables } from '../persistenceDb'
 
 let db: TestDb
@@ -112,17 +116,12 @@ describe('E2E IPC — ingest-external-input', () => {
 
   // Additional: revoke capsule via IPC
   test('I-extra: revoke capsule via IPC → validated, routed to handshake_pipeline', async () => {
-    const revokePayload = {
-      schema_version: 1,
+    const revokePayload = toV4Wire({
       capsule_type: 'revoke',
       handshake_id: 'hs-revoke-ipc-001',
       sender_id: 'user-1',
-      capsule_hash: 'c'.repeat(64),
       timestamp: new Date().toISOString(),
-      // Phase B: revoke capsules require sender_public_key and sender_signature
-      sender_public_key: 'c'.repeat(64),
-      sender_signature: 'd'.repeat(128),
-    }
+    })
 
     const result = await ipc.invoke(
       'ingest-external-input',

@@ -29,7 +29,7 @@ import { migrateHandshakeTables } from '../db'
 import { migrateIngestionTables } from '../../ingestion/persistenceDb'
 import { upsertP2PConfig } from '../../p2p/p2pConfig'
 import { enqueueOutboundCapsule, processOutboundQueue } from '../outboundQueue'
-import { buildInitiateCapsuleWithKeypair, buildContextSyncCapsule } from '../capsuleBuilder'
+import { buildInitiateCapsule, buildContextSyncCapsule } from '../capsuleBuilder'
 import { signedRelayWireV4 } from './v4RigHelpers'
 import { buildTestSession } from '../sessionFactory'
 import type { SSOSession } from '../types'
@@ -75,7 +75,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
   it('A: kill → restart preserves registry + stored capsules and recovers delivery', async () => {
     const alice = session(ALICE)
     const bob = session(BOB)
-    const { capsule: initiate, keypair: aliceKeys } = buildInitiateCapsuleWithKeypair(alice, {
+    const initiate = buildInitiateCapsule(alice, {
       receiverUserId: bob.wrdesk_user_id,
       receiverEmail: bob.email,
       reciprocal_allowed: true,
@@ -88,10 +88,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
       counterpartyUserId: bob.wrdesk_user_id,
       counterpartyEmail: bob.email,
       last_seq_received: 0,
-      last_capsule_hash_received: 'a'.repeat(64),
       context_blocks: [],
-      local_public_key: aliceKeys.publicKey,
-      local_private_key: aliceKeys.privateKey,
     })
     const cs1 = signedRelayWireV4(cs1Flat as unknown as Record<string, unknown>, 'a'.repeat(64))
     const before = await relay.request('POST', '/beap/capsule', { auth: ALICE_TOKEN, contentType: 'application/json', body: JSON.stringify(cs1) })
@@ -136,7 +133,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
       coordination_ws_url: relay.wsUrl(),
     })
 
-    const { capsule: initiate, keypair: aliceKeys } = buildInitiateCapsuleWithKeypair(alice, {
+    const initiate = buildInitiateCapsule(alice, {
       receiverUserId: bob.wrdesk_user_id,
       receiverEmail: bob.email,
       reciprocal_allowed: true,
@@ -149,10 +146,7 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
       counterpartyUserId: bob.wrdesk_user_id,
       counterpartyEmail: bob.email,
       last_seq_received: 0,
-      last_capsule_hash_received: 'b'.repeat(64),
       context_blocks: [],
-      local_public_key: aliceKeys.publicKey,
-      local_private_key: aliceKeys.privateKey,
     })
     const cs = signedRelayWireV4(csFlat as unknown as Record<string, unknown>, 'b'.repeat(64))
     const target = `${relay.baseUrl()}/beap/capsule`

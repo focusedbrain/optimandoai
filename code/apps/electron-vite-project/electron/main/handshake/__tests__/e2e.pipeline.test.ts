@@ -27,13 +27,10 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import {
   buildInitiateCapsule,
-  buildInitiateCapsuleWithKeypair,
   buildAcceptCapsule,
   buildRefreshCapsule,
   buildRevokeCapsule,
 } from '../capsuleBuilder'
-import { generateSigningKeypair } from '../signatureKeys'
-import { computeCapsuleHash } from '../capsuleHash'
 import { computePolicyHash, DEFAULT_POLICY_DESCRIPTOR, DEFAULT_POLICY_HASH } from '../policyHash'
 import { deriveRelationshipId } from '../relationshipId'
 import { buildTestSession } from '../sessionFactory'
@@ -51,7 +48,7 @@ import {
 import { signFirstContactV4 } from './v4TestSigner'
 import { commitSentV4, emitHandshakeV4 } from '../outboundV4'
 import { viewFromCoreV4 } from '../coreV4'
-import { formInitiatorRelationship } from '../formationPipeline'
+import { formInitiatorRelationship, type SignedInitiateView } from '../formationPipeline'
 
 beforeEach(() => installInMemoryConnectOffers())
 afterEach(() => uninstallInMemoryConnectOffers())
@@ -97,14 +94,14 @@ async function seedSignedInitiate(
   receiverDb: any,
   opts: { reciprocal_allowed?: boolean } = {},
 ) {
-  const { capsule: initiate, keypair } = buildInitiateCapsuleWithKeypair(sender, {
+  const initiate = buildInitiateCapsule(sender, {
     receiverUserId: receiver.wrdesk_user_id,
     receiverEmail: receiver.email,
     ...(opts.reciprocal_allowed !== undefined ? { reciprocal_allowed: opts.reciprocal_allowed } : {}),
   })
   const emitted = emitHandshakeV4(senderDb, initiate)
-  const signedView = { ...initiate, ...viewFromCoreV4(emitted.wire.core, emitted.coreHash) } as typeof initiate
-  const persisted = formInitiatorRelationship(senderDb, signedView, sender, [], keypair, {
+  const signedView = { ...initiate, ...viewFromCoreV4(emitted.wire.core, emitted.coreHash) } as SignedInitiateView
+  const persisted = formInitiatorRelationship(senderDb, signedView, sender, [], {
     capture_method: 'assisted_email',
     ingress_path: 'beap_invitation',
     source_reference: receiver.email,
@@ -123,26 +120,6 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
   beforeEach(() => {
     db = createHandshakeTestDb()
     migrateIngestionTables(db)
-  })
-
-  // ── P5: capsule_hash determinism ──
-  test('P5: computeCapsuleHash is deterministic — same inputs produce same hash', () => {
-    const input = {
-      capsule_type: 'initiate' as const,
-      handshake_id: 'hs-det-001',
-      relationship_id: 'rel:abc123',
-      schema_version: 2,
-      sender_wrdesk_user_id: 'sender-001',
-      receiver_email: 'receiver@test.com',
-      seq: 0,
-      timestamp: '2026-01-01T00:00:00.000Z',
-      wrdesk_policy_hash: DEFAULT_POLICY_HASH,
-      wrdesk_policy_version: '1.0',
-    }
-    const h1 = computeCapsuleHash(input)
-    const h2 = computeCapsuleHash(input)
-    expect(h1).toEqual(h2)
-    expect(h1).toMatch(/^[0-9a-f]{64}$/)
   })
 
   // ── P6: relationship_id symmetry ──
@@ -210,10 +187,10 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
     expect(capsule.capsule_type).toBe('initiate')
     expect(capsule.seq).toBe(0)
     expect(capsule.sender_wrdesk_user_id).toBe('sender-001')
-    expect(capsule.capsule_hash).toMatch(/^[0-9a-f]{64}$/)
+    expect((capsule as any).capsule_hash).toBeUndefined()
+    expect((capsule as any).sender_signature).toBeUndefined()
     expect(capsule.wrdesk_policy_hash).toMatch(/^[0-9a-f]{64}$/)
     expect(capsule.sharing_mode).toBeUndefined()
-    expect(capsule.prev_hash).toBeUndefined()
 
     const result = await submitCapsule(signFirstContactV4(capsule).wire, db, receiver)
 
@@ -242,14 +219,12 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'receive-only',
-      initiator_capsule_hash: initiate.capsule_hash,
     })
 
     expect(accept.schema_version).toBe(2)
     expect(accept.capsule_type).toBe('accept')
     expect(accept.seq).toBe(0)
     expect(accept.sharing_mode).toBe('receive-only')
-    expect(accept.prev_hash).toBeUndefined()
 
     const acceptResult = await submitCapsule(signFirstContactV4(accept, { initiateCoreHash }).wire, senderDb, sender)
 
@@ -274,7 +249,6 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'reciprocal',
-      initiator_capsule_hash: initiate.capsule_hash,
     })
     const result = await submitCapsule(signFirstContactV4(accept, { initiateCoreHash }).wire, senderDb, sender)
 
@@ -352,41 +326,36 @@ describe('BEAP Pipeline E2E — Happy Path', () => {
   })
 
   // ── P12: buildRefreshCapsule structure ──
-  test('P12: buildRefreshCapsule has seq > 0 and prev_hash set', () => {
+  test('P12: buildRefreshCapsule has seq > 0 and no legacy hash/signature fields', () => {
     const session = buildTestSession({ wrdesk_user_id: 'u-a' })
-    const keypair = generateSigningKeypair()
     const refresh = buildRefreshCapsule(session, {
       handshake_id: 'hs-r-001',
       counterpartyUserId: 'u-b',
       counterpartyEmail: 'b@example.com',
       last_seq_received: 2,
-      last_capsule_hash_received: 'c'.repeat(64),
-      local_public_key: keypair.publicKey,
-      local_private_key: keypair.privateKey,
     })
     expect(refresh.capsule_type).toBe('refresh')
     expect(refresh.seq).toBe(3) // last_seq_received + 1
-    expect(refresh.prev_hash).toBe('c'.repeat(64))
     expect(refresh.sharing_mode).toBeUndefined()
-    expect(refresh.capsule_hash).toMatch(/^[0-9a-f]{64}$/)
+    // The chain link (prev_core_hash) and the signature are added by emitHandshakeV4.
+    expect((refresh as any).prev_hash).toBeUndefined()
+    expect((refresh as any).capsule_hash).toBeUndefined()
+    expect((refresh as any).sender_signature).toBeUndefined()
   })
 
   // ── P13: buildRevokeCapsule structure ──
   test('P13: buildRevokeCapsule has correct capsule_type and seq', () => {
     const session = buildTestSession({ wrdesk_user_id: 'u-a' })
-    const keypair = generateSigningKeypair()
     const revoke = buildRevokeCapsule(session, {
       handshake_id: 'hs-rv-001',
       counterpartyUserId: 'u-b',
       counterpartyEmail: 'b@example.com',
       last_seq_received: 1,
-      last_capsule_hash_received: 'd'.repeat(64),
-      local_public_key: keypair.publicKey,
-      local_private_key: keypair.privateKey,
     })
     expect(revoke.capsule_type).toBe('revoke')
     expect(revoke.seq).toBe(2) // nextOutboundHandshakeSeq(0, 1) when last_seq_sent omitted
-    expect(revoke.capsule_hash).toMatch(/^[0-9a-f]{64}$/)
+    expect((revoke as any).capsule_hash).toBeUndefined()
+    expect((revoke as any).sender_signature).toBeUndefined()
   })
 })
 
@@ -410,33 +379,6 @@ describe('BEAP Pipeline — computePolicyHash', () => {
 })
 
 describe('BEAP Pipeline — buildInitiateCapsule correctness', () => {
-  test('capsule_hash in built capsule matches independent computation', () => {
-    const session = buildTestSession({ wrdesk_user_id: 'u-a' })
-    const ts = '2026-03-01T12:00:00.000Z'
-    const capsule = buildInitiateCapsule(session, {
-      receiverUserId: 'u-b',
-      receiverEmail: 'b@example.com',
-      timestamp: ts,
-      handshake_id: 'hs-fixed-001',
-    })
-
-    const expected = computeCapsuleHash({
-      capsule_type: 'initiate',
-      handshake_id: 'hs-fixed-001',
-      relationship_id: deriveRelationshipId('u-a', 'u-b'),
-      schema_version: 2,
-      sender_wrdesk_user_id: 'u-a',
-      receiver_email: 'b@example.com',
-      seq: 0,
-      timestamp: ts,
-      wrdesk_policy_hash: computePolicyHash(DEFAULT_POLICY_DESCRIPTOR),
-      wrdesk_policy_version: '1.0',
-      context_commitment: null,
-    })
-
-    expect(capsule.capsule_hash).toEqual(expected)
-  })
-
   test('buildAcceptCapsule has seq: 0 and sharing_mode set', () => {
     const session = buildTestSession({ wrdesk_user_id: 'u-b' })
     const { capsule: accept } = buildAcceptCapsule(session, {
@@ -444,11 +386,11 @@ describe('BEAP Pipeline — buildInitiateCapsule correctness', () => {
       initiatorUserId: 'u-a',
       initiatorEmail: 'a@example.com',
       sharing_mode: 'receive-only',
-      initiator_capsule_hash: 'a'.repeat(64),
     })
     expect(accept.seq).toBe(0)
     expect(accept.sharing_mode).toBe('receive-only')
-    expect(accept.capsule_hash).toMatch(/^[0-9a-f]{64}$/)
+    expect((accept as any).capsule_hash).toBeUndefined()
+    expect((accept as any).countersigned_hash).toBeUndefined()
   })
 })
 

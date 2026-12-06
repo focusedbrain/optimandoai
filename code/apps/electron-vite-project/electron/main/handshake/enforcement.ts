@@ -131,7 +131,6 @@ function extractVerifiedInput(validated: ValidatedCapsule): VerifiedCapsuleInput
   return {
     schema_version: c.schema_version ?? 1,
     capsule_hash: c.capsule_hash ?? '',
-    context_hash: c.context_hash ?? '',
     context_commitment: c.context_commitment ?? null,
     nonce: c.nonce ?? '',
     senderIdentity: c.senderIdentity ?? {

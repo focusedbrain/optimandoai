@@ -11,14 +11,16 @@
  * check and the Handshake Pipeline's 20-step process when submitted via the
  * Ingestor (provided the receiver's policy is compatible).
  *
- * Key correctness invariants enforced here:
- *   - schema_version is always 2
+ * The builder produces the capsule fields only. emitHandshakeV4 (outboundV4.ts) turns them into
+ * the signed v4 wire: every field below goes into the core, which is signed as a whole with the
+ * handshake's hybrid signer (WR-SIG/1). The core hash is the capsule hash, and each sender's
+ * chain is linked by prev_core_hash. Nothing here signs or hashes.
+ *
+ * Invariants enforced here:
  *   - seq is always 0 for initiate and accept (independent chains)
  *   - seq for refresh/revoke/context_sync (post-accept) is nextOutboundHandshakeSeq
  *     (max(last_seq_sent, last_seq_received) + 1) so a local send cannot reuse seq
- *   - prev_hash is absent on initiate/accept, required on refresh (and ignored on revoke)
  *   - sharing_mode is absent on initiate, required on accept
- *   - capsule_hash is computed over canonical fields (SHA-256)
  *   - wrdesk_policy_hash is computed from the sender's active PolicyDescriptor
  *   - relationship_id is derived symmetrically from both user IDs
  *
@@ -27,18 +29,12 @@
  *   capsule to the receiver's ingestion pipeline via the RPC interface.
  */
 
-import { randomUUID } from 'crypto'
+import { randomBytes, randomUUID } from 'crypto'
 import type { SSOSession, SharingMode, TierSignals, ReceiverIdentity } from './types'
 import type { ContextBlockProof } from './canonicalRebuild'
-import { computeCapsuleHash, type CapsuleHashInput } from './capsuleHash'
-import { attachCanonicalEnvelope } from './canonicalCore'
-import type { CorePartyId, WrCanonicalEnvelope } from '@repo/ingestion-core'
-import type { PartyIdentity } from './types'
-import { computeContextHash, generateNonce, type ContextHashInput } from './contextHash'
 import { computeContextCommitment, stripContentFromBlocks, type ContextBlockForCommitment, type ContextBlockWireProof } from './contextCommitment'
 import { computePolicyHash, DEFAULT_POLICY_DESCRIPTOR, type PolicyDescriptor } from './policyHash'
 import { deriveRelationshipId } from './relationshipId'
-import { generateSigningKeypair, signCapsuleHash, type SigningKeypair } from './signatureKeys'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { INTERNAL_ENDPOINT_ERROR_CODES } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
 import type { SealedServiceRpcEnvelope } from '../serviceRpc/sealedServiceRpc'
@@ -47,7 +43,6 @@ import type { SealedServiceRpcEnvelope } from '../serviceRpc/sealedServiceRpc'
 
 /**
  * Thrown when an internal relay-eligible capsule cannot be built with required device identity.
- * Wire fields are excluded from capsule_hash / context_hash; this does not affect signing inputs.
  */
 export class InternalCapsuleRelayIdentityError extends Error {
   readonly code = INTERNAL_ENDPOINT_ERROR_CODES.INTERNAL_CAPSULE_MISSING_DEVICE_ID
@@ -136,9 +131,7 @@ function mergeInternalRelayWireFields(opts: {
  * which is verified at acceptance time on the receiver's device. The full
  * `receiver_device_id` UUID is no longer required for new internal initiate capsules.
  *
- * `receiver_pairing_code` is intentionally NOT included in `capsule_hash` /
- * `context_hash` inputs — adding it would break legacy capsules and falsely tie
- * the signed identity of the capsule to a routing artefact.
+ * Like every capsule field, `receiver_pairing_code` is part of the signed v4 core.
  */
 function mergeInternalInitiatePairingWireFields(opts: {
   coordinationSenderDeviceId?: string
@@ -147,7 +140,7 @@ function mergeInternalInitiatePairingWireFields(opts: {
   receiverPairingCode?: string
   /**
    * Peer orchestrator instance id resolved from {@link receiverPairingCode} via
-   * the coordination service. Optional and wire-only (excluded from capsule_hash);
+   * the coordination service. Optional (signed with the core);
    * when present the relay's same-principal initiate guard can resolve a route
    * instead of rejecting with `initiate_missing_routing_fields`.
    */
@@ -207,8 +200,6 @@ export interface HandshakeCapsuleWire {
     readonly wrdesk_user_id: string;
   };
   readonly receiverIdentity: ReceiverIdentity | null;
-  readonly capsule_hash: string;
-  readonly context_hash: string;
   readonly context_commitment: string | null;
   readonly nonce: string;
   readonly timestamp: string;
@@ -219,7 +210,6 @@ export interface HandshakeCapsuleWire {
   readonly wrdesk_policy_hash: string;
   readonly wrdesk_policy_version: string;
   readonly sharing_mode?: SharingMode;
-  readonly prev_hash?: string;
   readonly context_block_proofs?: ReadonlyArray<ContextBlockProof>;
   readonly context_blocks: ReadonlyArray<ContextBlockWireProof>;
   /** context_sync only — E2E-sealed ciphertext of context_blocks[].content (see contextSyncSeal.ts). */
@@ -228,26 +218,20 @@ export interface HandshakeCapsuleWire {
   readonly p2p_endpoint?: string | null;
   /** Bearer the peer stores as `counterparty_p2p_token` for this sender's outbound BEAP. Optional. */
   readonly p2p_auth_token?: string | null;
-  /** Ed25519 public key (64-char hex) — sender's signing key */
-  readonly sender_public_key: string;
-  /** Ed25519 signature (128-char hex) over capsule_hash */
-  readonly sender_signature: string;
-  /** On accept only: acceptor's signature over initiator's capsule_hash (128-char hex) */
-  readonly countersigned_hash?: string;
   /** X25519 public key (base64, 32 bytes) for qBEAP key agreement */
   readonly sender_x25519_public_key_b64?: string;
   /** ML-KEM-768 public key (base64, 1184 bytes) for post-quantum key agreement */
   readonly sender_mlkem768_public_key_b64?: string;
   /**
-   * Orchestrator instance id (same as coordination WS device_id). Not included in capsule_hash;
+   * Orchestrator instance id (same as coordination WS device_id). Signed with the core;
    * used so the acceptor can register both relay routing ids for internal (same-user) handshakes.
    */
   readonly sender_device_id?: string;
-  /** Internal handshakes only — sender endpoint metadata (not in capsule_hash). */
+  /** Internal handshakes only — sender endpoint metadata. */
   readonly handshake_type?: 'internal' | 'standard';
   readonly sender_device_role?: 'host' | 'sandbox';
   readonly sender_computer_name?: string;
-  /** Internal initiate / relay: intended receiver device (peer). Not in capsule_hash. */
+  /** Internal initiate / relay: intended receiver device (peer). */
   readonly receiver_device_id?: string;
   readonly receiver_device_role?: 'host' | 'sandbox';
   readonly receiver_computer_name?: string;
@@ -255,75 +239,11 @@ export interface HandshakeCapsuleWire {
    * Internal initiate ONLY — 6-digit decimal pairing code (no dash) of the intended
    * receiver device. Sole peer identifier for new internal initiate capsules:
    * verified at acceptance time by string-equality with the receiver's own pairing
-   * code from `orchestratorModeStore.getPairingCode()`. Not part of `capsule_hash`
-   * or `context_hash` inputs (metadata only). Mutually exclusive in practice with
+   * code from `orchestratorModeStore.getPairingCode()`. Mutually exclusive in practice with
    * `receiver_device_id` for new internal initiate capsules; legacy capsules carry
    * `receiver_device_id` instead.
    */
   readonly receiver_pairing_code?: string;
-  /**
-   * Phase 2 (version-gated wire): canonical v3 signed core envelope. The v2
-   * surface above stays byte-compatible for old peers; new receivers verify
-   * this envelope fail-closed on top [VII.3, VII.6.1.3].
-   */
-  readonly wr_canonical_v3?: WrCanonicalEnvelope;
-}
-
-// ── Canonical v3 emission (Phase 2) ──
-
-function sessionToCoreParty(session: SSOSession): CorePartyId {
-  return {
-    sub: session.sub,
-    iss: session.iss,
-    email: session.email,
-    wrdesk_user_id: session.wrdesk_user_id,
-  }
-}
-
-interface V3EmissionArgs {
-  session: SSOSession
-  /** Sender's role on the HANDSHAKE (not the message). */
-  localRole: 'initiator' | 'acceptor'
-  /** Counterparty full-claim identity when known; required when localRole is acceptor. */
-  counterpartyIdentity?: PartyIdentity | null
-  privateKeyHex: string
-  publicKeyHex: string
-}
-
-/**
- * Attach the canonical v3 envelope to a fully built v2 capsule (dual-format
- * emission). When the required party identities are not available (legacy
- * call sites that have not plumbed the counterparty identity yet), the
- * capsule is emitted legacy-only — never with fabricated identity claims.
- * Canonicalization failures also fall back to legacy-only emission (logged):
- * the transitional dual format must not break v2 interop.
- */
-function attachV3IfPossible(capsule: HandshakeCapsuleWire, args: V3EmissionArgs): HandshakeCapsuleWire {
-  try {
-    const localParty = sessionToCoreParty(args.session)
-    let initiator: CorePartyId
-    let responder: CorePartyId | null
-    if (args.localRole === 'initiator') {
-      initiator = localParty
-      responder = args.counterpartyIdentity ?? null
-    } else {
-      if (!args.counterpartyIdentity) return capsule
-      initiator = args.counterpartyIdentity
-      responder = localParty
-    }
-    return attachCanonicalEnvelope(capsule as unknown as Record<string, unknown>, {
-      initiator,
-      responder,
-      createdAt: capsule.timestamp,
-      nonce: capsule.nonce,
-      privateKeyHex: args.privateKeyHex,
-      publicKeyHex: args.publicKeyHex,
-      signer: args.localRole === 'initiator' ? 'initiator' : 'responder',
-    }) as unknown as HandshakeCapsuleWire
-  } catch (e: any) {
-    console.error('[CAPSULE-BUILD] canonical v3 emission failed — sending legacy-only:', e?.message)
-    return capsule
-  }
 }
 
 // ── Options types ──
@@ -368,18 +288,17 @@ export interface InitiateOptions {
   /**
    * Internal initiate (pairing-code routing): the peer's orchestrator instance id,
    * resolved from {@link internalReceiverPairingCode} via the coordination service.
-   * Optional and wire-only (excluded from capsule_hash). When present it is emitted as
+   * Optional. When present it is emitted as
    * `receiver_device_id` so the relay can route the initiate; when absent the initiate
    * still travels out-of-band (email/file) exactly as before.
    */
   internalReceiverDeviceId?: string;
 }
 
-/** Result of buildInitiateCapsuleWithContent including keypair for persistence */
+/** Result of buildInitiateCapsuleWithContent: the capsule (no content) and the blocks for local storage. */
 export interface InitiateBuildResult {
   capsule: HandshakeCapsuleWire
   localBlocks: ContextBlockForCommitment[]
-  keypair: SigningKeypair
 }
 
 export interface AcceptOptions {
@@ -409,8 +328,6 @@ export interface AcceptOptions {
   p2p_endpoint?: string | null;
   /** Sender's P2P auth token (Bearer) for authenticating requests to our /beap/ingest. 32 bytes hex. */
   p2p_auth_token?: string | null;
-  /** Initiator's capsule_hash (from received initiate) — required for countersignature */
-  initiator_capsule_hash?: string;
   /** X25519 public key (base64) for qBEAP key agreement. From extension getDeviceX25519PublicKey or generated. */
   sender_x25519_public_key_b64?: string | null;
   /** ML-KEM-768 public key (base64) for post-quantum key agreement. Generated or from caller. */
@@ -425,12 +342,6 @@ export interface AcceptOptions {
   /** Internal accept: wire receiver_* (initiator peer). Required with isInternalHandshake. */
   receiverDeviceRole?: 'host' | 'sandbox';
   receiverComputerName?: string;
-  /**
-   * Phase 2 (canonical v3 emission): initiator's full-claim identity from the
-   * received initiate capsule. Required to bind initiator_id in the signed
-   * core; without it the accept is emitted legacy-only (never fabricated).
-   */
-  initiatorIdentity?: PartyIdentity | null;
 }
 
 /**
@@ -459,8 +370,6 @@ export interface RefreshOptions {
   last_seq_sent?: number;
   /** The seq of the last capsule received FROM the counterparty */
   last_seq_received: number;
-  /** The hash of the last capsule received FROM the counterparty */
-  last_capsule_hash_received: string;
   /** Cryptographic proofs (hashes) of context blocks — never raw content */
   context_block_proofs?: ReadonlyArray<ContextBlockProof>;
   /** Context blocks to attach (carries content + commitment hash) */
@@ -471,10 +380,6 @@ export interface RefreshOptions {
   timestamp?: string;
   /** Explicit nonce override (generated if absent) — for testing only */
   nonce?: string;
-  /** Sender's public key (64-char hex) — required for refresh. From handshake record. */
-  local_public_key: string;
-  /** Sender's private key (64-char hex) for signing — required for refresh. From handshake record. */
-  local_private_key: string;
   /** Same-principal relay: local and peer coordination device ids. */
   coordinationSenderDeviceId?: string;
   coordinationReceiverDeviceId?: string;
@@ -486,10 +391,6 @@ export interface RefreshOptions {
   receiverComputerName?: string;
   /** Local P2P Bearer for the peer to store (symmetric auth). */
   p2p_auth_token?: string | null;
-  /** Phase 2 (canonical v3 emission): sender's handshake role. */
-  localHandshakeRole?: 'initiator' | 'acceptor';
-  /** Phase 2 (canonical v3 emission): counterparty full-claim identity when known. */
-  counterpartyIdentity?: PartyIdentity | null;
 }
 
 export interface RevokeOptions {
@@ -503,16 +404,10 @@ export interface RevokeOptions {
   last_seq_sent?: number;
   /** The seq of the last capsule received FROM the counterparty */
   last_seq_received: number;
-  /** The hash of the last capsule received FROM the counterparty */
-  last_capsule_hash_received: string;
   /** Explicit timestamp override */
   timestamp?: string;
   /** Explicit nonce override (generated if absent) — for testing only */
   nonce?: string;
-  /** Sender's public key (64-char hex) — required for revoke */
-  local_public_key: string;
-  /** Sender's private key (64-char hex) for signing — required for revoke */
-  local_private_key: string;
   coordinationSenderDeviceId?: string;
   coordinationReceiverDeviceId?: string;
   isInternalHandshake?: boolean;
@@ -521,10 +416,6 @@ export interface RevokeOptions {
   senderComputerName?: string;
   receiverComputerName?: string;
   p2p_auth_token?: string | null;
-  /** Phase 2 (canonical v3 emission): sender's handshake role. */
-  localHandshakeRole?: 'initiator' | 'acceptor';
-  /** Phase 2 (canonical v3 emission): counterparty full-claim identity when known. */
-  counterpartyIdentity?: PartyIdentity | null;
 }
 
 /** Options for context_sync — first post-activation capsule delivering context blocks. */
@@ -539,8 +430,6 @@ export interface ContextSyncOptions {
   last_seq_sent?: number;
   /** Last seq received from the counterparty (0 after accept) */
   last_seq_received: number;
-  /** The hash of the accept capsule received */
-  last_capsule_hash_received: string;
   /** Context blocks to deliver (may be empty for minimal sync) */
   context_blocks?: ContextBlockForCommitment[];
   /** Policy descriptor to anchor. Defaults to DEFAULT_POLICY_DESCRIPTOR. */
@@ -549,10 +438,6 @@ export interface ContextSyncOptions {
   timestamp?: string;
   /** Explicit nonce override (generated if absent) — for testing only */
   nonce?: string;
-  /** Sender's public key (64-char hex) — required for context_sync */
-  local_public_key: string;
-  /** Sender's private key (64-char hex) for signing — required for context_sync */
-  local_private_key: string;
   coordinationSenderDeviceId?: string;
   coordinationReceiverDeviceId?: string;
   isInternalHandshake?: boolean;
@@ -561,27 +446,17 @@ export interface ContextSyncOptions {
   senderComputerName?: string;
   receiverComputerName?: string;
   p2p_auth_token?: string | null;
-  /**
-   * Peer's X25519 public key (base64) — required to seal `context_blocks[].content`
-   * for `buildContextSyncCapsuleWithContent`. Same key/resolution as the
-   * sealed_service_rpc_v1 send path (`record.peer_x25519_public_key_b64`).
-   */
-  peerX25519PublicKeyB64?: string | null;
-  /** This device's role on the handshake — used only as an AAD label for content sealing. */
-  localRole?: 'initiator' | 'acceptor';
-  /** Phase 2 (canonical v3 emission): counterparty full-claim identity when known. */
-  counterpartyIdentity?: PartyIdentity | null;
 }
 
 // ── Builder functions ──
 
 /**
- * Build an `initiate` handshake capsule (internal — returns capsule + keypair).
+ * Build an `initiate` handshake capsule (internal).
  */
 function buildInitiateCapsuleCore(
   session: SSOSession,
   opts: InitiateOptions,
-): { capsule: HandshakeCapsuleWire; keypair: SigningKeypair } {
+): { capsule: HandshakeCapsuleWire } {
   const timestamp = opts.timestamp ?? new Date().toISOString()
   const handshake_id = opts.handshake_id ?? `hs-${randomUUID()}`
   const relationship_id = deriveRelationshipId(
@@ -595,40 +470,8 @@ function buildInitiateCapsuleCore(
   const canonicalBlocks = canonicalizeBlockIds(opts.context_blocks, handshake_id)
   const contextCommitment = computeContextCommitment(canonicalBlocks)
 
-  const hashInput: CapsuleHashInput = {
-    capsule_type: 'initiate',
-    handshake_id,
-    relationship_id,
-    schema_version: 2,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    receiver_email: opts.receiverEmail,
-    seq: 0,
-    timestamp,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    context_commitment: contextCommitment,
-  }
 
-  const contextHashInput: ContextHashInput = {
-    schema_version: 2,
-    capsule_type: 'initiate',
-    handshake_id,
-    relationship_id,
-    sender_id: session.wrdesk_user_id,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    sender_email: session.email,
-    receiver_id: opts.receiverUserId,
-    receiver_email: opts.receiverEmail,
-    timestamp,
-    nonce,
-    seq: 0,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-  }
 
-  const capsuleHash = computeCapsuleHash(hashInput)
-  const keypair = generateSigningKeypair()
-  const senderSignature = signCapsuleHash(capsuleHash, keypair.privateKey)
 
   let coordinationDeviceId: string | undefined
   try {
@@ -668,8 +511,6 @@ function buildInitiateCapsuleCore(
       wrdesk_user_id: session.wrdesk_user_id,
     },
     receiverIdentity: null,
-    capsule_hash: capsuleHash,
-    context_hash: computeContextHash(contextHashInput),
     context_commitment: contextCommitment,
     nonce,
     timestamp,
@@ -680,24 +521,13 @@ function buildInitiateCapsuleCore(
     wrdesk_policy_hash: policyHash,
     wrdesk_policy_version: policy.version,
     context_blocks: canonicalBlocks ? stripContentFromBlocks(canonicalBlocks) : [],
-    sender_public_key: keypair.publicKey,
-    sender_signature: senderSignature,
     ...(opts.p2p_endpoint ? { p2p_endpoint: opts.p2p_endpoint } : {}),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
     ...(opts.sender_x25519_public_key_b64 ? { sender_x25519_public_key_b64: opts.sender_x25519_public_key_b64 } : {}),
     ...(opts.sender_mlkem768_public_key_b64 ? { sender_mlkem768_public_key_b64: opts.sender_mlkem768_public_key_b64 } : {}),
     ...internalWire,
   }
-  return {
-    capsule: attachV3IfPossible(capsule, {
-      session,
-      localRole: 'initiator',
-      counterpartyIdentity: null,
-      privateKeyHex: keypair.privateKey,
-      publicKeyHex: keypair.publicKey,
-    }),
-    keypair,
-  }
+  return { capsule }
 }
 
 /**
@@ -712,19 +542,11 @@ export function buildInitiateCapsule(
   return buildInitiateCapsuleCore(session, opts).capsule
 }
 
-/** Build initiate capsule and return keypair (for tests that need keys for context_sync). */
-export function buildInitiateCapsuleWithKeypair(
-  session: SSOSession,
-  opts: InitiateOptions,
-): { capsule: HandshakeCapsuleWire; keypair: SigningKeypair } {
-  return buildInitiateCapsuleCore(session, opts)
-}
-
 /**
  * Build an `accept` handshake capsule.
  * Must be created by the party that received an `initiate` capsule.
  * `seq` is always `0` (independent accept chain). `sharing_mode` is required.
- * Returns capsule + keypair for persistence.
+ * Returns the capsule (signed later as a v4 wire by emitHandshakeV4).
  */
 export function buildAcceptCapsule(
   session: SSOSession,
@@ -750,53 +572,12 @@ export function buildAcceptCapsule(
 
   const acceptContextCommitment = opts.context_commitment ?? null
 
-  const hashInput: CapsuleHashInput = {
-    capsule_type: 'accept',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    schema_version: 2,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    receiver_email: opts.initiatorEmail,
-    seq: 0,
-    timestamp,
-    sharing_mode: opts.sharing_mode,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    context_commitment: acceptContextCommitment,
-    senderIdentity_sub: session.sub,
-    receiverIdentity_sub: session.sub,
-  }
 
-  const contextHashInput: ContextHashInput = {
-    schema_version: 2,
-    capsule_type: 'accept',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    sender_id: session.wrdesk_user_id,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    sender_email: session.email,
-    receiver_id: opts.initiatorUserId,
-    receiver_email: opts.initiatorEmail,
-    timestamp,
-    nonce,
-    seq: 0,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    sharing_mode: opts.sharing_mode,
-  }
 
   const reciprocal_allowed = opts.sharing_mode === 'reciprocal'
     ? (opts.reciprocal_allowed ?? true)
     : (opts.reciprocal_allowed ?? false)
 
-  const capsuleHash = computeCapsuleHash(hashInput)
-  const keypair = generateSigningKeypair()
-  const senderSignature = signCapsuleHash(capsuleHash, keypair.privateKey)
-  const initiatorCapsuleHash = opts.initiator_capsule_hash ?? ''
-  const countersignedHash =
-    initiatorCapsuleHash && /^[a-f0-9]{64}$/i.test(initiatorCapsuleHash)
-      ? signCapsuleHash(initiatorCapsuleHash, keypair.privateKey)
-      : undefined
 
   if (!opts.sender_x25519_public_key_b64?.trim()) {
     console.error('[CAPSULE-BUILD] WARNING: accept capsule missing X25519 public key!', {
@@ -845,8 +626,6 @@ export function buildAcceptCapsule(
       wrdesk_user_id: session.wrdesk_user_id,
     },
     receiverIdentity: receiverIdentity,
-    capsule_hash: capsuleHash,
-    context_hash: computeContextHash(contextHashInput),
     context_commitment: acceptContextCommitment,
     nonce,
     timestamp,
@@ -858,31 +637,18 @@ export function buildAcceptCapsule(
     wrdesk_policy_hash: policyHash,
     wrdesk_policy_version: policy.version,
     context_blocks: opts.context_blocks ? stripContentFromBlocks(opts.context_blocks) : [],
-    sender_public_key: keypair.publicKey,
-    sender_signature: senderSignature,
-    ...(countersignedHash ? { countersigned_hash: countersignedHash } : {}),
     ...(opts.p2p_endpoint ? { p2p_endpoint: opts.p2p_endpoint } : {}),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
     ...(opts.sender_x25519_public_key_b64 ? { sender_x25519_public_key_b64: opts.sender_x25519_public_key_b64 } : {}),
     ...(opts.sender_mlkem768_public_key_b64 ? { sender_mlkem768_public_key_b64: opts.sender_mlkem768_public_key_b64 } : {}),
     ...internalCoord,
   }
-  return {
-    capsule: attachV3IfPossible(capsule, {
-      session,
-      localRole: 'acceptor',
-      counterpartyIdentity: opts.initiatorIdentity ?? null,
-      privateKeyHex: keypair.privateKey,
-      publicKeyHex: keypair.publicKey,
-    }),
-    keypair,
-  }
+  return { capsule }
 }
 
-/** Result of buildAcceptCapsule including keypair for persistence (same shape for accept) */
+/** Result of buildAcceptCapsule. */
 export interface AcceptBuildResult {
   capsule: HandshakeCapsuleWire
-  keypair: SigningKeypair
 }
 
 /**
@@ -890,7 +656,7 @@ export interface AcceptBuildResult {
  *
  * Requires chain state from the stored HandshakeRecord:
  *   - `last_seq_sent` / `last_seq_received` — seq = nextOutboundHandshakeSeq(…)
- *   - `last_capsule_hash_received` — used as `prev_hash`
+ * The chain link (prev_core_hash) is added when the capsule is signed (emitHandshakeV4).
  */
 export function buildRefreshCapsule(
   session: SSOSession,
@@ -912,41 +678,8 @@ export function buildRefreshCapsule(
   const refreshCanonicalBlocks = canonicalizeBlockIds(opts.context_blocks, opts.handshake_id)
   const contextCommitment = computeContextCommitment(refreshCanonicalBlocks)
 
-  const hashInput: CapsuleHashInput = {
-    capsule_type: 'refresh',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    schema_version: 2,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    receiver_email: opts.counterpartyEmail,
-    seq,
-    timestamp,
-    prev_hash: opts.last_capsule_hash_received,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    context_commitment: contextCommitment,
-  }
 
-  const contextHashInput: ContextHashInput = {
-    schema_version: 2,
-    capsule_type: 'refresh',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    sender_id: session.wrdesk_user_id,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    sender_email: session.email,
-    receiver_id: opts.counterpartyUserId,
-    receiver_email: opts.counterpartyEmail,
-    timestamp,
-    nonce,
-    seq,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    prev_hash: opts.last_capsule_hash_received,
-  }
 
-  const capsuleHash = computeCapsuleHash(hashInput)
-  const senderSignature = signCapsuleHash(capsuleHash, opts.local_private_key)
 
   const wire: HandshakeCapsuleWire = {
     schema_version: 2,
@@ -966,20 +699,15 @@ export function buildRefreshCapsule(
       wrdesk_user_id: session.wrdesk_user_id,
     },
     receiverIdentity: null,
-    capsule_hash: capsuleHash,
-    context_hash: computeContextHash(contextHashInput),
     context_commitment: contextCommitment,
     nonce,
     timestamp,
     seq,
-    prev_hash: opts.last_capsule_hash_received,
     external_processing: 'none',
     reciprocal_allowed: false,
     tierSignals: sessionToTierSignals(session),
     wrdesk_policy_hash: policyHash,
     wrdesk_policy_version: policy.version,
-    sender_public_key: opts.local_public_key,
-    sender_signature: senderSignature,
     ...(opts.context_block_proofs && opts.context_block_proofs.length > 0
       ? { context_block_proofs: opts.context_block_proofs }
       : {}),
@@ -994,15 +722,6 @@ export function buildRefreshCapsule(
       receiverComputerName: opts.receiverComputerName,
     }),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
-  }
-  if (opts.localHandshakeRole) {
-    return attachV3IfPossible(wire, {
-      session,
-      localRole: opts.localHandshakeRole,
-      counterpartyIdentity: opts.counterpartyIdentity ?? null,
-      privateKeyHex: opts.local_private_key,
-      publicKeyHex: opts.local_public_key,
-    })
   }
   return wire
 }
@@ -1033,41 +752,8 @@ export function buildContextSyncCapsule(
   const canonicalBlocks = canonicalizeBlockIds(opts.context_blocks ?? [], opts.handshake_id)
   const contextCommitment = computeContextCommitment(canonicalBlocks)
 
-  const hashInput: CapsuleHashInput = {
-    capsule_type: 'refresh',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    schema_version: 2,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    receiver_email: opts.counterpartyEmail,
-    seq,
-    timestamp,
-    prev_hash: opts.last_capsule_hash_received,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    context_commitment: contextCommitment,
-  }
 
-  const contextHashInput: ContextHashInput = {
-    schema_version: 2,
-    capsule_type: 'refresh',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    sender_id: session.wrdesk_user_id,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    sender_email: session.email,
-    receiver_id: opts.counterpartyUserId,
-    receiver_email: opts.counterpartyEmail,
-    timestamp,
-    nonce,
-    seq,
-    wrdesk_policy_hash: policyHash,
-    wrdesk_policy_version: policy.version,
-    prev_hash: opts.last_capsule_hash_received,
-  }
 
-  const capsuleHash = computeCapsuleHash(hashInput)
-  const senderSignature = signCapsuleHash(capsuleHash, opts.local_private_key)
 
   const contextSyncWire: HandshakeCapsuleWire = {
     schema_version: 2,
@@ -1087,20 +773,15 @@ export function buildContextSyncCapsule(
       wrdesk_user_id: session.wrdesk_user_id,
     },
     receiverIdentity: null,
-    capsule_hash: capsuleHash,
-    context_hash: computeContextHash(contextHashInput),
     context_commitment: contextCommitment,
     nonce,
     timestamp,
     seq,
-    prev_hash: opts.last_capsule_hash_received,
     external_processing: 'none',
     reciprocal_allowed: false,
     tierSignals: sessionToTierSignals(session),
     wrdesk_policy_hash: policyHash,
     wrdesk_policy_version: policy.version,
-    sender_public_key: opts.local_public_key,
-    sender_signature: senderSignature,
     context_blocks: canonicalBlocks ? stripContentFromBlocks(canonicalBlocks) : [],
     ...mergeInternalRelayWireFields({
       isInternalHandshake: opts.isInternalHandshake,
@@ -1112,15 +793,6 @@ export function buildContextSyncCapsule(
       receiverComputerName: opts.receiverComputerName,
     }),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
-  }
-  if (opts.localRole) {
-    return attachV3IfPossible(contextSyncWire, {
-      session,
-      localRole: opts.localRole,
-      counterpartyIdentity: opts.counterpartyIdentity ?? null,
-      privateKeyHex: opts.local_private_key,
-      publicKeyHex: opts.local_public_key,
-    })
   }
   return contextSyncWire
 }
@@ -1148,8 +820,7 @@ export function buildContextSyncCapsuleWithContent(
  * Build a `revoke` handshake capsule.
  *
  * Requires chain state from the stored HandshakeRecord for seq continuity.
- * Note: `prev_hash` and `wrdesk_policy_hash` are NOT required for revoke
- * (Validator step 5 only requires handshake_id, sender_id, capsule_hash, timestamp).
+ * `wrdesk_policy_hash` is empty on revoke; the chain link is the core's prev_core_hash.
  */
 export function buildRevokeCapsule(
   session: SSOSession,
@@ -1167,34 +838,8 @@ export function buildRevokeCapsule(
   })
   const nonce = opts.nonce ?? generateNonce()
 
-  const hashInput: CapsuleHashInput = {
-    capsule_type: 'revoke',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    schema_version: 2,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    receiver_email: opts.counterpartyEmail,
-    seq,
-    timestamp,
-  }
 
-  const capsuleHash = computeCapsuleHash(hashInput)
-  const senderSignature = signCapsuleHash(capsuleHash, opts.local_private_key)
 
-  const contextHashInput: ContextHashInput = {
-    schema_version: 2,
-    capsule_type: 'revoke',
-    handshake_id: opts.handshake_id,
-    relationship_id,
-    sender_id: session.wrdesk_user_id,
-    sender_wrdesk_user_id: session.wrdesk_user_id,
-    sender_email: session.email,
-    receiver_id: opts.counterpartyUserId,
-    receiver_email: opts.counterpartyEmail,
-    timestamp,
-    nonce,
-    seq,
-  }
 
   return {
     schema_version: 2,
@@ -1214,10 +859,6 @@ export function buildRevokeCapsule(
       wrdesk_user_id: session.wrdesk_user_id,
     },
     receiverIdentity: null,
-    capsule_hash: capsuleHash,
-    sender_public_key: opts.local_public_key,
-    sender_signature: senderSignature,
-    context_hash: computeContextHash(contextHashInput),
     context_commitment: null,
     nonce,
     timestamp,
@@ -1243,6 +884,11 @@ export function buildRevokeCapsule(
 
 // ── Helpers ──
 
+/** 32 random bytes, hex: the capsule nonce. */
+export function generateNonce(): string {
+  return randomBytes(32).toString('hex')
+}
+
 /**
  * Assign deterministic, handshake-scoped block_ids to context blocks.
  * Format: ctx-{handshake_id_short}-{NNN} where NNN is zero-padded index.
@@ -1261,15 +907,15 @@ function canonicalizeBlockIds(
 
 /**
  * Build an initiate capsule and return both the wire capsule (no content),
- * the full context blocks (with content) for local storage, and the keypair for persistence.
+ * and the full context blocks (with content) for local storage.
  */
 export function buildInitiateCapsuleWithContent(
   session: SSOSession,
   opts: InitiateOptions,
 ): InitiateBuildResult {
-  const { capsule, keypair } = buildInitiateCapsuleCore(session, opts)
+  const { capsule } = buildInitiateCapsuleCore(session, opts)
   const localBlocks = canonicalizeBlockIds(opts.context_blocks, capsule.handshake_id) ?? []
-  return { capsule, localBlocks, keypair }
+  return { capsule, localBlocks }
 }
 
 function sessionToTierSignals(session: SSOSession): TierSignals {

@@ -24,7 +24,7 @@ import { getNextStateAfterInboundContextSync } from '../contextSyncActiveGate'
 import { HandshakeState, type HandshakeRecord } from '../types'
 import { buildHandshakeAcceptSafeOpts } from '../../../handshakeAcceptSafeOpts'
 
-/** Same bytes as `mockKeypair.MOCK_EXTENSION_X25519_PUBLIC_B64` — inlined to avoid pulling `signatureKeys`/crypto in Vitest. */
+/** Same bytes as `mockKeypair.MOCK_EXTENSION_X25519_PUBLIC_B64` — inlined here. */
 const MOCK_EXTENSION_X25519_PUBLIC_B64 = 'dGVzdC14MjU1MTktcHViLWtleS1iNjQ='
 
 /** Mirrors `acceptorX25519FromHandshakeAcceptParams` in `ipc.ts` (keep aligned). */

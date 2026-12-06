@@ -2,6 +2,7 @@ import { describe, test, expect } from 'vitest'
 import { validateCapsule, ingestInput } from '@repo/ingestion-core'
 import { processIncomingInput } from '../ingestionPipeline'
 import type { CandidateCapsuleEnvelope, ProvenanceMetadata, RawInput, TransportMetadata } from '../types'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
 
 function makeProvenance(): ProvenanceMetadata {
   return {
@@ -25,6 +26,7 @@ function makeCandidate(payload: unknown, overrides?: Partial<CandidateCapsuleEnv
   }
 }
 
+/** Old flat handshake shape (pre-v4). */
 function validInitiate(): Record<string, unknown> {
   return {
     schema_version: 1,
@@ -41,6 +43,18 @@ function validInitiate(): Record<string, unknown> {
   }
 }
 
+/** Structurally valid handshake v4 wire (the only handshake form the validator accepts). */
+function v4(type: 'initiate' | 'accept' | 'refresh' = 'initiate'): any {
+  return toV4Wire({
+    capsule_type: type,
+    handshake_id: 'hs-001',
+    relationship_id: 'rel-001',
+    sender_id: 'user-1',
+    timestamp: new Date().toISOString(),
+    wrdesk_policy_hash: 'b'.repeat(64),
+  })
+}
+
 const emptyTransport: TransportMetadata = {}
 
 describe('Adversarial Tests', () => {
@@ -53,10 +67,9 @@ describe('Adversarial Tests', () => {
 
   // Test 2: Oversized payload (10MB+)
   test('oversized payload (10MB+) → rejected', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      huge: 'x'.repeat(11 * 1024 * 1024),
-    }))
+    const wire = v4()
+    wire.core.huge = 'x'.repeat(11 * 1024 * 1024)
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(false)
     if (!result.success) expect(result.reason).toBe('PAYLOAD_SIZE_EXCEEDED')
   })
@@ -74,42 +87,23 @@ describe('Adversarial Tests', () => {
   // Test 4: Future-dated capsule passes Validator (timestamps not Validator's job)
   test('future-dated capsule passes Validator', () => {
     const futureDate = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      timestamp: futureDate,
-    }))
+    const wire = v4()
+    wire.core.timestamp = futureDate
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(true)
-  })
-
-  // Test 5: Invalid sharing mode value
-  test('invalid sharing_mode value → INVALID_ENUM_VALUE', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      capsule_type: 'accept',
-      sharing_mode: 'invalid-mode',
-      // Phase B: accept also requires countersigned_hash (128-char hex) for all required fields to pass.
-      countersigned_hash: 'e'.repeat(128),
-    }))
-    expect(result.success).toBe(false)
-    if (!result.success) expect(result.reason).toBe('INVALID_ENUM_VALUE')
   })
 
   // Test 6: Revoked handshake + new capsule (Validator passes, handshake rejects)
   test('revoked handshake + new capsule — Validator passes structural check', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      capsule_type: 'refresh',
-      prev_hash: 'c'.repeat(64),
-    }))
+    const result = validateCapsule(makeCandidate(v4('refresh')))
     expect(result.success).toBe(true)
   })
 
   // Test 7: Forged __brand in raw input
   test('forged __brand: ValidatedCapsule in raw_payload is ignored', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      __brand: 'ValidatedCapsule',
-    }))
+    const wire = v4()
+    wire.core.__brand = 'ValidatedCapsule'
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(true)
     if (result.success) {
       expect(result.validated.__brand).toBe('ValidatedCapsule')
@@ -131,10 +125,9 @@ describe('Adversarial Tests', () => {
 
   // Test 9: Null bytes in payload
   test('null bytes in payload → no crash', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      extra_field: 'test\x00data',
-    }))
+    const wire = v4()
+    wire.core.extra_field = 'test\x00data'
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(true)
   })
 
@@ -190,43 +183,45 @@ describe('Adversarial Tests', () => {
 
   // Test 16: Negative seq
   test('negative seq → STRUCTURAL_INTEGRITY_FAILURE', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      seq: -1,
-    }))
+    const wire = v4('refresh')
+    wire.core.seq = -1
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(false)
     if (!result.success) expect(result.reason).toBe('STRUCTURAL_INTEGRITY_FAILURE')
   })
 
   // Test 17: Non-integer seq
   test('non-integer seq → STRUCTURAL_INTEGRITY_FAILURE', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      seq: 1.5,
-    }))
+    const wire = v4('refresh')
+    wire.core.seq = 1.5
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(false)
     if (!result.success) expect(result.reason).toBe('STRUCTURAL_INTEGRITY_FAILURE')
   })
 
   // Test 18: Empty handshake_id
   test('empty handshake_id → STRUCTURAL_INTEGRITY_FAILURE', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      handshake_id: '',
-    }))
+    const wire = v4()
+    wire.core.handshake_id = ''
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(false)
     if (!result.success) expect(result.reason).toBe('STRUCTURAL_INTEGRITY_FAILURE')
   })
 
-  // Test 19: prev_hash with invalid hex
-  test('prev_hash with invalid hex → HASH_BINDING_MISMATCH', () => {
-    const result = validateCapsule(makeCandidate({
-      ...validInitiate(),
-      capsule_type: 'refresh',
-      prev_hash: 'zzzz'.repeat(16),
-    }))
+  // Test 19: prev_core_hash with invalid hex
+  test('prev_core_hash with invalid hex → STRUCTURAL_INTEGRITY_FAILURE', () => {
+    const wire = v4('refresh')
+    wire.core.prev_core_hash = 'zzzz'.repeat(16)
+    const result = validateCapsule(makeCandidate(wire))
     expect(result.success).toBe(false)
-    if (!result.success) expect(result.reason).toBe('HASH_BINDING_MISMATCH')
+    if (!result.success) expect(result.reason).toBe('STRUCTURAL_INTEGRITY_FAILURE')
+  })
+
+  // Test 19b: the old flat handshake shape is refused
+  test('flat (pre-v4) handshake capsule → SCHEMA_VERSION_UNSUPPORTED', () => {
+    const result = validateCapsule(makeCandidate(validInitiate()))
+    expect(result.success).toBe(false)
+    if (!result.success) expect(result.reason).toBe('SCHEMA_VERSION_UNSUPPORTED')
   })
 
   // Test 20: String schema_version

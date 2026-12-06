@@ -417,7 +417,8 @@ export function analyzeCoordinationRoutingCompliance(capsule: unknown): {
   missing_coordination_top_level_fields: string[]
 } {
   const expected_coordination_routing_keys = ['handshake_id']
-  const shape = describeOutboundPayloadForLogs(capsule)
+  // A v4 handshake wire carries its routing fields inside the signed core.
+  const shape = describeOutboundPayloadForLogs(isHandshakeV4Wire(capsule) ? handshakeRoutingView(capsule) : capsule)
   const missing: string[] = []
   if (!shape.has_top_level_handshake_id && !shape.has_message_header_receiver_binding_handshake_id) {
     missing.push('handshake_id')

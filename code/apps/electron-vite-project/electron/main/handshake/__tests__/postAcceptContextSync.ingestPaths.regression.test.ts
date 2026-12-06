@@ -25,13 +25,13 @@ vi.mock('electron', () => ({
   },
 }))
 
-import { buildInitiateCapsuleWithKeypair, buildAcceptCapsule } from '../capsuleBuilder'
+import { buildInitiateCapsule, buildAcceptCapsule } from '../capsuleBuilder'
 import { buildTestSession } from '../sessionFactory'
 import { createHandshakeTestDb } from './handshakeTestDb'
 import { migrateIngestionTables } from '../../ingestion/persistenceDb'
 import { handleIngestionRPC } from '../../ingestion/ipc'
 import { getHandshakeRecord } from '../db'
-import { formInitiatorRelationship, setConnectOfferDbProvider } from '../formationPipeline'
+import { formInitiatorRelationship, setConnectOfferDbProvider, type SignedInitiateView } from '../formationPipeline'
 import Database from 'better-sqlite3'
 import { processCoordinationInboundCapsuleForTest } from '../../p2p/coordinationWs'
 import { getNextStateAfterInboundContextSync } from '../contextSyncActiveGate'
@@ -97,14 +97,14 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
 
   /** Two machines: initiator row on senderDb via the ONE formation pipeline; receiver ingests initiate on receiverDb (staged as a Connect offer). */
   async function seedCrossPrincipalInitiate(sender: SSOSession, receiver: SSOSession) {
-    const { capsule: initiate, keypair } = buildInitiateCapsuleWithKeypair(sender, {
+    const initiate = buildInitiateCapsule(sender, {
       receiverUserId: receiver.wrdesk_user_id,
       receiverEmail: receiver.email,
     })
     // Handshake v4: sign as handshake.initiate does; the row is formed from the signed view.
     const emitted = emitHandshakeV4(senderDb, initiate)
-    const signedView = { ...initiate, ...viewFromCoreV4(emitted.wire.core, emitted.coreHash) } as typeof initiate
-    const persisted = formInitiatorRelationship(senderDb, signedView, sender, [], keypair, {
+    const signedView = { ...initiate, ...viewFromCoreV4(emitted.wire.core, emitted.coreHash) } as SignedInitiateView
+    const persisted = formInitiatorRelationship(senderDb, signedView, sender, [], {
       capture_method: 'assisted_email',
       ingress_path: 'beap_invitation',
       source_reference: receiver.email,
@@ -114,7 +114,7 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
 
     const recvRes = await submitCapsuleJson(JSON.stringify(emitted.wire), receiverDb, receiver)
     expect(recvRes.success).toBe(true)
-    return { initiate, keypair, initiateCoreHash: emitted.coreHash }
+    return { initiate, initiateCoreHash: emitted.coreHash }
   }
 
   /**
@@ -141,7 +141,6 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'receive-only',
-      initiator_capsule_hash: initiate.capsule_hash,
     })
 
     const acceptV4 = signFirstContactV4(accept, { initiateCoreHash }).wire
@@ -163,7 +162,6 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'receive-only',
-      initiator_capsule_hash: initiate.capsule_hash,
     })
 
     const acceptRes = await submitCapsuleJson(signFirstContactV4(accept, { initiateCoreHash }).json, senderDb, sender)
@@ -188,7 +186,6 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       initiatorUserId: sender.wrdesk_user_id,
       initiatorEmail: sender.email,
       sharing_mode: 'receive-only',
-      initiator_capsule_hash: initiate.capsule_hash,
     })
 
     const acceptRes = await submitCapsuleJson(signFirstContactV4(accept, { initiateCoreHash }).json, senderDb, sender, 'relay_pull')
@@ -242,9 +239,9 @@ describe('post-accept initial context_sync — ingest path regressions', () => {
       acceptor_context_commitment: null,
       p2p_endpoint: null,
       counterparty_p2p_token: null,
-      local_public_key: '00'.repeat(32),
-      local_private_key: '11'.repeat(32),
-      counterparty_public_key: '22'.repeat(32),
+      local_public_key: null,
+      local_private_key: null,
+      counterparty_public_key: null,
       receiver_email: null,
     } as HandshakeRecord
 

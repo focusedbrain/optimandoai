@@ -15,7 +15,6 @@ import {
   getHandshakeRecord,
   listHandshakeRecords,
   deleteHandshakeRecord,
-  updateHandshakeSigningKeys,
   updateHandshakeRecord,
   updateHandshakeContextSyncPending,
   refreshInternalHandshakePersistenceFlags,
@@ -40,6 +39,7 @@ import {
 import { submitCapsuleViaRpc, deserializeCapsuleToRawInput } from './capsuleTransport'
 import {
   formInitiatorRelationship,
+  type SignedInitiateView,
   stageInboundInitiate,
   listConnectOffers,
   declineConnectOffer,
@@ -765,9 +765,6 @@ function sendRevokeToPeer(db: any, session: SSOSession, handshakeId: string): { 
     const record = getHandshakeRecord(db, handshakeId)
     if (!record || record.state === HS.REVOKED) return { sent: false, reason: 'NO_RECORD' }
     if (!getHandshakePins(db, handshakeId)?.local_sig_kid) return { sent: false, reason: 'NO_V4_KEYS' }
-    const localPub = record.local_public_key ?? ''
-    const localPriv = record.local_private_key ?? ''
-    if (!localPub || !localPriv) return { sent: false, reason: 'NO_LEGACY_KEYS' } // builder still signs legacy until 7e
     const peerIsAcceptor = record.initiator.wrdesk_user_id === session.wrdesk_user_id
     const counterpartyUserId = peerIsAcceptor ? record.acceptor?.wrdesk_user_id ?? '' : record.initiator.wrdesk_user_id
     let localDev: string | undefined
@@ -778,9 +775,6 @@ function sendRevokeToPeer(db: any, session: SSOSession, handshakeId: string): { 
       counterpartyEmail: getCounterpartyEmail(record, session),
       last_seq_sent: record.last_seq_sent ?? 0,
       last_seq_received: record.last_seq_received,
-      last_capsule_hash_received: record.last_capsule_hash_received,
-      local_public_key: localPub,
-      local_private_key: localPriv,
       ...(internalRelayCapsuleWireOptsFromRecord(record, localDev) ?? {}),
     })
     const emitted = emitHandshakeV4(db, flat)
@@ -1108,6 +1102,14 @@ export async function handleHandshakeRPC(
       }
       const result = await processIncomingInput(rawInput, 'file_upload', { mime_type: 'application/vnd.beap+json' })
       if (!result.success) {
+        // A flat (pre-v4) handshake capsule is refused by the validator; say why in user terms.
+        if (result.validation_reason_code === 'SCHEMA_VERSION_UNSUPPORTED' && /v4 wire format/.test(result.reason ?? '')) {
+          return {
+            success: false,
+            error: 'This invitation was created by an older WR Desk version. Ask the sender to update and send a new one.',
+            reason: 'UNSUPPORTED_CAPSULE_VERSION',
+          }
+        }
         return { success: false, error: result.reason ?? 'Capsule validation failed', reason: result.validation_reason_code ?? 'VALIDATION_FAILED' }
       }
       const { distribution } = result
@@ -1818,7 +1820,7 @@ export async function handleHandshakeRPC(
         ? { ...keyAgreementRaw, sender_mlkem768_secret_key_b64: callerMlkemSecret }
         : keyAgreementRaw
 
-      const { capsule, localBlocks, keypair } = buildInitiateCapsuleWithContent(session, {
+      const { capsule, localBlocks } = buildInitiateCapsuleWithContent(session, {
         receiverUserId,
         receiverEmail,
         handshake_id: handshakeId,
@@ -1855,7 +1857,7 @@ export async function handleHandshakeRPC(
         }
       }
       const v4Initiate = emitHandshakeV4(db, capsule)
-      const initiateForRecord = { ...capsule, ...viewFromCoreV4(v4Initiate.wire.core, v4Initiate.coreHash) } as typeof capsule
+      const initiateForRecord = { ...capsule, ...viewFromCoreV4(v4Initiate.wire.core, v4Initiate.coreHash) } as SignedInitiateView
 
       const canonicalBlockPolicyMap = new Map<string, { ai_processing_mode?: 'none' | 'local_only' | 'internal_and_cloud' } | { cloud_ai?: boolean; internal_ai?: boolean }>()
       for (let i = 0; i < allBlocks.length && i < localBlocks.length; i++) {
@@ -1894,7 +1896,6 @@ export async function handleHandshakeRPC(
           initiateForRecord,
           session,
           localBlocks,
-          keypair,
           initSamePrincipal
             ? { capture_method: 'manual_entry', ingress_path: 'optirando_code_entry', source_reference: 'pairing_code' }
             : { capture_method: 'assisted_email', ingress_path: 'beap_invitation', source_reference: receiverEmail ?? null },
@@ -2145,7 +2146,7 @@ export async function handleHandshakeRPC(
         ? { ...dlKeyAgreementRaw, sender_mlkem768_secret_key_b64: dlCallerMlkemSecret }
         : dlKeyAgreementRaw
 
-      const { capsule, localBlocks, keypair } = buildInitiateCapsuleWithContent(session, {
+      const { capsule, localBlocks } = buildInitiateCapsuleWithContent(session, {
         receiverUserId: dlReceiverUserId,
         receiverEmail: dlReceiverEmail,
         handshake_id: dlHandshakeId,
@@ -2190,7 +2191,7 @@ export async function handleHandshakeRPC(
       }
 
       const v4Download = emitHandshakeV4(db, capsule)
-      const downloadForRecord = { ...capsule, ...viewFromCoreV4(v4Download.wire.core, v4Download.coreHash) } as typeof capsule
+      const downloadForRecord = { ...capsule, ...viewFromCoreV4(v4Download.wire.core, v4Download.coreHash) } as SignedInitiateView
       const shortHash = v4Download.coreHash.slice(0, 8)
 
       const buildLocalResult = formInitiatorRelationship(
@@ -2198,7 +2199,6 @@ export async function handleHandshakeRPC(
         downloadForRecord,
         session,
         localBlocks,
-        keypair,
         dlSamePrincipal
           ? { capture_method: 'manual_entry', ingress_path: 'optirando_code_entry', source_reference: 'pairing_code' }
           : { capture_method: 'manual_entry', ingress_path: 'optirando.ingress.file_import', source_reference: 'beap_download' },
@@ -2728,20 +2728,17 @@ export async function handleHandshakeRPC(
         mlkemLen: acceptKeyAgreement.sender_mlkem768_public_key_b64?.length || 0,
       })
 
-      const { capsule, keypair } = buildAcceptCapsule(session, {
+      const { capsule } = buildAcceptCapsule(session, {
         handshake_id,
         initiatorUserId,
         initiatorEmail,
         sharing_mode,
         context_blocks: acceptContextBlocks,
         context_commitment: acceptContextCommitment,
-        initiator_capsule_hash: record.last_capsule_hash_received,
         ...(p2pEndpoint ? { p2p_endpoint: p2pEndpoint } : {}),
         ...(p2pAuthToken ? { p2p_auth_token: p2pAuthToken } : {}),
         sender_x25519_public_key_b64: acceptKeyAgreement.sender_x25519_public_key_b64,
         sender_mlkem768_public_key_b64: acceptKeyAgreement.sender_mlkem768_public_key_b64,
-        // Phase 2: initiator full-claim identity for the signed core's initiator_id.
-        initiatorIdentity: record.initiator ?? null,
         initiatorCoordinationDeviceId: record.initiator_coordination_device_id?.trim() ?? undefined,
         isInternalHandshake: record.same_principal === true,
         ...(record.same_principal === true
@@ -2754,10 +2751,6 @@ export async function handleHandshakeRPC(
           : {}),
       })
       console.log('[ACCEPT-1] Accept capsule built for:', handshake_id)
-      updateHandshakeSigningKeys(db, handshake_id, {
-        local_public_key: keypair.publicKey,
-        local_private_key: keypair.privateKey,
-      })
 
       const recBeapMerge = getHandshakeRecord(db, handshake_id)
       if (recBeapMerge) {
@@ -3246,11 +3239,6 @@ export async function handleHandshakeRPC(
         : record.initiator.wrdesk_user_id
       const counterpartyEmail = getCounterpartyEmail(record, session)
 
-      const localPub = record.local_public_key ?? ''
-      const localPriv = record.local_private_key ?? ''
-      if (!localPub || !localPriv) {
-        return { success: false, error: 'Handshake signing keys not found. Re-accept the handshake to enable signatures.' }
-      }
       let refreshLocalDev: string | undefined
       try {
         refreshLocalDev = getLocalDeviceIdForRelay()
@@ -3271,12 +3259,7 @@ export async function handleHandshakeRPC(
         counterpartyEmail,
         last_seq_sent: record.last_seq_sent ?? 0,
         last_seq_received: record.last_seq_received,
-        last_capsule_hash_received: record.last_capsule_hash_received,
         context_block_proofs: context_block_proofs ?? [],
-        local_public_key: localPub,
-        local_private_key: localPriv,
-        localHandshakeRole: record.local_role,
-        counterpartyIdentity: record.local_role === 'initiator' ? record.acceptor : record.initiator,
         ...(record.local_p2p_auth_token?.trim() ? { p2p_auth_token: record.local_p2p_auth_token.trim() } : {}),
         ...(refreshInternalWire ?? {}),
       })

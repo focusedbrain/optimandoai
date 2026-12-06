@@ -60,9 +60,6 @@ export function logHandshakeKeyBinding(i: KeyBindingLogInput): void {
 /**
  * Defensive: log if a code path would change an already-stored remote Ed25519 key to a different
  * non-empty value (typical sign of a bad assignment). Does not throw — visibility only.
- *
- * Do **not** call this from `updateHandshakeCounterpartyKey` — that API exists to intentionally
- * replace the column (see comment there).
  */
 export function warnIfCounterpartyKeySuspiciousOverwrite(
   handshakeId: string,

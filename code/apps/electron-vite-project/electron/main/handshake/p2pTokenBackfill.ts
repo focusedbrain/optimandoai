@@ -66,10 +66,6 @@ export function runActiveHandshakeLocalP2pTokenBackfill(
 
     console.log(`[HANDSHAKE_TOKEN_BACKFILL] handshake=${hid} issued_local_token=true`)
 
-    const localPub = rec.local_public_key ?? ''
-    const localPriv = rec.local_private_key ?? ''
-    if (!localPub || !localPriv) continue
-
     const counterpartyUser = counterpartyUserId(rec, session)
     const cpEmail = counterpartyEmail(rec, session)
     if (!counterpartyUser || !cpEmail) continue
@@ -93,13 +89,8 @@ export function runActiveHandshakeLocalP2pTokenBackfill(
         counterpartyEmail: cpEmail,
         last_seq_sent: rec.last_seq_sent ?? 0,
         last_seq_received: rec.last_seq_received,
-        last_capsule_hash_received: rec.last_capsule_hash_received,
         context_block_proofs: [],
-        local_public_key: localPub,
-        local_private_key: localPriv,
         p2p_auth_token: token,
-        localHandshakeRole: rec.local_role,
-        counterpartyIdentity: rec.local_role === 'initiator' ? rec.acceptor : rec.initiator,
         ...(internalWire ?? {}),
       })
       let target = rec.p2p_endpoint?.trim() || ''

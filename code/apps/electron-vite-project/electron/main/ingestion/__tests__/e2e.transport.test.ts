@@ -20,10 +20,12 @@ import { handleHandshakeRPC } from '../../handshake/ipc'
 import { processIncomingInput } from '../ingestionPipeline'
 import { INGESTION_CONSTANTS } from '../types'
 import type { RawInput, TransportMetadata } from '../types'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
 
 // ── Test Data Builders ──
 
-function validBeapPayload(): Record<string, unknown> {
+/** Old flat handshake field set; only travels inside a v4 core (validBeapPayload). */
+function flatBeapFields(): Record<string, unknown> {
   return {
     schema_version: 1,
     capsule_type: 'initiate',
@@ -51,10 +53,12 @@ function validBeapPayload(): Record<string, unknown> {
       wrStampStatus: null,
     },
     wrdesk_policy_version: '1.0',
-    // Phase B: crypto fields required by capsule validator
-    sender_public_key: 'c'.repeat(64),
-    sender_signature: 'd'.repeat(128),
   }
+}
+
+/** Structurally valid handshake v4 initiate wire (the only handshake form the validator accepts). */
+function validBeapPayload(extra: Record<string, unknown> = {}): any {
+  return toV4Wire({ ...flatBeapFields(), ...extra })
 }
 
 function malformedJsonBody(): string {
@@ -66,10 +70,7 @@ function oversizedBody(): string {
 }
 
 function futureTimestampPayload(): Record<string, unknown> {
-  return {
-    ...validBeapPayload(),
-    timestamp: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
-  }
+  return validBeapPayload({ timestamp: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString() })
 }
 
 const emptyTransport: TransportMetadata = {}
@@ -507,13 +508,7 @@ describe('E2E Transport — Additional Guarantees', () => {
   })
 
   test('accept capsule with sharing_mode routes to handshake_pipeline', async () => {
-    const payload = {
-      ...validBeapPayload(),
-      capsule_type: 'accept',
-      sharing_mode: 'receive-only',
-      // Phase B: accept capsules also require countersigned_hash
-      countersigned_hash: 'e'.repeat(128),
-    }
+    const payload = validBeapPayload({ capsule_type: 'accept', sharing_mode: 'receive-only' })
     const result = await processIncomingInput(
       { body: JSON.stringify(payload) },
       'email',
@@ -528,17 +523,12 @@ describe('E2E Transport — Additional Guarantees', () => {
   })
 
   test('revoke capsule routes to handshake_pipeline', async () => {
-    const payload = {
-      schema_version: 1,
+    const payload = toV4Wire({
       capsule_type: 'revoke',
       handshake_id: 'hs-revoke-001',
       sender_id: 'user-1',
-      capsule_hash: 'c'.repeat(64),
       timestamp: new Date().toISOString(),
-      // Phase B: revoke capsules require sender_public_key and sender_signature
-      sender_public_key: 'c'.repeat(64),
-      sender_signature: 'd'.repeat(128),
-    }
+    })
     const result = await processIncomingInput(
       { body: JSON.stringify(payload) },
       'api',

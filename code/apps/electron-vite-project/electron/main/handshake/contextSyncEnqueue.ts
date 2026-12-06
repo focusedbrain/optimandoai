@@ -140,12 +140,6 @@ export function tryEnqueueContextSync(
     return { success: false, reason: 'NO_P2P_ENDPOINT' }
   }
 
-  const localPub = record.local_public_key ?? ''
-  const localPriv = record.local_private_key ?? ''
-  if (!localPub || !localPriv) {
-    console.warn('[ContextSync] NO_SIGNING_KEYS:', handshakeId, 'pub=', !!localPub, 'priv=', !!localPriv)
-    return { success: false, reason: 'NO_SIGNING_KEYS' }
-  }
 
   // Resolve allowed blocks (may be empty — we still send an empty context_sync to close the roundtrip)
   const pending = getContextStoreByHandshake(db, handshakeId, 'pending_delivery')
@@ -217,13 +211,7 @@ export function tryEnqueueContextSync(
       counterpartyEmail,
       last_seq_sent: record.last_seq_sent ?? 0,
       last_seq_received: lastSeq,
-      last_capsule_hash_received: opts.lastCapsuleHash,
       context_blocks: contextBlocks,
-      local_public_key: localPub,
-      local_private_key: localPriv,
-      peerX25519PublicKeyB64: record.peer_x25519_public_key_b64,
-      localRole: record.local_role,
-      counterpartyIdentity: record.local_role === 'initiator' ? record.acceptor : record.initiator,
       ...(record.local_p2p_auth_token?.trim() ? { p2p_auth_token: record.local_p2p_auth_token.trim() } : {}),
       ...(internalRelayWire ?? {}),
     })

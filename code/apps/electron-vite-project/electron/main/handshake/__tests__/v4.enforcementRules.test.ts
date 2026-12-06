@@ -113,10 +113,7 @@ describe('handshake v4 receive rules (two instances)', () => {
       counterpartyEmail: peer.email,
       last_seq_sent: rec.last_seq_sent ?? 0,
       last_seq_received: rec.last_seq_received ?? 0,
-      last_capsule_hash_received: rec.last_capsule_hash_received,
       context_blocks: [],
-      local_public_key: rec.local_public_key!,
-      local_private_key: rec.local_private_key!,
     })
     const e = emitHandshakeV4(db, capsule, { sealBlocks })
     commitSentV4(db, e)
@@ -133,10 +130,7 @@ describe('handshake v4 receive rules (two instances)', () => {
         counterpartyEmail: peer.email,
         last_seq_sent: rec.last_seq_sent ?? 0,
         last_seq_received: rec.last_seq_received ?? 0,
-        last_capsule_hash_received: rec.last_capsule_hash_received,
         ...(contextBlocks ? { context_blocks: contextBlocks } : { context_block_proofs: [] }),
-        local_public_key: rec.local_public_key!,
-        local_private_key: rec.local_private_key!,
       }),
     )
     commitSentV4(db, e)

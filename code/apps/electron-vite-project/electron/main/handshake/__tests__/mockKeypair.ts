@@ -1,12 +1,18 @@
 /**
- * Shared test helper for mock handshake keypair fields.
- * Use when creating mock handshake records that need signing keys.
+ * Shared test helper for mock handshake record fields.
+ *
+ * `local_public_key` / `local_private_key` / `counterparty_public_key` are the legacy Ed25519
+ * columns of the handshake record. Handshake v4 never reads or writes them (capsules are signed
+ * with the per-handshake hybrid key sets in hybridKeyStore); tests that build records with the
+ * old columns filled get random placeholder values here.
  */
 
-import { generateSigningKeypair } from '../signatureKeys'
+import { randomBytes } from 'node:crypto'
 
-const TEST_KEYPAIR = generateSigningKeypair()
-const TEST_COUNTERPARTY_KEYPAIR = generateSigningKeypair()
+const hex32 = (): string => randomBytes(32).toString('hex')
+
+const TEST_KEYPAIR = { publicKey: hex32(), privateKey: hex32() }
+const TEST_COUNTERPARTY_KEYPAIR = { publicKey: hex32(), privateKey: hex32() }
 
 /**
  * Mock X25519 public key (32 bytes, base64) for normal `handshake.accept` IPC tests.

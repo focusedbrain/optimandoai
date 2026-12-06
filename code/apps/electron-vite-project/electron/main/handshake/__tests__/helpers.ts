@@ -74,7 +74,6 @@ export function buildVerifiedCapsuleInput(
   return {
     schema_version: 2,
     capsule_hash: `capsule-hash-${nextId()}`,
-    context_hash: 'a'.repeat(64),
     nonce: 'b'.repeat(64),
     senderIdentity: {
       email: 'sender@example.com',

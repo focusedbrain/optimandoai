@@ -81,10 +81,7 @@ export function contextSyncV4(db: any, who: SSOSession, peer: SSOSession, hsId: 
     counterpartyEmail: peer.email,
     last_seq_sent: rec.last_seq_sent ?? 0,
     last_seq_received: rec.last_seq_received ?? 0,
-    last_capsule_hash_received: rec.last_capsule_hash_received,
     context_blocks: blocks,
-    local_public_key: rec.local_public_key!,
-    local_private_key: rec.local_private_key!,
   })
   return emitHandshakeV4(db, capsule, { sealBlocks })
 }

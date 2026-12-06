@@ -11,11 +11,16 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestServer, type TestServerContext } from './helpers/testServer'
 import {
-  validBeapCapsule,
+  validBeapCapsule as flatBeapCapsule,
   malformedJsonString,
   oversizedBody,
-  futureTimestampCapsule,
+  futureTimestampCapsule as flatFutureTimestampCapsule,
 } from './fixtures/capsules'
+import { toV4Wire } from '../../../../../../packages/ingestion-core/test-fixtures/handshakeV4Wire'
+
+/** Handshake capsules travel only as v4 wires; the shared fixture is the flat field set. */
+const validBeapCapsule = () => toV4Wire(flatBeapCapsule())
+const futureTimestampCapsule = () => toV4Wire(flatFutureTimestampCapsule())
 
 let ctx: TestServerContext
 
@@ -156,7 +161,7 @@ describe('E2E HTTP — POST /api/ingestion/ingest', () => {
 
   // Additional: unsupported schema version
   test('H-extra: unsupported schema_version → rejected at validator', async () => {
-    const badPayload = { ...validBeapCapsule(), schema_version: 99 }
+    const badPayload = { ...flatBeapCapsule(), schema_version: 99 }
     const { status, body } = await postIngest(
       ingestPayload(badPayload),
     )

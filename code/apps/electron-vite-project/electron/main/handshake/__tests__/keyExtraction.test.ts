@@ -22,7 +22,10 @@ import {
   updateHandshakeRecord,
   getHandshakeKeys,
 } from '../db'
-import { generateSigningKeypair, signCapsuleHash, verifyCapsuleSignature } from '../signatureKeys'
+import { randomBytes } from 'node:crypto'
+
+/** Placeholder legacy key-column values (random 32-byte hex); the migration only moves them. */
+const placeholderKeyPair = () => ({ publicKey: randomBytes(32).toString('hex'), privateKey: randomBytes(32).toString('hex') })
 import { buildActiveHandshakeRecord } from './helpers'
 
 function fullyMigratedDb(): any {
@@ -61,7 +64,7 @@ function keyColumns(db: any, hsId: string) {
 describe('Phase 2 — key extraction migration (G6)', () => {
   it('moves existing on-row keys into the key store; old columns nulled; reads overlay', () => {
     const db = preExtractionDb()
-    const keypair = generateSigningKeypair()
+    const keypair = placeholderKeyPair()
     const record = buildActiveHandshakeRecord({
       handshake_id: 'hs-keyx-1',
       local_public_key: keypair.publicKey,
@@ -99,28 +102,9 @@ describe('Phase 2 — key extraction migration (G6)', () => {
     expect(read?.local_mlkem768_secret_key_b64).toBe('mlkem-secret-b64==')
   })
 
-  it('sign round-trip passes on a pre-existing relationship after migration', () => {
-    const db = preExtractionDb()
-    const keypair = generateSigningKeypair()
-    insertHandshakeRecord(
-      db,
-      buildActiveHandshakeRecord({
-        handshake_id: 'hs-keyx-sign',
-        local_public_key: keypair.publicKey,
-        local_private_key: keypair.privateKey,
-      }),
-    )
-    migrateHandshakeTables(db)
-
-    const record = getHandshakeRecord(db, 'hs-keyx-sign')!
-    const capsuleHash = 'f'.repeat(64)
-    const signature = signCapsuleHash(capsuleHash, record.local_private_key!)
-    expect(verifyCapsuleSignature(capsuleHash, signature, record.local_public_key!)).toBe(true)
-  })
-
   it('is idempotent: re-running the migration never clobbers extracted keys', () => {
     const db = preExtractionDb()
-    const keypair = generateSigningKeypair()
+    const keypair = placeholderKeyPair()
     insertHandshakeRecord(
       db,
       buildActiveHandshakeRecord({
@@ -146,7 +130,7 @@ describe('Phase 2 — key extraction migration (G6)', () => {
 
   it('routes NEW writes to the key store — key material never lands on the row', () => {
     const db = fullyMigratedDb()
-    const keypair = generateSigningKeypair()
+    const keypair = placeholderKeyPair()
     insertHandshakeRecord(
       db,
       buildActiveHandshakeRecord({
@@ -165,7 +149,7 @@ describe('Phase 2 — key extraction migration (G6)', () => {
 
     // Updates keep the discipline.
     const record = getHandshakeRecord(db, 'hs-keyx-new')!
-    const rotated = generateSigningKeypair()
+    const rotated = placeholderKeyPair()
     updateHandshakeRecord(db, { ...record, local_private_key: rotated.privateKey, local_public_key: rotated.publicKey })
     expect(keyColumns(db, 'hs-keyx-new').local_private_key).toBeNull()
     expect(getHandshakeKeys(db, 'hs-keyx-new')?.local_private_key).toBe(rotated.privateKey)

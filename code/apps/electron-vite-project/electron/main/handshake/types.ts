@@ -276,7 +276,6 @@ export interface VerifiedCapsuleInput {
    * capsule_hash equals the core hash. The pipeline's legacy hash step accepts schema 4 only with it.
    */
   v4CoreVerified?: true;
-  context_hash: string;
   context_commitment?: string | null;
   nonce: string;
   senderIdentity: {
@@ -441,7 +440,6 @@ export interface HandshakeRecord {
    * 6-digit pairing code carried in the internal initiate capsule (`receiver_pairing_code`)
    * and verified at acceptance time. Sole peer identifier for new internal handshakes;
    * legacy rows fall back to `internal_peer_device_id` UUID equality.
-   * Excluded from `capsule_hash` / `context_hash` inputs.
    */
   internal_peer_pairing_code?: string | null;
   /**

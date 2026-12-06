@@ -33,7 +33,6 @@ import {
 } from '../emailTransport'
 import {
   buildInitiateCapsule,
-  buildInitiateCapsuleWithKeypair,
   buildAcceptCapsule,
   buildRefreshCapsule,
 } from '../capsuleBuilder'
@@ -347,7 +346,7 @@ describe('Handshake E2E — Hardened', () => {
   test('context_block_proofs: valid proofs accepted in refresh', () => {
     const alice = aliceSession()
 
-    const { capsule: initCapsule, keypair: aliceKeypair } = buildInitiateCapsuleWithKeypair(alice, {
+    const initCapsule = buildInitiateCapsule(alice, {
       receiverUserId: 'bob-001',
       receiverEmail: 'bob@partner.com',
       reciprocal_allowed: true,
@@ -359,13 +358,10 @@ describe('Handshake E2E — Hardened', () => {
       counterpartyUserId: 'bob-001',
       counterpartyEmail: 'bob@partner.com',
       last_seq_received: 0,
-      last_capsule_hash_received: '',
       context_block_proofs: [
         { block_id: 'blk_aabb11223344', block_hash: 'a'.repeat(64) },
         { block_id: 'blk_ccdd55667788', block_hash: 'b'.repeat(64) },
       ],
-      local_public_key: aliceKeypair.publicKey,
-      local_private_key: aliceKeypair.privateKey,
     })
 
     expect(refresh.context_block_proofs).toHaveLength(2)

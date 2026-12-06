@@ -5,7 +5,6 @@ import {
   InternalCapsuleRelayIdentityError,
 } from '../capsuleBuilder'
 import { buildTestSession } from '../sessionFactory'
-import { generateSigningKeypair } from '../signatureKeys'
 
 const session = buildTestSession({
   wrdesk_user_id: 'user-a',
@@ -13,10 +12,6 @@ const session = buildTestSession({
   sub: 'user-a',
 })
 
-const prevHash = 'a'.repeat(64)
-const signing = generateSigningKeypair()
-const localPub = signing.publicKey
-const localPriv = signing.privateKey
 
 describe('capsuleBuilder internal relay wire', () => {
   test('context_sync throws when isInternalHandshake but roles/names missing', () => {
@@ -26,9 +21,6 @@ describe('capsuleBuilder internal relay wire', () => {
         counterpartyUserId: 'user-a',
         counterpartyEmail: 'a@example.com',
         last_seq_received: 0,
-        last_capsule_hash_received: prevHash,
-        local_public_key: localPub,
-        local_private_key: localPriv,
         isInternalHandshake: true,
         coordinationSenderDeviceId: 'dev-x',
         coordinationReceiverDeviceId: 'dev-y',
@@ -42,9 +34,6 @@ describe('capsuleBuilder internal relay wire', () => {
       counterpartyUserId: 'user-a',
       counterpartyEmail: 'a@example.com',
       last_seq_received: 0,
-      last_capsule_hash_received: prevHash,
-      local_public_key: localPub,
-      local_private_key: localPriv,
       isInternalHandshake: true,
       coordinationSenderDeviceId: 'dev-x',
       coordinationReceiverDeviceId: 'dev-y',
