@@ -90,6 +90,17 @@ export function isHandshakeV4Wire(obj: unknown): boolean {
   return keys === 'capsule_type,core,sig' || keys === 'capsule_type,core,sig,sig_next'
 }
 
+/**
+ * The object to read routing fields from (handshake_id, sender_device_id, receiver_device_id,
+ * handshake_type, ...): the core of a v4 wire, otherwise the object itself. Routing reads are
+ * advisory (relays, early dispatch); nothing read here is trusted before the signature check.
+ */
+export function handshakeRoutingView(obj: unknown): Record<string, unknown> | null {
+  if (!isObj(obj)) return null
+  if (isHandshakeV4Wire(obj) && isObj(obj.core)) return obj.core
+  return obj
+}
+
 /** Structural parse of a v4 capsule. Returns the same object references (the signed core is untouched). */
 export function parseHandshakeV4Wire(raw: unknown): HandshakeV4ParseResult {
   const fail = (reason: string): HandshakeV4ParseResult => ({ ok: false, reason })

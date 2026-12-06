@@ -16,6 +16,7 @@
 import { processBeapPackageInline } from './beapEmailIngestion'
 import type { SSOSession } from '../handshake/types'
 import { handleIngestionRPC } from '../ingestion/ipc'
+import { isHandshakeV4Wire } from '@repo/ingestion-core'
 import type { SanitizedMessage, SanitizedMessageDetail, AttachmentMeta, ExtractedAttachmentText } from './types'
 import { plainEmailToBeapMessage, enrichWithAttachments } from './plainEmailConverter'
 
@@ -87,6 +88,7 @@ export function detectBeapInBody(bodyText: string): { detected: boolean; capsule
 
   try {
     const parsed = JSON.parse(trimmed)
+    if (isHandshakeV4Wire(parsed)) return { detected: true, capsuleJson: trimmed }
     if (
       typeof parsed === 'object' &&
       parsed !== null &&
@@ -175,6 +177,7 @@ function detectBeapInParsedJson(parsed: unknown): boolean {
   if (!parsed || typeof parsed !== 'object') return false
   const p = parsed as Record<string, unknown>
   if (p.capsule_type && typeof p.schema_version === 'number') return true
+  if (isHandshakeV4Wire(p)) return true
   if (p.header && typeof p.header === 'object' && (p.envelope != null || p.payload != null)) return true
   return false
 }

@@ -43,7 +43,7 @@ import { tryHandleCoordinationP2pSignal } from '../internalInference/relayP2pSig
 import type { ReasonCode } from '../vault/capabilityBroker'
 import { notifyBeapDeliveryAck } from './beapDeliveryAck'
 import { postPeerDeliveryAckToSender } from './peerDeliveryAck'
-import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '@repo/ingestion-core'
+import { SEALED_SERVICE_RPC_CAPSULE_TYPE, handshakeRoutingView } from '@repo/ingestion-core'
 import { tryHandleSealedServiceRpcRelayCapsule } from '../email/ingestionPollTrigger/sealedServiceRpcRelayDispatch'
 
 /** Send JSON on the open coordination WS (recipient → relay → sender ingest ack). */
@@ -181,7 +181,8 @@ async function processCapsuleInternal(
   getOidcToken: () => Promise<string | null>,
   onHandshakeUpdated?: () => void,
 ): Promise<void> {
-  const capObj = typeof capsule === 'object' && capsule !== null ? capsule as Record<string, unknown> : {}
+  // Routing reads only (v4: from the core); nothing here is trusted before enforcement verifies.
+  const capObj = handshakeRoutingView(capsule) ?? {}
   const capsuleType = (capObj?.capsule_type as string) ?? 'unknown'
   const handshakeId = (capObj?.handshake_id as string) ?? 'unknown'
   console.log('[INITIATOR-RECV] Received capsule for handshake:', handshakeId)
@@ -980,7 +981,7 @@ export function createCoordinationWsClient(
           }
 
           if (msg?.type === 'capsule' && msg.id) {
-            const capEarly = typeof msg.capsule === 'object' && msg.capsule !== null ? (msg.capsule as Record<string, unknown>) : {}
+            const capEarly = handshakeRoutingView(msg.capsule) ?? {}
             const ctEarly = typeof capEarly.capsule_type === 'string' ? capEarly.capsule_type : null
             const hidEarly =
               (typeof capEarly.handshake_id === 'string' && capEarly.handshake_id.trim()) ||
@@ -1010,7 +1011,7 @@ export function createCoordinationWsClient(
             }
             console.log('[Coordination] Capsule received:', msg.id, msg.handshake_id ? `handshake=${msg.handshake_id}` : '')
             const capPayload = msg.capsule ?? msg
-            const cap = typeof capPayload === 'object' && capPayload !== null ? capPayload as Record<string, unknown> : {}
+            const cap = handshakeRoutingView(capPayload) ?? {}
             console.log('[Coordination] Capsule payload:', JSON.stringify({
               type: msg.type,
               id: msg.id,

@@ -32,6 +32,7 @@ function wireTypeToHashType(ct: string): CapsuleHashInput['capsule_type'] {
  * @returns null if verified, or ReasonCode if rejected
  */
 export function verifyCapsuleHashIntegrity(input: VerifiedCapsuleInput): ReasonCode | null {
+  if (input.schema_version === 4) return input.v4CoreVerified === true ? null : ReasonCode.HASH_INTEGRITY_FAILURE
   if (!input.capsule_hash || input.capsule_hash.length !== 64 || !/^[a-f0-9]+$/i.test(input.capsule_hash)) {
     return ReasonCode.HASH_INTEGRITY_FAILURE
   }
@@ -68,6 +69,11 @@ export const verifyCapsuleHash: PipelineStep = {
   name: 'verify_capsule_hash',
   execute(ctx) {
     const { input } = ctx
+
+    // v4: capsule_hash is the hash of the signed core, checked in enforcement before the pipeline.
+    if (input.schema_version === 4) {
+      return input.v4CoreVerified === true ? { passed: true } : { passed: false, reason: ReasonCode.HASH_INTEGRITY_FAILURE }
+    }
 
     const hashType = wireTypeToHashType(input.capsuleType)
 

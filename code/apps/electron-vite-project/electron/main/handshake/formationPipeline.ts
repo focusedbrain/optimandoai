@@ -56,6 +56,7 @@ import {
 import { validateInternalInitiateCapsuleWire } from './internalPersistence'
 import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 import type { AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
+import { verifyWireV4 } from './coreV4'
 import {
   createDefaultGovernance,
   createMessageGovernance,
@@ -220,6 +221,20 @@ export type StageInboundResult = { staged: true; offerId: string } | { staged: f
  * verification chain has already run (enforcement pipeline); this NEVER
  * touches the relationship store.
  */
+/**
+ * The staging verdict. A v4 initiate is verified here again (self-signed, kid bound, hash = core
+ * hash); a failure stores a suppressed row. Legacy initiates only reach this from the enforcement
+ * pipeline after its legacy checks (removed with the legacy format in 7e).
+ */
+function stagingVerification(capsule: Record<string, unknown>, capsuleHash: string): { ok: true } | { ok: false; reason: string } {
+  if (!capsule || !('wire_v4' in capsule)) return { ok: true }
+  const v = verifyWireV4(capsule.wire_v4, null)
+  if (!v.ok) return { ok: false, reason: `v4_${v.reason}` }
+  if (v.coreHash !== capsuleHash) return { ok: false, reason: 'v4_core_hash' }
+  if (v.core.capsule_type !== 'initiate') return { ok: false, reason: 'v4_not_initiate' }
+  return { ok: true }
+}
+
 export function stageInboundInitiate(args: StageInboundInitiateArgs): StageInboundResult {
   const stagingDb = getConnectOfferDb()
   const mapping = ingressMappingForSource(args.source_type)
@@ -238,7 +253,7 @@ export function stageInboundInitiate(args: StageInboundInitiateArgs): StageInbou
     profile_id: profile.id,
     ingress_path: mapping.ingress_path,
     invitation_class: 'public_bearer',
-    verification: { ok: true },
+    verification: stagingVerification(args.capsule as Record<string, unknown>, args.capsule_hash),
   })
   if (!result.staged) return { staged: false, reason: result.reason, offerId: result.offerId }
   return { staged: true, offerId: result.offerId }

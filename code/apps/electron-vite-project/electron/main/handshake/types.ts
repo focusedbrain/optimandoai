@@ -271,6 +271,11 @@ export type CapsuleType =
 export interface VerifiedCapsuleInput {
   schema_version: number;
   capsule_hash: string;
+  /**
+   * Handshake v4: set by enforcement only after the hybrid signature over the core verified and
+   * capsule_hash equals the core hash. The pipeline's legacy hash step accepts schema 4 only with it.
+   */
+  v4CoreVerified?: true;
   context_hash: string;
   context_commitment?: string | null;
   nonce: string;

@@ -56,6 +56,8 @@ import { verifyCapsuleHashIntegrity } from './steps/verifyCapsuleHash'
 import { admitInboundDelivery } from './ingressAdmission'
 import { hasCanonicalEnvelope, verifyCanonicalEnvelope } from './canonicalCore'
 import { checkAndRecordNonce, WR_CORE_NONCE_SCOPE } from './nonceStore'
+import { verifyInboundV4, type InboundV4Result } from './inboundV4'
+import { pinPeerKeys, setHandshakeV4Local } from './peerKeyPins'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
 import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
@@ -256,6 +258,32 @@ export function processHandshakeCapsule(
   const senderSignature = typeof capsuleObj?.sender_signature === 'string' ? capsuleObj.sender_signature : ''
   const countersignedHash = typeof capsuleObj?.countersigned_hash === 'string' ? capsuleObj.countersigned_hash : ''
 
+  const handshakeRecord = getHandshakeRecord(db, input.handshake_id)
+
+  // Handshake v4: hybrid signature over the core, view == core, accept binding, nonce.
+  // Replaces 0a-0c entirely; a v4 capsule never runs the legacy checks and vice versa.
+  const isV4 = input.schema_version === 4 || (capsuleObj && 'wire_v4' in capsuleObj)
+  let v4: Extract<InboundV4Result, { ok: true }> | null = null
+  if (isV4) {
+    const r = verifyInboundV4(db, input, capsuleObj, handshakeRecord)
+    if (!r.ok) {
+      console.error('[HANDSHAKE] v4 capsule refused:', { handshake_id: input.handshake_id, capsuleType: input.capsuleType, step: r.step, detail: r.detail })
+      try {
+        insertAuditLogEntry(db, buildDenialAuditEntry(input, r.reason, r.step, 0, 'core_v4'))
+      } catch { /* audit must not mask */ }
+      return {
+        success: false,
+        reason: r.reason,
+        failedStep: r.step,
+        pipelineDurationMs: Math.round(performance.now() - startTime),
+      }
+    }
+    v4 = r
+    input.v4CoreVerified = true
+  }
+  const wireFormat: WireFormatMarker = isV4 ? 'core_v4' : hasCanonicalEnvelope(capsuleObj) ? 'canonical_v3' : 'legacy_v2'
+
+  if (!isV4) {
   // 0a. capsule_hash verification (BEFORE signature — signature is over the hash)
   const hashFailure = verifyCapsuleHashIntegrity(input)
   if (hashFailure) {
@@ -271,7 +299,6 @@ export function processHandshakeCapsule(
   }
 
   // 0b. Signature verification (before pipeline)
-  const handshakeRecord = getHandshakeRecord(db, input.handshake_id)
   if (!verifyCapsuleSignature(input.capsule_hash, senderSignature, senderPublicKey)) {
     try {
       insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.SIGNATURE_INVALID, 'signature_verification', 0))
@@ -337,7 +364,6 @@ export function processHandshakeCapsule(
   // Capsules carrying `wr_canonical_v3` verify the full-coverage canonical
   // form FAIL-CLOSED on top of the legacy rules above; capsules without it
   // verify under legacy rules alone and are marked 'legacy_v2' in evidence.
-  const wireFormat: WireFormatMarker = hasCanonicalEnvelope(capsuleObj) ? 'canonical_v3' : 'legacy_v2'
   if (wireFormat === 'canonical_v3') {
     const envelopeResult = verifyCanonicalEnvelope(capsuleObj, senderPublicKey)
     if (!envelopeResult.ok) {
@@ -394,6 +420,7 @@ export function processHandshakeCapsule(
       }
     }
   }
+  } // end legacy (non-v4) verification
 
   // 1. Determine mode: create or update
 
@@ -557,6 +584,12 @@ export function processHandshakeCapsule(
         }
       }
       insertHandshakeRecord(db, record, formationMeta)
+      if (v4) {
+        if (!v4.peerKeys || pinPeerKeys(db, record.handshake_id, v4.peerKeys) !== 'pinned') {
+          throw new Error('V4_PIN_FAILED: initiate key sets could not be pinned')
+        }
+        setHandshakeV4Local(db, record.handshake_id, { initiate_core_hash: v4.coreHash })
+      }
       if (formationMeta) {
         const profileRes = resolveProfile(formationMeta.profile_id, formationMeta.profile_version)
         if (profileRes.ok && profileRes.record.same_principal) {
@@ -565,7 +598,15 @@ export function processHandshakeCapsule(
       }
     } else if (input.capsuleType === 'handshake-accept') {
       record = buildAcceptRecord(handshakeRecord!, input, ssoSession, tierDecision, effectivePolicy, senderP2PEndpoint, senderP2PAuthToken, senderPublicKey, senderX25519, senderMlkem768)
+      if (v4 && handshakeRecord!.local_role === 'acceptor') {
+        // v4 chains are per sender: on the acceptor, the received chain stays at the initiate.
+        record = { ...record, last_capsule_hash_received: handshakeRecord!.last_capsule_hash_received }
+      }
       updateHandshakeRecord(db, record)
+      if (v4 && !v4.own) {
+        const pin = v4.peerKeys ? pinPeerKeys(db, input.handshake_id, v4.peerKeys) : 'conflict'
+        if (pin !== 'pinned' && pin !== 'same') throw new Error(`V4_PIN_FAILED: accept key sets (${pin})`)
+      }
       // Only the initiator's DB row should force peer_* from the accept capsule (acceptor's pub keys).
       // On the acceptor, peer_* must remain the initiator's keys — never run the UPDATE with acceptor sender material.
       if (handshakeRecord!.local_role === 'initiator') {

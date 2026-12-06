@@ -114,6 +114,7 @@ import { resolvePairingCodeViaCoordination } from './resolvePairingCode'
 import { processIncomingInput } from '../ingestion/ingestionPipeline'
 import { replayBufferedContextSync } from '../p2p/coordinationWs'
 import { canonicalRebuild } from './canonicalRebuild'
+import { verifyWireV4 } from './coreV4'
 import { semanticSearch } from './embeddings'
 import { SEMANTIC_SEARCH_LOG_TAG } from './contextRetrievalTypes'
 import { validateReceiverEmail, isSameAccountHandshakeEmails } from '../../../../../packages/shared/src/handshake/receiverEmailValidation'
@@ -855,10 +856,19 @@ async function consentToStagedOffer(
   })
   if (!prep.ok) return { ok: false, reason: prep.reason }
 
+  // v4 offers are staged as the rebuilt view plus the original signed wire; consent re-ingests the
+  // wire itself so the full verification runs again over exactly what the sender signed.
+  let consentBody = offer.capsule_json
+  try {
+    const staged = JSON.parse(offer.capsule_json) as Record<string, unknown>
+    if (staged && typeof staged === 'object' && staged.wire_v4 && typeof staged.wire_v4 === 'object') {
+      consentBody = JSON.stringify(staged.wire_v4)
+    }
+  } catch { /* malformed rows fail in ingest below */ }
   const result = await handleIngestionRPC(
     'ingestion.ingest',
     {
-      rawInput: deserializeCapsuleToRawInput(offer.capsule_json),
+      rawInput: deserializeCapsuleToRawInput(consentBody),
       sourceType: 'internal',
       transportMeta: { channel_id: 'connect-offer-consent', mime_type: 'application/vnd.beap+json' },
       formationConsent: prep.consentRef satisfies FormationConsentRef,
@@ -1082,6 +1092,19 @@ export async function handleHandshakeRPC(
       // lands in the Connect-offer staging store — never the relationship
       // store. The record is created only when the user consents (accept).
       const rebuilt = rebuildResult.capsule as Record<string, any>
+      // Handshake v4: the invitation is staged only after its signature verifies (self-signed
+      // initiate, kid bound to the published key set). Older formats are refused here.
+      if (!rebuilt?.wire_v4) {
+        return {
+          success: false,
+          error: 'This invitation was created by an older WR Desk version. Ask the sender to update and send a new one.',
+          reason: 'UNSUPPORTED_CAPSULE_VERSION',
+        }
+      }
+      const v4 = verifyWireV4(rebuilt.wire_v4, null)
+      if (!v4.ok || v4.coreHash !== rebuilt.capsule_hash) {
+        return { success: false, error: 'The invitation signature does not verify.', reason: 'SIGNATURE_INVALID' }
+      }
       const senderIdentity = (rebuilt?.senderIdentity ?? cap?.senderIdentity) as
         | { email?: string; iss?: string; sub?: string; wrdesk_user_id?: string }
         | undefined

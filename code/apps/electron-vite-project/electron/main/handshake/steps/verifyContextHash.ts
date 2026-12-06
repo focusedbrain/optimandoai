@@ -28,6 +28,12 @@ export const verifyContextHashStep: PipelineStep = {
   execute(ctx) {
     const { input } = ctx
 
+    // v4: the hybrid signature covers the whole core (context_hash is just one signed field);
+    // the legacy recompute uses schema_version/seq/prev_hash in their pre-v4 meaning.
+    if (input.schema_version === 4) {
+      return input.v4CoreVerified === true ? { passed: true } : { passed: false, reason: ReasonCode.CONTEXT_INTEGRITY_FAILURE }
+    }
+
     // Revoke capsules intentionally omit wrdesk_policy_hash/version (set to '' in builder).
     // The context_hash was computed without them — pass undefined here to match.
     const isRevoke = input.capsuleType === 'handshake-revoke'

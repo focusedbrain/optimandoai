@@ -79,18 +79,21 @@ export function getHandshakePins(db: any, handshakeId: string): HandshakePins | 
   }
 }
 
-/** Records this side's kids and (initiator: sent / acceptor: accepted) initiate hash. */
-export function setLocalHandshakeV4(
+/**
+ * Records this side's published kids (a given value replaces the stored one) and the initiate hash
+ * (initiator: the initiate it sent; acceptor: the one it accepted; first value wins).
+ */
+export function setHandshakeV4Local(
   db: any,
   handshakeId: string,
-  v: { local_sig_kid: string; local_kem_kid: string; initiate_core_hash?: string | null },
+  v: { local_sig_kid?: string; local_kem_kid?: string; initiate_core_hash?: string | null },
 ): void {
   ensurePeerKeyPinSchema(db)
   db.prepare(
-    `UPDATE handshakes SET local_sig_kid = ?, local_kem_kid = ?,
+    `UPDATE handshakes SET local_sig_kid = COALESCE(?, local_sig_kid), local_kem_kid = COALESCE(?, local_kem_kid),
        initiate_core_hash = COALESCE(initiate_core_hash, ?)
      WHERE handshake_id = ?`,
-  ).run(v.local_sig_kid, v.local_kem_kid, v.initiate_core_hash ?? null, handshakeId)
+  ).run(v.local_sig_kid ?? null, v.local_kem_kid ?? null, v.initiate_core_hash ?? null, handshakeId)
 }
 
 export type PinResult = 'pinned' | 'same' | 'conflict' | 'no_row'

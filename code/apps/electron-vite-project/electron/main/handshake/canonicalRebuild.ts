@@ -24,7 +24,8 @@
 import { normalizeNFC, stripControlChars, isValidEmail } from './sanitize'
 import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 import { validateInternalEndpointPairDistinct } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
-import { parseCanonicalEnvelope } from '@repo/ingestion-core'
+import { parseCanonicalEnvelope, parseHandshakeV4Wire } from '@repo/ingestion-core'
+import { coreHashV4, viewFromCoreV4 } from './coreV4'
 import type { WrCanonicalEnvelope } from '@repo/ingestion-core'
 
 /**
@@ -77,7 +78,9 @@ export interface CanonicalReceiverIdentity {
 }
 
 export interface HandshakeCapsuleCanonical {
-  readonly schema_version: 1 | 2
+  readonly schema_version: 1 | 2 | 4
+  /** v4 only: the original wire, byte-faithful; enforcement verifies it and checks this view against it. */
+  readonly wire_v4?: unknown
   readonly capsule_type: 'initiate' | 'accept' | 'refresh' | 'revoke' | 'context_sync'
   readonly handshake_id: string
   readonly relationship_id: string
@@ -201,6 +204,8 @@ type FieldRule =
 
 const FIELD_RULES: Record<string, FieldRule> = {
   schema_version: { type: 'enum', values: [1, 2] },
+  // v4: only reachable through rebuildFromWireV4 (the view of a v4 core), never from a flat capsule.
+  schema_version_v4: { type: 'enum', values: [4] },
   capsule_type: { type: 'enum', values: ['initiate', 'accept', 'refresh', 'revoke', 'context_sync'] },
   handshake_id: { type: 'regex', pattern: /^hs-[a-f0-9-]{1,128}$/, maxLength: 136 },
   relationship_id: { type: 'regex', pattern: /^rel[-:][a-f0-9-]{1,128}$/, maxLength: 136 },
@@ -551,7 +556,30 @@ function validateInternalHandshakeWireIfNeeded(
 
 // ── Main entry point ──
 
+/**
+ * Handshake v4 (validator output carries `wire_v4`): rebuild from the wire's core ONLY. Every
+ * other member of the validated object is ignored. The view gets the same allowlist rebuild as a
+ * flat capsule (capsule_hash = core hash, prev_hash = prev_core_hash); the original wire rides
+ * along unchanged so enforcement can verify the signature over exactly what the sender signed.
+ */
+function rebuildFromWireV4(wire: unknown): RebuildResult {
+  const parsed = parseHandshakeV4Wire(wire)
+  if (!parsed.ok) return { ok: false, reason: `Invalid v4 wire: ${parsed.reason}`, field: 'wire_v4' }
+  const core = parsed.wire.core
+  const view = viewFromCoreV4(core, coreHashV4(core as unknown as Record<string, unknown>))
+  const r = rebuildFlat(view, true)
+  if (!r.ok) return r
+  return { ok: true, capsule: { ...r.capsule, wire_v4: wire } as HandshakeCapsuleCanonical }
+}
+
 export function canonicalRebuild(raw: unknown): RebuildResult {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'wire_v4' in raw) {
+    return rebuildFromWireV4((raw as Record<string, unknown>).wire_v4)
+  }
+  return rebuildFlat(raw, false)
+}
+
+function rebuildFlat(raw: unknown, fromV4Core: boolean): RebuildResult {
   // Size check
   let serialized: string
   try {
@@ -592,7 +620,7 @@ export function canonicalRebuild(raw: unknown): RebuildResult {
     if (!(fieldName in obj)) {
       return { ok: false, reason: `Missing required field: ${fieldName}`, field: fieldName }
     }
-    const rule = FIELD_RULES[fieldName]
+    const rule = FIELD_RULES[fieldName === 'schema_version' && fromV4Core ? 'schema_version_v4' : fieldName]
     if (!rule) {
       return { ok: false, reason: `No validation rule for required field: ${fieldName}`, field: fieldName }
     }

@@ -3,7 +3,8 @@
  */
 import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { isHandshakeV4Wire, parseHandshakeV4Wire } from '../src/handshakeV4'
+import { handshakeRoutingView, isHandshakeV4Wire, parseHandshakeV4Wire } from '../src/handshakeV4'
+import { detectBeapCapsule } from '../src/beapDetection'
 import { validateCapsule } from '../src/validator'
 
 const b64u = (n: number) => randomBytes(n).toString('base64url')
@@ -89,6 +90,20 @@ describe('parseHandshakeV4Wire', () => {
     expect(reason(wire('refresh', next))).toMatch(/sig_next required/)
     expect(reason(wire('refresh', next, { sig_next: sig() }))).toBe('ok')
     expect(reason(wire('revoke', {}, { sig_next: sig() }))).toMatch(/sig_next without/)
+  })
+})
+
+describe('routing and detection', () => {
+  it('reads routing fields from the core of a v4 wire and from the object otherwise', () => {
+    const w = wire('refresh', { sender_device_id: 'dev-a' })
+    expect(handshakeRoutingView(w)?.sender_device_id).toBe('dev-a')
+    expect(handshakeRoutingView({ handshake_id: 'x' })?.handshake_id).toBe('x')
+    expect(handshakeRoutingView('x')).toBeNull()
+  })
+
+  it('detects a v4 wire by its JSON shape alone', () => {
+    const r = detectBeapCapsule({ body: JSON.stringify(wire('initiate')) } as any)
+    expect(r.detected).toBe(true)
   })
 })
 

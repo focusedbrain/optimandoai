@@ -7,7 +7,7 @@ import Database from 'better-sqlite3'
 
 import { insertHandshakeRecord, migrateHandshakeTables } from '../db'
 import { createHandshakeHybridKeys } from '../hybridKeyStore'
-import { getHandshakePins, pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setLocalHandshakeV4 } from '../peerKeyPins'
+import { getHandshakePins, pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from '../peerKeyPins'
 import { buildActiveHandshakeRecord } from './helpers'
 
 function dbWithRow(): any {
@@ -64,10 +64,12 @@ describe('peer key pins', () => {
 
   it('records local kids and keeps the first initiate hash', () => {
     const db = dbWithRow()
-    setLocalHandshakeV4(db, 'hs-pin', { local_sig_kid: 'k1', local_kem_kid: 'k2', initiate_core_hash: 'a'.repeat(64) })
-    setLocalHandshakeV4(db, 'hs-pin', { local_sig_kid: 'k1', local_kem_kid: 'k2', initiate_core_hash: 'b'.repeat(64) })
+    setHandshakeV4Local(db, 'hs-pin', { local_sig_kid: 'k1', local_kem_kid: 'k2', initiate_core_hash: 'a'.repeat(64) })
+    setHandshakeV4Local(db, 'hs-pin', { local_sig_kid: 'k1', local_kem_kid: 'k2', initiate_core_hash: 'b'.repeat(64) })
+    setHandshakeV4Local(db, 'hs-pin', { initiate_core_hash: 'c'.repeat(64) })
     const p = getHandshakePins(db, 'hs-pin')!
     expect(p.local_sig_kid).toBe('k1')
+    expect(p.local_kem_kid).toBe('k2')
     expect(p.initiate_core_hash).toBe('a'.repeat(64))
   })
 })

@@ -4,11 +4,12 @@
  * Checks (in priority order):
  *   1. MIME type: application/vnd.beap+json or application/beap
  *   2. Header markers: X-BEAP-Version, X-BEAP-Capsule-Type
- *   3. JSON structure: schema_version + capsule_type at top level
+ *   3. JSON structure: schema_version + capsule_type at top level, or a handshake v4 wire
  *   4. Attachment metadata: .beap extension or BEAP MIME type
  */
 
 import type { RawInput, BeapDetectionResult, DetectionMethod } from './types.js';
+import { isHandshakeV4Wire } from './handshakeV4.js';
 
 const BEAP_MIME_TYPES = ['application/vnd.beap+json', 'application/beap'];
 const BEAP_HEADER_KEYS = ['x-beap-version', 'x-beap-capsule-type'];
@@ -57,8 +58,7 @@ function checkJsonStructure(input: RawInput): BeapDetectionResult | null {
     if (
       parsed != null &&
       typeof parsed === 'object' &&
-      'schema_version' in parsed &&
-      'capsule_type' in parsed
+      (('schema_version' in parsed && 'capsule_type' in parsed) || isHandshakeV4Wire(parsed))
     ) {
       return { detected: true, raw_capsule_json: parsed, detection_method: 'json_structure' };
     }

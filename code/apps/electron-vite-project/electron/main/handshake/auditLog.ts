@@ -11,7 +11,7 @@ import type { AuditLogEntry, VerifiedCapsuleInput, HandshakeRecord, ReasonCode }
  * rules are marked 'legacy_v2' in evidence records; capsules whose canonical
  * v3 envelope verified are marked 'canonical_v3'.
  */
-export type WireFormatMarker = 'legacy_v2' | 'canonical_v3'
+export type WireFormatMarker = 'legacy_v2' | 'canonical_v3' | 'core_v4'
 
 export function buildSuccessAuditEntry(
   input: VerifiedCapsuleInput,

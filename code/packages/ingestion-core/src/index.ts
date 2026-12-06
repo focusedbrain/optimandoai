@@ -88,6 +88,7 @@ export type {
 export {
   isHandshakeV4Wire,
   parseHandshakeV4Wire,
+  handshakeRoutingView,
   HANDSHAKE_CORE_OBJECT_TYPE,
   HANDSHAKE_CORE_VERSION,
   HANDSHAKE_SIG_SUITE,

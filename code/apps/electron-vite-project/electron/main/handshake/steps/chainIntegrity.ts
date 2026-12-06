@@ -46,6 +46,12 @@ export const verifyChainIntegrity: PipelineStep = {
       return { passed: false, reason: ReasonCode.INVALID_CHAIN }
     }
 
+    // v4: one chain per sender. prev_hash (= the core's prev_core_hash) must be the hash of the
+    // last core received from this sender, for every capsule type; nothing is skipped.
+    if (input.schema_version === 4) {
+      return prev_hash === lastHash ? { passed: true } : { passed: false, reason: ReasonCode.INVALID_CHAIN }
+    }
+
     // For context_sync seq=1 and revoke: skip prev_hash check.
     // Each side builds with prev_hash = last_capsule_hash_received from their
     // own perspective — these are asymmetric across the two parties.

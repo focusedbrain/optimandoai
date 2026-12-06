@@ -103,12 +103,17 @@ export default function CapsuleUploadZone({ onSubmitted }: Props) {
 
     try {
       const text = await file.text()
-      const parsed = JSON.parse(text)
+      const outer = JSON.parse(text)
 
-      if (typeof parsed !== 'object' || parsed === null) {
+      if (typeof outer !== 'object' || outer === null) {
         setError('File does not contain valid JSON.')
         return
       }
+
+      // Handshake v4 wire: { capsule_type, core, sig }. Preview fields come from the core; the
+      // signature is verified in main before anything is staged.
+      const isV4 = typeof outer.core === 'object' && outer.core !== null && typeof outer.sig === 'object' && outer.sig !== null
+      const parsed = isV4 ? { ...outer.core, schema_version: 4 } : outer
 
       if (typeof parsed.schema_version !== 'number') {
         setError('Invalid capsule format (missing schema_version).')
