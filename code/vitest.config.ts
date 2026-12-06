@@ -47,6 +47,7 @@ export default defineConfig({
       // Jest → Vitest shim for the 2 llm tests still importing @jest/globals.
       { find: '@jest/globals', replacement: path.resolve(repoRoot, 'node_modules/vitest/dist/index.js') },
       { find: '@repo/ingestion-core', replacement: path.resolve(repoRoot, 'packages/ingestion-core/src/index.ts') },
+      { find: '@repo/wr-crypto', replacement: path.resolve(repoRoot, 'packages/wr-crypto/src/index.ts') },
       {
         find: '@repo/shared-beap-ui',
         replacement: path.resolve(repoRoot, 'packages/shared-beap-ui/src/index.ts'),

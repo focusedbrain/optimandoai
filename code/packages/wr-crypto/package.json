@@ -10,7 +10,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "check:bundles": "node scripts/check-bundles.mjs"
   },
   "dependencies": {
     "@noble/curves": "2.4.0",

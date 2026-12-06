@@ -122,7 +122,12 @@ export default defineConfig({
             __WRC_BUILD_FLAVOR__: JSON.stringify(WRC_BUILD_FLAVOR),
           },
           resolve: {
-            alias: WRC_TEST_REGISTRY_ALIAS,
+            alias: [
+              ...WRC_TEST_REGISTRY_ALIAS,
+              // Hybrid crypto (WR-SIG/1, WR-KEM/1) from source. Main process only: keys and
+              // signing stay in main; the renderer never imports this package.
+              { find: '@repo/wr-crypto', replacement: path.resolve(root, '../../packages/wr-crypto/src/index.ts') },
+            ],
           },
           plugins: [
             {

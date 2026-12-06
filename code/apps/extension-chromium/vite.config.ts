@@ -20,6 +20,8 @@ export default defineConfig({
       // here as in the Electron surfaces — a re-implementation would be the
       // per-surface divergence the alert contract forbids.
       '@repo/shared-beap-ui': path.resolve(__dirname, '../../packages/shared-beap-ui/src/index.ts'),
+      // Hybrid crypto suites (WR-SIG/1, WR-KEM/1) from source, same code as the desktop.
+      '@repo/wr-crypto': path.resolve(__dirname, '../../packages/wr-crypto/src/index.ts'),
     },
   },
   define: {

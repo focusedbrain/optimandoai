@@ -14,7 +14,8 @@
     "paths": {
       "@shared/*": ["../../packages/shared/src/*"],
       "@shared-extension/*": ["../../packages/shared-extension/src/*"],
-      "@repo/shared-beap-ui": ["../../packages/shared-beap-ui/src/index.ts"]
+      "@repo/shared-beap-ui": ["../../packages/shared-beap-ui/src/index.ts"],
+      "@repo/wr-crypto": ["../../packages/wr-crypto/src/index.ts"]
     }
   },
   "exclude": ["**/__tests__/**"]
