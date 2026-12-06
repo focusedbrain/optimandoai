@@ -11,6 +11,7 @@
  * - Sensitive profiles / HS context: Vault-only.
  */
 
+import { deleteHandshakeKeys, ensureHybridKeyStoreSchema } from './hybridKeyStore'
 import { parsePolicyToMode, serializePolicyForDb, type AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
 import type {
   HandshakeRecord,
@@ -1746,6 +1747,9 @@ export function migrateHandshakeTables(db: any, options?: { freezeAtVersion?: nu
   }
 
   ensureEmailPipelineSchemaRepairs(db)
+  // Hybrid key sets (sig_seeds, kem_seeds): added on every open so both handles get them,
+  // including the frozen ledger, which is the active pipeline DB while the vault is locked.
+  ensureHybridKeyStoreSchema(db)
 
   // Phase 5 (H1 hygiene) [IX.19.1]: audit_log is frozen for mutation — INSERT
   // stays open (it remains the operational audit sink) but existing rows are
@@ -2848,6 +2852,8 @@ export function deleteHandshakeRecord(db: any, handshakeId: string): { success: 
     // chain (wr_evidence_chain, append-only by trigger) survives regardless.
     // Pre-existing purge losses from the old behavior are unrecoverable.
     db.prepare('DELETE FROM handshakes WHERE handshake_id = ?').run(handshakeId)
+    // Private keys (legacy and hybrid) go with the relationship.
+    deleteHandshakeKeys(db, handshakeId)
     // Phase 3: the runtime mirror goes with the row; the core record is
     // append-only history and survives (store triggers abort DELETE anyway).
     deleteRuntimeRow(db, handshakeId)

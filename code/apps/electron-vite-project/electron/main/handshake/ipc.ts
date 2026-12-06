@@ -5,6 +5,7 @@
  * HTTP routes: /api/handshake/*
  */
 
+import { toHandshakeView, toHandshakeViews } from './handshakeView'
 import type { HandshakeState, SSOSession, HandshakeRecord, BeapKeyAgreementMaterial } from './types'
 import { x25519 } from '@noble/curves/ed25519'
 import type { ContextBlockProof } from './canonicalRebuild'
@@ -903,7 +904,7 @@ export async function handleHandshakeRPC(
       const gated = assertRecordVisibleToCurrentSession(raw)
       return {
         type: 'handshake-status',
-        record: gated.ok ? gated.record : null,
+        record: gated.ok ? toHandshakeView(gated.record) : null,
         reason: gated.ok ? ReasonCode.OK : ReasonCode.HANDSHAKE_NOT_FOUND,
       }
     }
@@ -914,7 +915,7 @@ export async function handleHandshakeRPC(
       const raw = getHandshakeRecord(db, handshake_id)
       const gated = assertRecordVisibleToCurrentSession(raw)
       if (!gated.ok) return { error: 'Handshake not found', reason: ReasonCode.HANDSHAKE_NOT_FOUND }
-      return { record: gated.record }
+      return { record: toHandshakeView(gated.record) }
     }
 
     case 'handshake.getPendingP2PBeapMessages': {
@@ -1195,7 +1196,7 @@ export async function handleHandshakeRPC(
         }
       }
 
-      return { type: 'handshake-list', records: [...records, ...offerRecords] }
+      return { type: 'handshake-list', records: toHandshakeViews([...records, ...offerRecords]) }
     }
 
     case 'handshake.delete': {
@@ -3900,8 +3901,8 @@ export function registerHandshakeRoutes(app: any, getDb: () => any): void {
     try {
       const db = getDb()
       if (!db) return res.status(503).json({ error: 'vault_locked' })
-      const record = getHandshakeRecord(db, req.params.id)
-      res.json({ record: record ?? null, reason: record ? 'OK' : 'HANDSHAKE_NOT_FOUND' })
+      const record = toHandshakeView(getHandshakeRecord(db, req.params.id))
+      res.json({ record, reason: record ? 'OK' : 'HANDSHAKE_NOT_FOUND' })
     } catch (err: any) {
       res.status(500).json({ error: err?.message })
     }
@@ -3913,7 +3914,7 @@ export function registerHandshakeRoutes(app: any, getDb: () => any): void {
       if (!db) return res.status(503).json({ error: 'vault_locked' })
       const state = req.query.state as HandshakeState | undefined
       const relationship_id = req.query.relationship_id as string | undefined
-      const records = listHandshakeRecords(db, { state, relationship_id })
+      const records = toHandshakeViews(listHandshakeRecords(db, { state, relationship_id }))
       res.json({ records })
     } catch (err: any) {
       res.status(500).json({ error: err?.message })

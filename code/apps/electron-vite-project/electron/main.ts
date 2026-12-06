@@ -6127,24 +6127,10 @@ async function runDeviceKeyMigration(
           }
           try {
             const rawStr = String(raw)
-            console.log('[MAIN] ===== RAW WEBSOCKET MESSAGE RECEIVED =====')
-            console.log('[MAIN] Raw message:', rawStr)
-            
-            // ALWAYS send log back to extension - this proves Electron is running new code
-            try {
-              const logMsg = JSON.stringify({ 
-                type: 'ELECTRON_LOG', 
-                message: '[MAIN] ===== RAW WEBSOCKET MESSAGE RECEIVED =====',
-                rawMessage: rawStr.substring(0, 200) // Limit size
-              })
-              socket.send(logMsg)
-              console.log('[MAIN] âœ… ELECTRON_LOG sent for raw message')
-            } catch (logErr) {
-              console.error('[MAIN] âŒ FAILED to send ELECTRON_LOG:', logErr)
-            }
-            
             const msg = JSON.parse(rawStr)
-            console.log('[MAIN] Parsed message:', JSON.stringify(msg, null, 2))
+            // Never log message contents: they can carry capsules, package bodies and (until step 8)
+            // key material. Type and method are enough to trace the flow.
+            console.log('[MAIN] WS message:', String(msg?.type ?? ''), String(msg?.method ?? ''))
             
             // Send parsed message log
             try {
@@ -6829,7 +6815,6 @@ async function runDeviceKeyMigration(
             // Database operations via WebSocket
             if (msg.type === 'DB_TEST_CONNECTION') {
               console.log('[MAIN] ===== DB_TEST_CONNECTION HANDLER STARTED =====')
-              console.log('[MAIN] Full message:', JSON.stringify(msg, null, 2))
               
               // Send log to extension immediately - CRITICAL for debugging
               try {
