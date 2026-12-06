@@ -20,6 +20,7 @@ import {
 import {
   BeapV3Error,
   CHUNK_BYTES,
+  MAX_PLAIN_BYTES,
   buildPBeapV3,
   buildQBeapV3,
   openQBeapV3,
@@ -214,7 +215,7 @@ describe('qBEAP v3', () => {
 
   it('enforces size limits at build time', async () => {
     const p = parties()
-    await expect(build(p, { attachments: [{ class: 'original', mime: 'x/y', bytes: new Uint8Array(10 * 1024 * 1024 + 1) }] })).rejects.toBeInstanceOf(BeapV3Error)
+    await expect(build(p, { attachments: [{ class: 'original', mime: 'x/y', bytes: new Uint8Array(MAX_PLAIN_BYTES + 1) }] })).rejects.toBeInstanceOf(BeapV3Error)
   })
 })
 

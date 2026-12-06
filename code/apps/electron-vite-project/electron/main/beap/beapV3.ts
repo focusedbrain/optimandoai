@@ -70,11 +70,14 @@ export const POAE_V2 = 2
 
 /** Plaintext bytes per AEAD chunk. */
 export const CHUNK_BYTES = 256 * 1024
-/** Total plaintext (payload + artefacts) per package; keeps the JSON wire below the relay cap. */
-export const MAX_PLAIN_BYTES = 10 * 1024 * 1024
+/**
+ * Total plaintext (payload + artefacts) per package. base64url adds a third, so the JSON wire stays
+ * below the validator's 10 MiB message-package limit (ingestion-core MAX_PAYLOAD_BYTES).
+ */
+export const MAX_PLAIN_BYTES = 7 * 1024 * 1024
 export const MAX_ARTEFACTS = 32
-/** Largest wire accepted by the parser (base64url expansion of MAX_PLAIN_BYTES plus headroom). */
-export const MAX_WIRE_BYTES = 15 * 1024 * 1024
+/** Largest wire accepted by the parser (the validator's limit). */
+export const MAX_WIRE_BYTES = 10 * 1024 * 1024
 
 export class BeapV3Error extends Error {
   constructor(
