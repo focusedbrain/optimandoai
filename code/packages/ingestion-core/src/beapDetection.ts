@@ -8,6 +8,7 @@
  *   4. Attachment metadata: .beap extension or BEAP MIME type
  */
 
+import { isBeapV3Package } from './beapV3Wire.js';
 import type { RawInput, BeapDetectionResult, DetectionMethod } from './types.js';
 import { isHandshakeV4Wire } from './handshakeV4.js';
 
@@ -58,7 +59,7 @@ function checkJsonStructure(input: RawInput): BeapDetectionResult | null {
     if (
       parsed != null &&
       typeof parsed === 'object' &&
-      (('schema_version' in parsed && 'capsule_type' in parsed) || isHandshakeV4Wire(parsed))
+      (('schema_version' in parsed && 'capsule_type' in parsed) || isHandshakeV4Wire(parsed) || isBeapV3Package(parsed))
     ) {
       return { detected: true, raw_capsule_json: parsed, detection_method: 'json_structure' };
     }
@@ -142,6 +143,7 @@ export function normalizeCoordinationRelayNativeBeapWire(obj: Record<string, unk
 }
 
 export function isCoordinationRelayNativeBeap(parsed: unknown): boolean {
+  if (isBeapV3Package(parsed)) return true;
   if (isMessagePackageStructure(parsed)) return true;
   if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   const obj = parsed as Record<string, unknown>;

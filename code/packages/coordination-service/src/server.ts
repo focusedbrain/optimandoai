@@ -16,6 +16,9 @@ import {
   createSandboxContextSyncRateLimiter,
   handshakeRoutingView,
   relayHandshakeWireCheck,
+  isBeapV3Package,
+  beapV3HandshakeId,
+  isBeapV3SandboxClone,
 } from '@repo/ingestion-core'
 import type { CoordinationConfig } from './config.js'
 import { createStore } from './store.js'
@@ -728,7 +731,11 @@ function createRequestHandler(
         /** Native BEAP / qBEAP–pBEAP wire — structural + optional string header/metadata normalization (ingestion-core). */
         const isMessagePackage = isCoordinationRelayNativeBeap(parsed)
 
-        if (isMessagePackage) {
+        if (isMessagePackage && isBeapV3Package(parsed)) {
+          // v3: the package's own (signed) handshake id routes it.
+          const v3Id = beapV3HandshakeId(parsed as Record<string, unknown>)
+          if (v3Id) handshakeId = v3Id
+        } else if (isMessagePackage) {
           const header = parsed?.header
           if (header && typeof header === 'object') {
             const rb = (header as Record<string, unknown>)?.receiver_binding
@@ -1051,9 +1058,10 @@ function createRequestHandler(
               ? (metaMaybe as Record<string, unknown>).inbox_response_path
               : undefined
           const isSandboxClone =
-            irp != null &&
-            typeof irp === 'object' &&
-            (irp as Record<string, unknown>).sandbox_clone === true
+            (isBeapV3Package(parsed) && isBeapV3SandboxClone(parsed as Record<string, unknown>)) ||
+            (irp != null &&
+              typeof irp === 'object' &&
+              (irp as Record<string, unknown>).sandbox_clone === true)
           if (isSandboxClone && !hasSandboxEntitlement(identity.tier)) {
             sendError(res, 403, {
               error: 'sandbox_entitlement_required',

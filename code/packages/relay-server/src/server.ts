@@ -25,6 +25,9 @@ import {
   SANDBOX_CONTEXT_SYNC_MAX_BYTES,
   handshakeRoutingView,
   relayHandshakeWireCheck,
+  isBeapV3Package,
+  beapV3HandshakeId,
+  isBeapV3SandboxClone,
 } from '@repo/ingestion-core'
 import type { RelayConfig } from './config.js'
 import {
@@ -109,6 +112,9 @@ const FANOUT_CAPSULE_TYPES = new Set([
 function isNativeBeapCapsule(capsuleJson: string): boolean {
   try {
     const parsed = JSON.parse(capsuleJson) as Record<string, unknown>
+    // BEAP v3 has no capsule_type: a message (qBEAP purpose 'message', pBEAP) is native;
+    // a sandbox clone is device-targeted and fans out.
+    if (isBeapV3Package(parsed)) return !isBeapV3SandboxClone(parsed)
     const ct = parsed?.capsule_type
     if (typeof ct !== 'string') return false
     const normalized = ct.trim()
@@ -170,6 +176,8 @@ function sendError(
 function parseHandshakeId(body: string): string | null {
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>
+    // BEAP v3: the package's own (signed) handshake id; a differing transport id fails validation.
+    if (isBeapV3Package(parsed)) return beapV3HandshakeId(parsed) ?? null
     const id = (handshakeRoutingView(parsed) ?? parsed)?.handshake_id
     return typeof id === 'string' ? id : null
   } catch {

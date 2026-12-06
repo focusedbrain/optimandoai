@@ -203,6 +203,14 @@ export type {
 } from './capabilityToken.js';
 export { ingestInput } from './ingestor.js';
 export { validateCapsule, validateSessionImportArtefact } from './validator.js';
+export {
+  BEAP_V3_TRANSPORT_MEMBERS,
+  beapV3HandshakeId,
+  checkBeapV3Structure,
+  isBeapV3Package,
+  isBeapV3SandboxClone,
+  stripBeapV3TransportMembers,
+} from './beapV3Wire.js';
 export { validateDecryptedBeapContent, CONTENT_VALIDATOR_VERSION } from './contentValidator.js';
 export type { ContentValidationResult } from './contentValidator.js';
 export { routeValidatedCapsule } from './distributionGate.js';

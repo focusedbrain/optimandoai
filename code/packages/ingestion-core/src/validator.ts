@@ -20,6 +20,7 @@ import type {
 import { INGESTION_CONSTANTS } from './types.js';
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from './sealedServiceRpcConstants.js';
 import { isHandshakeV4Wire, parseHandshakeV4Wire } from './handshakeV4.js';
+import { beapV3HandshakeId, checkBeapV3Structure, isBeapV3Package } from './beapV3Wire.js';
 
 /** Handshake capsule types: accepted only as signed v4 wires (runValidationHandshakeV4). */
 const HANDSHAKE_CAPSULE_TYPES = new Set(['accept', 'context_sync', 'initiate', 'refresh', 'revoke']);
@@ -757,6 +758,32 @@ function runValidationMessagePackage(
   return { success: true, validated };
 }
 
+/** BEAP message package v3 (qBEAP / pBEAP): structure only; signature and seal are checked by the receiver. */
+function runValidationBeapV3(candidate: CandidateCapsuleEnvelope, obj: Record<string, unknown>): ValidationResult {
+  const depth = measureJsonDepth(obj);
+  if (depth > INGESTION_CONSTANTS.MAX_JSON_DEPTH) {
+    return fail('STRUCTURAL_INTEGRITY_FAILURE', `JSON depth ${depth} exceeds limit ${INGESTION_CONSTANTS.MAX_JSON_DEPTH}`);
+  }
+  const fieldCount = { n: 0 };
+  if (!countFields(obj, INGESTION_CONSTANTS.MAX_FIELDS, fieldCount)) {
+    return fail('STRUCTURAL_INTEGRITY_FAILURE', `Field count exceeds limit ${INGESTION_CONSTANTS.MAX_FIELDS}`);
+  }
+  const payloadSize = Buffer.byteLength(JSON.stringify(obj));
+  if (payloadSize > INGESTION_CONSTANTS.MAX_PAYLOAD_BYTES) {
+    return fail('PAYLOAD_SIZE_EXCEEDED', `Payload size ${payloadSize} exceeds limit ${INGESTION_CONSTANTS.MAX_PAYLOAD_BYTES}`);
+  }
+  const problem = checkBeapV3Structure(obj);
+  if (problem) return fail('STRUCTURAL_INTEGRITY_FAILURE', `BEAP v3 package: ${problem}`);
+  const validatedPayload = {
+    ...sanitizeObject(obj),
+    handshake_id: beapV3HandshakeId(obj),
+    capsule_type: 'message_package' as const,
+    content_type: 'beap_message_package' as const,
+    schema_version: 3,
+  } as unknown as MessagePackageCapsulePayload;
+  return { success: true, validated: createValidatedCapsule(candidate, validatedPayload) };
+}
+
 function extractHandshakeIdFromMessagePackage(obj: Record<string, unknown>): string | undefined {
   const header = obj.header;
   if (header && typeof header === 'object') {
@@ -786,6 +813,10 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
     Object.prototype.hasOwnProperty.call(obj, 'prototype')
   ) {
     return fail('STRUCTURAL_INTEGRITY_FAILURE', 'Prototype pollution attempt detected');
+  }
+
+  if (isBeapV3Package(obj)) {
+    return runValidationBeapV3(candidate, obj);
   }
 
   if (isMessagePackageShape(obj)) {

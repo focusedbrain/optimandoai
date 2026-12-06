@@ -7,6 +7,7 @@ import WebSocket from 'ws'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
+import { syntheticQBeapV3 } from '../../ingestion-core/test-fixtures/beapV3Wire'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -1947,6 +1948,76 @@ describe('coordination-service', () => {
     }
     return JSON.stringify(base)
   }
+
+  // ─── BEAP v3 (qBEAP) packages: routed by header.handshake_id, gated by header.purpose ──
+
+  async function registerPair(hsId: string, init: string, acc: string, tier = 'pro') {
+    await request(port, 'POST', '/beap/register-handshake', {
+      body: JSON.stringify({ handshake_id: hsId, initiator_user_id: init, acceptor_user_id: acc }),
+      auth: `test-${init}-${tier}`,
+      contentType: 'application/json',
+    })
+  }
+
+  test('CS_V3_01: qBEAP v3 without a top-level handshake_id is routed by its header and forwarded unchanged', async () => {
+    const hsId = 'hs-v3-01'
+    await registerPair(hsId, 'v3init01', 'v3acc01')
+    const ws = await wsConnect(port, 'test-v3acc01-pro')
+    const received: unknown[] = []
+    ws.on('message', (data) => {
+      const msg = JSON.parse(data.toString())
+      if (msg.type === 'capsule') received.push(msg.capsule)
+    })
+    await new Promise((r) => setTimeout(r, 100))
+    const pkg = syntheticQBeapV3(hsId)
+    const r = await request(port, 'POST', '/beap/capsule', {
+      body: JSON.stringify(pkg),
+      auth: 'test-v3init01-pro',
+      contentType: 'application/json',
+    })
+    expect(r.status, r.body).toBe(200)
+    await new Promise((r) => setTimeout(r, 200))
+    expect(received).toHaveLength(1)
+    const got = typeof received[0] === 'string' ? JSON.parse(received[0] as string) : received[0]
+    expect(got).toEqual(pkg)
+    ws.close()
+  })
+
+  test('CS_V3_02: qBEAP v3 with a transport handshake_id for another handshake → refused', async () => {
+    const hsId = 'hs-v3-02'
+    await registerPair(hsId, 'v3init02', 'v3acc02')
+    await registerPair('hs-v3-02-other', 'v3init02', 'v3acc02b')
+    const r = await request(port, 'POST', '/beap/capsule', {
+      body: JSON.stringify({ ...syntheticQBeapV3(hsId), handshake_id: 'hs-v3-02-other' }),
+      auth: 'test-v3init02-pro',
+      contentType: 'application/json',
+    })
+    expect(r.status).toBeGreaterThanOrEqual(400)
+    expect(r.status).toBeLessThan(500)
+  })
+
+  test('CS_V3_03: free-tier qBEAP v3 sandbox clone (header.purpose) → 403 sandbox_entitlement_required', async () => {
+    const hsId = 'hs-v3-03'
+    await registerPair(hsId, 'v3init03', 'v3acc03', 'free')
+    const r = await request(port, 'POST', '/beap/capsule', {
+      body: JSON.stringify(syntheticQBeapV3(hsId, 'sandbox_clone')),
+      auth: 'test-v3init03-free',
+      contentType: 'application/json',
+    })
+    expect(r.status).toBe(403)
+    expect(JSON.parse(r.body).error).toBe('sandbox_entitlement_required')
+  })
+
+  test('CS_V3_04: pro-tier qBEAP v3 sandbox clone → accepted', async () => {
+    const hsId = 'hs-v3-04'
+    await registerPair(hsId, 'v3init04', 'v3acc04')
+    const r = await request(port, 'POST', '/beap/capsule', {
+      body: JSON.stringify(syntheticQBeapV3(hsId, 'sandbox_clone')),
+      auth: 'test-v3init04-pro',
+      contentType: 'application/json',
+    })
+    expect([200, 202]).toContain(r.status)
+  })
 
   test('CS_SBX_01: free-tier sandbox clone → 403 sandbox_entitlement_required, no row stored', async () => {
     if (!relay) return

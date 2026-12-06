@@ -7,6 +7,7 @@ import { initStore, closeStore, getDb, cleanupExpired, registerHandshake, storeC
 import { createServer } from '../src/server.js'
 import { resetRateLimitsForTests } from '../src/rateLimiter.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
+import { syntheticPBeapV3, syntheticQBeapV3 } from '../../ingestion-core/test-fixtures/beapV3Wire'
 
 function validBeapCapsule(handshakeId: string): string {
   // Handshake v4 only at the relay: the flat fields below travel inside a well-formed v4 wire.
@@ -635,6 +636,57 @@ describe('relay-server', () => {
     const d = getDb()
     const row = d.prepare('SELECT host_only FROM relay_capsules WHERE id = ?').get(capsuleId) as { host_only: number } | undefined
     expect(row?.host_only).toBe(1)
+  })
+
+  // ─── BEAP v3 packages ────────────────────────────────────────────────────
+
+  async function ingestV3(hsId: string, tok: string, pkg: unknown) {
+    registerHandshake(hsId, tok)
+    return request(port, 'POST', '/beap/ingest', { body: JSON.stringify(pkg), auth: tok, contentType: 'application/json' })
+  }
+  const hostOnlyOf = (id: string) =>
+    (getDb().prepare('SELECT host_only FROM relay_capsules WHERE id = ?').get(id) as { host_only: number } | undefined)?.host_only
+
+  test('RV3_1: qBEAP v3 message is routed by header.handshake_id and stored host_only with one host', async () => {
+    await request(port, 'POST', '/beap/device-register', {
+      body: JSON.stringify({ device_id: 'dev-host-v3', device_role: 'host' }),
+      auth: config.relay_auth_secret,
+      contentType: 'application/json',
+    })
+    const r = await ingestV3('hs-rv3-1', 'tok-rv3-1', syntheticQBeapV3('hs-rv3-1'))
+    expect(r.status, r.body).toBe(200)
+    const id = JSON.parse(r.body).id as string
+    expect(hostOnlyOf(id)).toBe(1)
+    const row = getDb().prepare('SELECT handshake_id FROM relay_capsules WHERE id = ?').get(id) as { handshake_id: string }
+    expect(row.handshake_id).toBe('hs-rv3-1')
+  })
+
+  test('RV3_2: qBEAP v3 sandbox clone fans out (not host_only)', async () => {
+    await request(port, 'POST', '/beap/device-register', {
+      body: JSON.stringify({ device_id: 'dev-host-v3b', device_role: 'host' }),
+      auth: config.relay_auth_secret,
+      contentType: 'application/json',
+    })
+    const r = await ingestV3('hs-rv3-2', 'tok-rv3-2', syntheticQBeapV3('hs-rv3-2', 'sandbox_clone'))
+    expect(r.status, r.body).toBe(200)
+    expect(hostOnlyOf(JSON.parse(r.body).id)).toBe(0)
+  })
+
+  test('RV3_3: pBEAP v3 with a handshake signer is accepted', async () => {
+    const r = await ingestV3('hs-rv3-3', 'tok-rv3-3', syntheticPBeapV3('hs-rv3-3'))
+    expect(r.status, r.body).toBe(200)
+  })
+
+  test('RV3_4: a transport handshake_id naming another handshake is refused', async () => {
+    registerHandshake('hs-rv3-4b', 'tok-rv3-4b')
+    const r = await ingestV3('hs-rv3-4', 'tok-rv3-4', { ...syntheticQBeapV3('hs-rv3-4'), handshake_id: 'hs-rv3-4b' })
+    expect(r.status).toBe(422)
+    const r2 = await request(port, 'POST', '/beap/ingest', {
+      body: JSON.stringify({ ...syntheticQBeapV3('hs-rv3-4'), handshake_id: 'hs-rv3-4b' }),
+      auth: 'tok-rv3-4b',
+      contentType: 'application/json',
+    })
+    expect(r2.status).toBe(401)
   })
 
   test('RD11_unregistered_device_id_sees_all: unknown device_id in pull → all capsules (legacy)', async () => {
