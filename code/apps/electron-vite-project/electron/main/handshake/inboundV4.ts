@@ -15,6 +15,7 @@
 import { checkAndRecordNonce, WR_CORE_NONCE_SCOPE } from './nonceStore'
 import { canonicalRebuild } from './canonicalRebuild'
 import { verifyWireV4, type PeerKeysV4 } from './coreV4'
+import { checkOfferingPrivacy } from './privacyBlock'
 import { getHandshakePins, type HandshakePins } from './peerKeyPins'
 import { ReasonCode, type HandshakeRecord, type VerifiedCapsuleInput } from './types'
 import type { KemPublicKeysJson, SignerPublicKeysJson } from '@repo/wr-crypto'
@@ -92,6 +93,11 @@ export function verifyInboundV4(
   if (mismatch) return fail(ReasonCode.SIGNATURE_INVALID, 'v4_view', mismatch)
 
   const own = !!pins?.local_sig_kid && v.core.sig_kid === pins.local_sig_kid
+
+  if (type === 'handshake-initiate') {
+    const privacy = checkOfferingPrivacy(v.core as unknown as Record<string, unknown>)
+    if (!privacy.ok) return fail(ReasonCode.PRIVACY_BLOCK_INVALID, 'v4_privacy_block', privacy.reason)
+  }
 
   if (type === 'handshake-accept') {
     const expected = pins?.initiate_core_hash

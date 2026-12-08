@@ -59,6 +59,7 @@ import { validateInternalInitiateCapsuleWire } from './internalPersistence'
 import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 import type { AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
 import { verifyWireV4 } from './coreV4'
+import { checkOfferingPrivacy } from './privacyBlock'
 import {
   createDefaultGovernance,
   createMessageGovernance,
@@ -228,6 +229,9 @@ function stagingVerification(capsule: Record<string, unknown>, capsuleHash: stri
   if (!v.ok) return { ok: false, reason: `v4_${v.reason}` }
   if (v.coreHash !== capsuleHash) return { ok: false, reason: 'v4_core_hash' }
   if (v.core.capsule_type !== 'initiate') return { ok: false, reason: 'v4_not_initiate' }
+  // Privacy block (signed core only; fail closed, no defaults on this side).
+  const privacy = checkOfferingPrivacy(v.core as unknown as Record<string, unknown>)
+  if (!privacy.ok) return { ok: false, reason: `privacy_block:${privacy.field ?? 'privacy'}` }
   return { ok: true }
 }
 
