@@ -36,6 +36,7 @@ import {
   type WrCodeClass,
 } from '@repo/ingestion-core'
 import { INPUT_LIMITS } from './types'
+import { validatePrivacyBlock, type PrivacyBlock } from './privacyBlock'
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 
@@ -520,6 +521,11 @@ export function buildConnectOfferPreview(offer: ConnectOfferRow): ConnectOfferPr
     resolution_mode: offer.resolution_mode ?? '',
     session_bound_expires_at: offer.session_bound_expires_at ?? '',
   }
+  // Privacy block (v4 initiate core only): what the receiver is shown is bound to the consent by
+  // preview_hash. Read from the signed core, never from unsigned capsule fields. The key is added
+  // only when the core carries a block, so preview hashes of offers without one are unchanged.
+  const privacy = previewPrivacyBlock(capsule)
+  if (privacy) preview.privacy = privacy as unknown as Record<string, CanonicalJsonValue>
   const previewHash = sha256Hex(PREVIEW_DOMAIN, canonicalJsonString(preview))
   const boundDefinitionHash = sha256Hex(BOUND_DEF_DOMAIN, canonicalJsonString(boundDefinition))
   return {
@@ -528,6 +534,18 @@ export function buildConnectOfferPreview(offer: ConnectOfferRow): ConnectOfferPr
     bound_definition_hash: boundDefinitionHash,
     contract_state_hash: offer.capsule_hash,
   }
+}
+
+/**
+ * The signed privacy block of a staged offer, re-validated (fail closed: a present but invalid
+ * block throws, so no preview and no consent can be built from it). Null when there is none.
+ */
+function previewPrivacyBlock(capsule: Record<string, any>): PrivacyBlock | null {
+  const core = capsule?.wire_v4?.core
+  if (!core || typeof core !== 'object' || !('privacy' in core)) return null
+  const check = validatePrivacyBlock(core.privacy)
+  if (!check.ok) throw new Error(`connect offer preview: ${check.reason}`)
+  return check.block
 }
 
 export interface InsertConsentInput {
