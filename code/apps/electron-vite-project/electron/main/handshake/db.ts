@@ -13,6 +13,7 @@
 
 import { deleteHandshakeKeys, ensureHybridKeyStoreSchema } from './hybridKeyStore'
 import { ensurePeerKeyPinSchema } from './peerKeyPins'
+import { ensurePrivacyRecordSchema } from './privacyRecord'
 import { parsePolicyToMode, serializePolicyForDb, type AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
 import type {
   HandshakeRecord,
@@ -1753,6 +1754,8 @@ export function migrateHandshakeTables(db: any, options?: { freezeAtVersion?: nu
   ensureHybridKeyStoreSchema(db)
   // Handshake v4 key pins on the handshakes row (same reason).
   ensurePeerKeyPinSchema(db)
+  // Privacy record (notice/terms versions and hashes, write-once) on the handshakes row (same reason).
+  ensurePrivacyRecordSchema(db)
 
   // Phase 5 (H1 hygiene) [IX.19.1]: audit_log is frozen for mutation — INSERT
   // stays open (it remains the operational audit sink) but existing rows are

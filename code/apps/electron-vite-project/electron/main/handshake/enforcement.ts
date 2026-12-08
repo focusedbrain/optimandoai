@@ -54,6 +54,7 @@ import { buildSuccessAuditEntry, buildDenialAuditEntry, type WireFormatMarker } 
 import { admitInboundDelivery } from './ingressAdmission'
 import { verifyInboundV4, type InboundV4Result } from './inboundV4'
 import { pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
+import { recordHandshakePrivacy } from './privacyRecord'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
 import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
@@ -456,6 +457,8 @@ export function processHandshakeCapsule(
           throw new Error('V4_PIN_FAILED: initiate key sets could not be pinned')
         }
         setHandshakeV4Local(db, record.handshake_id, { initiate_core_hash: v4.coreHash })
+        // Privacy values of the verified initiate this side consented to (signed core only).
+        recordHandshakePrivacy(db, record.handshake_id, capsuleObj?.wire_v4?.core?.privacy)
       }
       if (formationMeta) {
         const profileRes = resolveProfile(formationMeta.profile_id, formationMeta.profile_version)
