@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   connectOfferConsentErrorCopy,
   connectOfferPreviewRows,
+  connectOfferPrivacyInfo,
   formatPreviewInstant,
   readConnectOfferPreview,
 } from './connectOfferPreview'
@@ -105,5 +106,50 @@ describe('connectOfferConsentErrorCopy', () => {
     expect(connectOfferConsentErrorCopy('PREVIEW_HASH_REQUIRED')).toMatch(/review it before accepting/)
     expect(connectOfferConsentErrorCopy('OFFER_NOT_CONSENTABLE')).toMatch(/can no longer be accepted/)
     expect(connectOfferConsentErrorCopy('SOMETHING_ELSE')).toBeNull()
+  })
+})
+
+describe('connectOfferPrivacyInfo', () => {
+  const privacy = {
+    controller_name: 'Example Controller Ltd',
+    privacy_contact: 'privacy@example.invalid',
+    purpose: 'contract_performance',
+    legal_basis: 'legal_obligation',
+    storage_period_days: 1,
+    storage_place: 'own_relay',
+    objection_contact: 'objection@example.invalid',
+    notice_text: 'Line one.\nLine two.',
+    notice_version: 'n-1',
+    notice_hash: 'a1'.repeat(32),
+    terms_version: 't-1',
+    terms_hash: 'b2'.repeat(32),
+  }
+
+  it('formats the block from the hashed preview, list values as words', () => {
+    const info = connectOfferPrivacyInfo({ preview: preview({ privacy }), preview_hash: HASH })!
+    expect(info.notice_text).toBe('Line one.\nLine two.')
+    expect(info.rows).toEqual([
+      { label: 'Controller', value: 'Example Controller Ltd' },
+      { label: 'Privacy contact', value: 'privacy@example.invalid' },
+      { label: 'Purpose', value: 'Contract performance' },
+      { label: 'Legal basis', value: 'Legal obligation' },
+      { label: 'Storage period', value: '1 day' },
+      { label: 'Storage place', value: 'Own relay' },
+      { label: 'Objection contact', value: 'objection@example.invalid' },
+      { label: 'Notice version', value: 'n-1' },
+      { label: 'Notice SHA-256', value: 'a1'.repeat(32) },
+      { label: 'Terms version', value: 't-1' },
+      { label: 'Terms SHA-256', value: 'b2'.repeat(32) },
+    ])
+  })
+
+  it('is null for an offer without the block', () => {
+    expect(connectOfferPrivacyInfo({ preview: preview(), preview_hash: HASH })).toBeNull()
+    expect(connectOfferPrivacyInfo({ preview: preview({ privacy: 'text' }), preview_hash: HASH })).toBeNull()
+  })
+
+  it('does not change the agreement rows', () => {
+    const plain = connectOfferPreviewRows({ preview: preview(), preview_hash: HASH })
+    expect(connectOfferPreviewRows({ preview: preview({ privacy }), preview_hash: HASH })).toEqual(plain)
   })
 })

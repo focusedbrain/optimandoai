@@ -91,6 +91,45 @@ export function connectOfferPreviewRows(payload: ConnectOfferPreviewPayload): Co
   return rows
 }
 
+/** Read-only privacy information of an offer, as both accept dialogs show it. */
+export interface ConnectOfferPrivacyInfo {
+  rows: ConnectOfferPreviewRow[]
+  /** Plain text; render as text with line breaks kept, never as markup or links. */
+  notice_text: string
+}
+
+/** `legitimate_interest` → `Legitimate interest` (list values are defined in desktop main only). */
+function listValueLabel(v: string): string {
+  const s = v.replace(/_/g, ' ')
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s
+}
+
+/**
+ * The sender's privacy block from the hashed preview (`preview.privacy`), or null when the offer
+ * carries none. Main validated the block from the signed core before hashing the preview; this
+ * only formats it. Nothing here is fetched, resolved or made clickable.
+ */
+export function connectOfferPrivacyInfo(payload: ConnectOfferPreviewPayload): ConnectOfferPrivacyInfo | null {
+  const raw = payload.preview.privacy
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const b = raw as Record<string, unknown>
+  const days = typeof b.storage_period_days === 'number' ? b.storage_period_days : null
+  const rows: ConnectOfferPreviewRow[] = [
+    { label: 'Controller', value: str(b.controller_name) },
+    { label: 'Privacy contact', value: str(b.privacy_contact) },
+    { label: 'Purpose', value: listValueLabel(str(b.purpose)) },
+    { label: 'Legal basis', value: listValueLabel(str(b.legal_basis)) },
+    { label: 'Storage period', value: days === null ? '' : `${days} ${days === 1 ? 'day' : 'days'}` },
+    { label: 'Storage place', value: listValueLabel(str(b.storage_place)) },
+    { label: 'Objection contact', value: str(b.objection_contact) },
+    { label: 'Notice version', value: str(b.notice_version) },
+    { label: 'Notice SHA-256', value: str(b.notice_hash) },
+    { label: 'Terms version', value: str(b.terms_version) },
+    { label: 'Terms SHA-256', value: str(b.terms_hash) },
+  ]
+  return { rows, notice_text: typeof b.notice_text === 'string' ? b.notice_text : '' }
+}
+
 /** Human copy for the consent refusals the accept can return for a staged offer. */
 export function connectOfferConsentErrorCopy(reason: unknown): string | null {
   if (reason === 'PREVIEW_HASH_MISMATCH') {

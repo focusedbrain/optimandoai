@@ -20,6 +20,7 @@ import { isSameAccountHandshakeEmails } from '@shared/handshake/receiverEmailVal
 import {
   connectOfferConsentErrorCopy,
   connectOfferPreviewRows,
+  connectOfferPrivacyInfo,
   readConnectOfferPreview,
 } from '@shared/handshake/connectOfferPreview'
 import { buildAcceptContextOptions } from '../buildInitiateContextOptions'
@@ -101,6 +102,7 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
 
   const offerPreview = readConnectOfferPreview(handshake.connect_offer_preview)
   const offerPreviewRows = offerPreview ? connectOfferPreviewRows(offerPreview) : []
+  const offerPrivacy = offerPreview ? connectOfferPrivacyInfo(offerPreview) : null
 
   const t = getThemeTokens(theme)
 
@@ -241,6 +243,46 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
                     </React.Fragment>
                   ))}
                 </dl>
+              </section>
+            )}
+
+            {offerPrivacy && (
+              <section aria-label="Privacy information from the sender" data-testid="connect-offer-privacy" style={cardStyle(t)}>
+                <div style={themeLabelStyle(t)}>Privacy information from the sender</div>
+                <div style={{ fontSize: '11px', color: t.textMuted, marginBottom: '6px' }}>Read-only. Provided and signed by the sender.</div>
+                <dl
+                  style={{
+                    margin: 0,
+                    display: 'grid',
+                    gridTemplateColumns: 'max-content 1fr',
+                    columnGap: '12px',
+                    rowGap: '4px',
+                    fontSize: '12px',
+                    lineHeight: 1.45,
+                  }}
+                >
+                  {offerPrivacy.rows.map((row) => (
+                    <React.Fragment key={row.label}>
+                      <dt style={{ color: t.textMuted, fontWeight: 600 }}>{row.label}</dt>
+                      <dd style={{ margin: 0, color: t.cardText, overflowWrap: 'anywhere' }}>{row.value}</dd>
+                    </React.Fragment>
+                  ))}
+                </dl>
+                <div
+                  data-testid="connect-offer-privacy-notice"
+                  style={{
+                    marginTop: '8px',
+                    maxHeight: '140px',
+                    overflowY: 'auto',
+                    whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
+                    fontSize: '12px',
+                    lineHeight: 1.45,
+                    color: t.cardText,
+                  }}
+                >
+                  {offerPrivacy.notice_text}
+                </div>
               </section>
             )}
 

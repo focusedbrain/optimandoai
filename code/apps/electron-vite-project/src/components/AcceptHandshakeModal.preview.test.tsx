@@ -137,3 +137,56 @@ describe('AcceptHandshakeModal — staged Connect offer preview (HC5)', () => {
     expect(acceptHandshake.mock.calls[0][3]).not.toHaveProperty('expected_preview_hash')
   })
 })
+
+const PRIVACY = {
+  controller_name: 'Example Controller Ltd',
+  privacy_contact: 'https://privacy.example.invalid/contact',
+  purpose: 'document_exchange',
+  legal_basis: 'legitimate_interest',
+  storage_period_days: 30,
+  storage_place: 'provider_relay',
+  objection_contact: 'objection@example.invalid',
+  notice_text: 'Notice line one.\nNotice line two.',
+  notice_version: 'n-1.0',
+  notice_hash: 'a1'.repeat(32),
+  terms_version: 't-2.1',
+  terms_hash: 'b2'.repeat(32),
+}
+
+describe('AcceptHandshakeModal — privacy information of the offer (read-only)', () => {
+  it('shows the block from the same preview data, as plain text, without a new consent step', async () => {
+    acceptHandshake.mockResolvedValue({ success: true })
+    await render(record({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: { ...PREVIEW, privacy: PRIVACY }, preview_hash: HASH } }))
+
+    const section = container.querySelector('[data-testid="connect-offer-privacy"]')
+    expect(section?.textContent).toContain('Privacy information from the sender')
+    expect(section?.textContent).toContain('Example Controller Ltd')
+    expect(section?.textContent).toContain('Legitimate interest')
+    expect(section?.textContent).toContain('30 days')
+    expect(section?.textContent).toContain('t-2.1')
+    expect(container.querySelector('[data-testid="connect-offer-privacy-notice"]')?.textContent).toBe('Notice line one.\nNotice line two.')
+    // Display text only: no link, nothing clickable, no input inside the block.
+    expect(section?.textContent).toContain('https://privacy.example.invalid/contact')
+    expect(section?.querySelectorAll('a, [href], input, button, iframe, img').length).toBe(0)
+
+    // Accepting means the same: same button, same hash, no extra step.
+    await act(async () => acceptButton().click())
+    await flush()
+    expect(acceptHandshake).toHaveBeenCalledTimes(1)
+    expect(acceptHandshake.mock.calls[0][3]).toMatchObject({ expected_preview_hash: HASH })
+  })
+
+  it('adds no checkbox to the dialog', async () => {
+    await render(record({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: PREVIEW, preview_hash: HASH } }))
+    const without = container.querySelectorAll('input[type="checkbox"]').length
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render(record({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: { ...PREVIEW, privacy: PRIVACY }, preview_hash: HASH } }))
+    expect(container.querySelectorAll('input[type="checkbox"]').length).toBe(without)
+  })
+
+  it('an offer without the block shows none', async () => {
+    await render(record({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: PREVIEW, preview_hash: HASH } }))
+    expect(container.querySelector('[data-testid="connect-offer-privacy"]')).toBeNull()
+  })
+})

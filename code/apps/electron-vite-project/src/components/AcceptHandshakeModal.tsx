@@ -20,6 +20,7 @@ import { validateReceiverEmail, isSameAccountHandshakeEmails } from '@shared/han
 import {
   connectOfferConsentErrorCopy,
   connectOfferPreviewRows,
+  connectOfferPrivacyInfo,
   readConnectOfferPreview,
 } from '@shared/handshake/connectOfferPreview'
 
@@ -92,6 +93,7 @@ export default function AcceptHandshakeModal({
 
   const offerPreview = readConnectOfferPreview(record.connect_offer_preview)
   const offerPreviewRows = offerPreview ? connectOfferPreviewRows(offerPreview) : []
+  const offerPrivacy = offerPreview ? connectOfferPrivacyInfo(offerPreview) : null
 
   // LAYER 4 — Receiver email guard (defense in depth)
   const receiverCheck = validateReceiverEmail(record.receiver_email, currentUserEmail)
@@ -353,6 +355,57 @@ export default function AcceptHandshakeModal({
                 </Fragment>
               ))}
             </dl>
+          </section>
+        )}
+
+        {offerPrivacy && (
+          <section
+            aria-label="Privacy information from the sender"
+            data-testid="connect-offer-privacy"
+            style={{
+              margin: '12px 16px',
+              padding: '10px 14px',
+              background: '#f8fafc',
+              color: '#0f172a',
+              border: `1px solid ${borderColor}`,
+              borderRadius: '10px',
+            }}
+          >
+            <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: '2px' }}>Privacy information from the sender</div>
+            <div style={{ fontSize: '11px', color: '#475569', marginBottom: '6px' }}>Read-only. Provided and signed by the sender.</div>
+            <dl
+              style={{
+                margin: 0,
+                display: 'grid',
+                gridTemplateColumns: 'max-content 1fr',
+                columnGap: '12px',
+                rowGap: '4px',
+                fontSize: '12px',
+                lineHeight: 1.45,
+              }}
+            >
+              {offerPrivacy.rows.map((row) => (
+                <Fragment key={row.label}>
+                  <dt style={{ color: '#475569', fontWeight: 600 }}>{row.label}</dt>
+                  <dd style={{ margin: 0, color: '#0f172a', overflowWrap: 'anywhere' }}>{row.value}</dd>
+                </Fragment>
+              ))}
+            </dl>
+            <div
+              data-testid="connect-offer-privacy-notice"
+              style={{
+                marginTop: '8px',
+                maxHeight: '140px',
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                fontSize: '12px',
+                lineHeight: 1.45,
+                color: '#0f172a',
+              }}
+            >
+              {offerPrivacy.notice_text}
+            </div>
           </section>
         )}
 
