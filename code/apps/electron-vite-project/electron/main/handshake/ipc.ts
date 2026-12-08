@@ -34,7 +34,11 @@ import {
   buildAcceptCapsule,
   buildRefreshCapsule,
   buildRevokeCapsule,
+  PrivacyBlockError,
+  type InitiateBuildResult,
 } from './capsuleBuilder'
+import { privacyBlockForOffering } from '../config/privacyOffering'
+import { PRIVACY_REQUIRED_PLANS } from './privacyBlock'
 import { submitCapsuleViaRpc, deserializeCapsuleToRawInput } from './capsuleTransport'
 import {
   formInitiatorRelationship,
@@ -1252,25 +1256,44 @@ export async function handleHandshakeRPC(
         }
       }
 
-      const { capsule, localBlocks } = buildInitiateCapsuleWithContent(session, {
-        receiverUserId,
-        receiverEmail,
-        handshake_id: handshakeId,
-        ...(allBlocks.length > 0 ? { context_blocks: allBlocks } : {}),
-        ...(p2pEndpoint ? { p2p_endpoint: p2pEndpoint } : {}),
-        ...(p2pAuthToken ? { p2p_auth_token: p2pAuthToken } : {}),
-        ...(initSamePrincipal &&
-        initDeviceRole &&
-        initDeviceName?.trim() &&
-        initReceiverPairingCode
-          ? {
-              initiatorDeviceRole: initDeviceRole,
-              initiatorComputerName: initDeviceName.trim(),
-              internalReceiverPairingCode: initReceiverPairingCode,
-              ...(resolvedReceiverDeviceId ? { internalReceiverDeviceId: resolvedReceiverDeviceId } : {}),
-            }
-          : {}),
-      })
+      // Privacy block of the offering: required for the publisher plan, refused at creation when
+      // missing or invalid (PrivacyBlockError from the builder).
+      let initBuilt: InitiateBuildResult
+      try {
+        const initPrivacy = privacyBlockForOffering(session.plan, p2pConfig, PRIVACY_REQUIRED_PLANS)
+        initBuilt = buildInitiateCapsuleWithContent(session, {
+          receiverUserId,
+          receiverEmail,
+          handshake_id: handshakeId,
+          ...(initPrivacy ? { privacy: initPrivacy } : {}),
+          ...(allBlocks.length > 0 ? { context_blocks: allBlocks } : {}),
+          ...(p2pEndpoint ? { p2p_endpoint: p2pEndpoint } : {}),
+          ...(p2pAuthToken ? { p2p_auth_token: p2pAuthToken } : {}),
+          ...(initSamePrincipal &&
+          initDeviceRole &&
+          initDeviceName?.trim() &&
+          initReceiverPairingCode
+            ? {
+                initiatorDeviceRole: initDeviceRole,
+                initiatorComputerName: initDeviceName.trim(),
+                internalReceiverPairingCode: initReceiverPairingCode,
+                ...(resolvedReceiverDeviceId ? { internalReceiverDeviceId: resolvedReceiverDeviceId } : {}),
+              }
+            : {}),
+          })
+      } catch (err) {
+        if (!(err instanceof PrivacyBlockError)) throw err
+        return {
+          type: 'handshake-initiate-result',
+          success: false,
+          error: `The offering's privacy information is incomplete or invalid: ${err.reason}`,
+          code: err.code,
+          handshake_id: handshakeId,
+          email_sent: false,
+          local_result: { success: false, error: err.code },
+        }
+      }
+      const { capsule, localBlocks } = initBuilt
 
       // Handshake v4: sign the core now. Only the signed wire leaves this device; the local
       // record is formed from the signed view (capsule_hash = core hash).
@@ -1541,24 +1564,41 @@ export async function handleHandshakeRPC(
       const dlP2PEndpoint = dlP2PEndpointParam ?? getEffectiveRelayEndpoint(dlP2PConfig, dlLocalEndpoint) ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const dlP2PAuthToken = dlP2PEndpoint ? randomUUID() : null
 
-      const { capsule, localBlocks } = buildInitiateCapsuleWithContent(session, {
-        receiverUserId: dlReceiverUserId,
-        receiverEmail: dlReceiverEmail,
-        handshake_id: dlHandshakeId,
-        ...(dlAllBlocks.length > 0 ? { context_blocks: dlAllBlocks } : {}),
-        ...(dlP2PEndpoint ? { p2p_endpoint: dlP2PEndpoint } : {}),
-        ...(dlP2PAuthToken ? { p2p_auth_token: dlP2PAuthToken } : {}),
-        ...(dlSamePrincipal &&
-        dlDeviceRole &&
-        dlDeviceName?.trim() &&
-        dlReceiverPairingCode
-          ? {
-              initiatorDeviceRole: dlDeviceRole,
-              initiatorComputerName: dlDeviceName.trim(),
-              internalReceiverPairingCode: dlReceiverPairingCode,
-            }
-          : {}),
-      })
+      let dlBuilt: InitiateBuildResult
+      try {
+        const dlPrivacy = privacyBlockForOffering(session.plan, dlP2PConfig, PRIVACY_REQUIRED_PLANS)
+        dlBuilt = buildInitiateCapsuleWithContent(session, {
+          receiverUserId: dlReceiverUserId,
+          receiverEmail: dlReceiverEmail,
+          handshake_id: dlHandshakeId,
+          ...(dlPrivacy ? { privacy: dlPrivacy } : {}),
+          ...(dlAllBlocks.length > 0 ? { context_blocks: dlAllBlocks } : {}),
+          ...(dlP2PEndpoint ? { p2p_endpoint: dlP2PEndpoint } : {}),
+          ...(dlP2PAuthToken ? { p2p_auth_token: dlP2PAuthToken } : {}),
+          ...(dlSamePrincipal &&
+          dlDeviceRole &&
+          dlDeviceName?.trim() &&
+          dlReceiverPairingCode
+            ? {
+                initiatorDeviceRole: dlDeviceRole,
+                initiatorComputerName: dlDeviceName.trim(),
+                internalReceiverPairingCode: dlReceiverPairingCode,
+              }
+            : {}),
+          })
+      } catch (err) {
+        if (!(err instanceof PrivacyBlockError)) throw err
+        return {
+          type: 'handshake-build-result',
+          success: false,
+          error: `The offering's privacy information is incomplete or invalid: ${err.reason}`,
+          code: err.code,
+          handshake_id: dlHandshakeId,
+          capsule_json: null,
+          suggested_filename: null,
+        }
+      }
+      const { capsule, localBlocks } = dlBuilt
 
       const dlCanonicalBlockPolicyMap = new Map<string, { ai_processing_mode?: 'none' | 'local_only' | 'internal_and_cloud' } | { cloud_ai?: boolean; internal_ai?: boolean }>()
       for (let i = 0; i < dlAllBlocks.length && i < localBlocks.length; i++) {

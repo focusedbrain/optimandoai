@@ -38,6 +38,7 @@ import { deriveRelationshipId } from './relationshipId'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { INTERNAL_ENDPOINT_ERROR_CODES } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
 import type { SealedServiceRpcEnvelope } from '../serviceRpc/sealedServiceRpc'
+import { checkOfferingPrivacy, type PrivacyBlock } from './privacyBlock'
 
 // ── Wire format types ──
 
@@ -244,6 +245,11 @@ export interface HandshakeCapsuleWire {
    * `receiver_device_id` instead.
    */
   readonly receiver_pairing_code?: string;
+  /**
+   * Initiate only: privacy and terms information of the offering (privacyBlock.ts). Part of the
+   * signed core; required when tierSignals.plan is "publisher", validated whenever present.
+   */
+  readonly privacy?: PrivacyBlock;
 }
 
 // ── Options types ──
@@ -289,6 +295,20 @@ export interface InitiateOptions {
    * still travels out-of-band (email/file) exactly as before.
    */
   internalReceiverDeviceId?: string;
+  /**
+   * Privacy block of the offering (built by config/privacyOffering.ts). Required when the
+   * sender's plan is "publisher"; validated whenever present. Creation is refused otherwise.
+   */
+  privacy?: PrivacyBlock | null;
+}
+
+/** Creation refused: the offering's privacy block is missing or invalid for the sender's plan. */
+export class PrivacyBlockError extends Error {
+  readonly code = 'PRIVACY_BLOCK_INVALID'
+  constructor(readonly reason: string, readonly field?: string) {
+    super(`PRIVACY_BLOCK_INVALID: ${reason}`)
+    this.name = 'PrivacyBlockError'
+  }
 }
 
 /** Result of buildInitiateCapsuleWithContent: the capsule (no content) and the blocks for local storage. */
@@ -516,7 +536,10 @@ function buildInitiateCapsuleCore(
     ...(opts.p2p_endpoint ? { p2p_endpoint: opts.p2p_endpoint } : {}),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
     ...internalWire,
+    ...(opts.privacy ? { privacy: opts.privacy } : {}),
   }
+  const privacyCheck = checkOfferingPrivacy(capsule as unknown as Record<string, unknown>)
+  if (!privacyCheck.ok) throw new PrivacyBlockError(privacyCheck.reason, privacyCheck.field)
   return { capsule }
 }
 
