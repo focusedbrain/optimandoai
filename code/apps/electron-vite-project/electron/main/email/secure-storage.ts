@@ -2,7 +2,9 @@
  * Secure Storage for Email OAuth Tokens
  *
  * Uses Electron's safeStorage API (Windows DPAPI, macOS Keychain, etc.).
- * **Persists secrets only when encryption is available** — no silent plaintext fallback.
+ * Fails closed in both directions: secrets are written only in protected form, and a stored value
+ * is used only if it decrypts. There is no plain fallback for writes, for reads without protected
+ * storage, for values that fail to decrypt, or for values stored unprotected by earlier builds.
  *
  * Enable verbose probes: `DEBUG_EMAIL_SECURE_STORAGE=1`
  */
@@ -19,9 +21,12 @@ export function secureStorageDebug(tag: string, data?: Record<string, unknown>):
 }
 
 /** Thrown when secrets cannot be encrypted for disk persistence — callers must fail closed. */
+export const SECURE_STORAGE_UNAVAILABLE_MESSAGE =
+  "E-mail credentials need the operating system's protected storage, which is not available."
+
 export class SecureStorageUnavailableError extends Error {
   readonly code = 'SECURE_STORAGE_UNAVAILABLE' as const
-  constructor(message = 'OS secure storage (e.g. Windows DPAPI) is not available. Email secrets cannot be saved safely.') {
+  constructor(message = SECURE_STORAGE_UNAVAILABLE_MESSAGE) {
     super(message)
     this.name = 'SecureStorageUnavailableError'
   }
@@ -41,6 +46,18 @@ export function isSecureStorageAvailable(): boolean {
       error: err instanceof Error ? err.message : String(err),
     })
     return false
+  }
+}
+
+export const PLAIN_CREDENTIAL_MESSAGE =
+  'This e-mail credential was stored without protection by an earlier build, so please connect the account again.'
+
+/** Thrown for a stored credential that is unprotected or does not decrypt — never used as-is. */
+export class StoredCredentialUnusableError extends Error {
+  readonly code = 'STORED_CREDENTIAL_UNUSABLE' as const
+  constructor(message = PLAIN_CREDENTIAL_MESSAGE) {
+    super(message)
+    this.name = 'StoredCredentialUnusableError'
   }
 }
 
@@ -81,40 +98,23 @@ export function encryptValue(plaintext: string | undefined | null): string {
 }
 
 /**
- * Check if a string looks like unencrypted token data
- */
-function isUnencryptedToken(value: string): boolean {
-  if (value.startsWith('ey')) return true
-  if (value.startsWith('M.') || value.startsWith('0.')) return true
-  if (value.startsWith('1//') || value.startsWith('ya29.')) return true
-  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value)) return true
-  if (/^[A-Za-z0-9_-]{20,}$/.test(value)) return true
-  return false
-}
-
-/**
- * Decrypt a base64-encoded encrypted value. For **loads** only: supports legacy plaintext when marked `_encrypted: false`.
+ * Decrypt a stored credential. **Throws** {@link SecureStorageUnavailableError} without protected
+ * storage and {@link StoredCredentialUnusableError} if the value does not decrypt (including a value
+ * stored unprotected by an earlier build). An empty value stays empty.
  */
 export function decryptValue(encrypted: string | undefined | null): string {
   if (encrypted == null || encrypted === '') {
     return ''
   }
   if (!isSecureStorageAvailable()) {
-    secureStorageDebug('decryptValue passthrough', { reason: 'no_encryption_available_assume_legacy_plain' })
-    return encrypted
+    secureStorageDebug('decryptValue refused', { reason: 'isEncryptionAvailable_false' })
+    throw new SecureStorageUnavailableError()
   }
-
-  if (isUnencryptedToken(encrypted)) {
-    console.log('[SecureStorage] Found unencrypted legacy token, returning as-is')
-    return encrypted
-  }
-
   try {
-    const buffer = Buffer.from(encrypted, 'base64')
-    return safeStorage.decryptString(buffer)
-  } catch (err) {
-    console.log('[SecureStorage] Decryption failed, treating as legacy unencrypted data')
-    return encrypted
+    return safeStorage.decryptString(Buffer.from(encrypted, 'base64'))
+  } catch {
+    secureStorageDebug('decryptValue refused', { reason: 'decrypt_failed' })
+    throw new StoredCredentialUnusableError()
   }
 }
 
@@ -170,16 +170,8 @@ export function decryptOAuthTokens(stored: {
   }
 
   if (stored._encrypted === false) {
-    console.log('[SecureStorage] Tokens marked as unencrypted, returning as-is')
-    return {
-      accessToken: stored.accessToken,
-      refreshToken: stored.refreshToken,
-      expiresAt: stored.expiresAt,
-      scope: stored.scope,
-      oauthClientId: stored.oauthClientId,
-      gmailRefreshUsesSecret: stored.gmailRefreshUsesSecret,
-      gmailOAuthClientSecret: stored.gmailOAuthClientSecret,
-    }
+    // Tokens stored unprotected by an earlier build are refused, never used as-is.
+    throw new StoredCredentialUnusableError()
   }
 
   console.log('[SecureStorage] Decrypting tokens, _encrypted:', stored._encrypted)

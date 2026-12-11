@@ -73,49 +73,8 @@ const OUTLOOK_SCOPES = [
   'https://graph.microsoft.com/Mail.Send'
 ]
 
-/**
- * OAuth2 config storage path for Outlook
- */
-function getOutlookOAuthConfigPath(): string {
-  return path.join(app.getPath('userData'), 'outlook-oauth-config.json')
-}
-
-/**
- * Load OAuth client credentials for Outlook
- */
-export function loadOutlookOAuthConfig(): { clientId: string; clientSecret?: string; tenantId?: string } | null {
-  try {
-    const configPath = getOutlookOAuthConfigPath()
-    console.log('[Outlook] Loading OAuth config from:', configPath)
-    if (fs.existsSync(configPath)) {
-      const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
-      console.log('[Outlook] Loaded config, clientId:', config.clientId?.substring(0, 8) + '...')
-      console.log('[Outlook] TenantId:', config.tenantId || 'common')
-      return config
-    }
-    console.log('[Outlook] Config file does not exist')
-  } catch (err) {
-    console.error('[Outlook] Error loading OAuth config:', err)
-  }
-  return null
-}
-
-/**
- * Save OAuth client credentials for Outlook
- * @param tenantId - Optional tenant ID. Use 'common' for multi-tenant, 'organizations' for any org, or specific tenant ID
- */
-export function saveOutlookOAuthConfig(clientId: string, clientSecret?: string, tenantId?: string): void {
-  try {
-    const configPath = getOutlookOAuthConfigPath()
-    console.log('[Outlook] Saving OAuth config to:', configPath)
-    console.log('[Outlook] ClientId:', clientId?.substring(0, 8) + '...')
-    console.log('[Outlook] TenantId:', tenantId || 'common (default)')
-    fs.writeFileSync(configPath, JSON.stringify({ clientId, clientSecret, tenantId: tenantId || 'organizations' }), 'utf-8')
-    console.log('[Outlook] OAuth config saved successfully')
-  } catch (err) {
-    console.error('[Outlook] Error saving OAuth config:', err)
-  }
-}
+// OAuth client credentials are stored only through ../credentials.ts (vault or the OS-protected
+// backup file). The plain `outlook-oauth-config.json` of older builds is neither written nor read.
 
 export class OutlookProvider extends BaseEmailProvider {
   readonly providerType = 'microsoft365' as const

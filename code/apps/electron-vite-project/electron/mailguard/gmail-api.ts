@@ -12,6 +12,7 @@ import * as http from 'http'
 import * as url from 'url'
 import * as fs from 'fs'
 import * as path from 'path'
+import { encryptValue, decryptValue } from '../main/email/secure-storage'
 
 // OAuth2 Configuration
 // Users need to create their own Google Cloud project and OAuth credentials
@@ -578,21 +579,19 @@ function getCredentialsPath(): string {
 }
 
 /**
- * Save credentials to disk
+ * Save credentials to disk, wrapped by the OS protected storage (`{ "_e": "<ciphertext>" }`).
+ * **Throws** when the protected storage is unavailable — nothing is written in plain form.
  */
 export function saveCredentialsToDisk(): void {
-  try {
-    const filePath = getCredentialsPath()
-    const data = exportCredentials()
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8')
-    console.log('[GmailAPI] Credentials saved to disk')
-  } catch (err) {
-    console.error('[GmailAPI] Error saving credentials:', err)
-  }
+  const filePath = getCredentialsPath()
+  const payload = JSON.stringify({ _e: encryptValue(JSON.stringify(exportCredentials())) })
+  fs.writeFileSync(filePath, payload, 'utf-8')
+  console.log('[GmailAPI] Credentials saved to disk (protected)')
 }
 
 /**
- * Load credentials from disk
+ * Load credentials from disk. A file without `_e` (plain JSON from an older build) is refused and
+ * left untouched; a file that does not decrypt is refused.
  */
 export function loadCredentialsFromDisk(): boolean {
   try {
@@ -600,12 +599,17 @@ export function loadCredentialsFromDisk(): boolean {
     if (!fs.existsSync(filePath)) {
       return false
     }
-    const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'))
+    const outer = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Record<string, unknown>
+    if (typeof outer._e !== 'string') {
+      console.warn('[GmailAPI] Stored credentials are not protected — refused; connect Gmail again.')
+      return false
+    }
+    const data = JSON.parse(decryptValue(outer._e))
     importCredentials(data)
     console.log('[GmailAPI] Credentials loaded from disk')
     return true
   } catch (err) {
-    console.error('[GmailAPI] Error loading credentials:', err)
+    console.error('[GmailAPI] Error loading credentials:', err instanceof Error ? err.message : String(err))
     return false
   }
 }

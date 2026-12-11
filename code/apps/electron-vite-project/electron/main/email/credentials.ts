@@ -5,7 +5,9 @@
  *   1. WR Vault (AES-GCM, unlocked by user PIN/password), when requested and vault unlocked
  *   2. safeStorage-encrypted backup file (DPAPI / Keychain / libsecret) — **required** for saves; no plaintext fallback
  *
- * Legacy reads may still load Tier-3 plain JSON (`email-oauth-config.json`, etc.) from older builds; new saves do not write those when Encrypted backup suffices.
+ * Plain JSON files from older builds (`email-oauth-config.json`, `outlook-oauth-config.json`,
+ * `zoho-oauth-config.json`, or a backup file without `_e`) are neither written nor read: they are
+ * left on disk untouched and the user enters the credentials again (fail closed).
  *
  * Honest source tracking: the UI must never claim "from vault" when
  * credentials came from file.
@@ -24,9 +26,7 @@ import {
   isSecureStorageAvailable,
   SecureStorageUnavailableError,
 } from './secure-storage'
-import { loadOAuthConfig, saveOAuthConfig } from './providers/gmail'
 import { isBuiltinGmailOAuthConfigured } from './googleOAuthBuiltin'
-import { loadOutlookOAuthConfig, saveOutlookOAuthConfig } from './providers/outlook'
 
 function credLog(...args: unknown[]): void {
   console.log('[Credentials]', ...args)
@@ -106,8 +106,8 @@ function writeBackupFile(provider: 'gmail' | 'outlook' | 'zoho', creds: EmailCre
 }
 
 /**
- * Read and decrypt the OS-encrypted backup file.
- * Handles both encrypted (`{ _e: "..." }`) and legacy plain JSON.
+ * Read and decrypt the OS-encrypted backup file. A backup without `_e` (plain JSON from an older
+ * build) is refused and left untouched.
  */
 function readBackupFile(
   provider: 'gmail' | 'outlook' | 'zoho',
@@ -118,69 +118,17 @@ function readBackupFile(
     const raw = fs.readFileSync(p, 'utf-8')
     const outer = JSON.parse(raw) as Record<string, unknown>
     let inner: Record<string, unknown>
-    if (typeof outer._e === 'string') {
-      inner = JSON.parse(decryptValue(outer._e)) as Record<string, unknown>
-    } else {
-      inner = outer
+    if (typeof outer._e !== 'string') {
+      credLog(`readBackupFile(${provider}): backup stored without protection — refused`)
+      return null
     }
+    inner = JSON.parse(decryptValue(outer._e)) as Record<string, unknown>
     if (!inner?.clientId) return null
     return inner as unknown as GmailCreds | OutlookCreds | ZohoCreds
   } catch (err) {
     credLog(`readBackupFile(${provider}) error:`, err)
     return null
   }
-}
-
-// ── Zoho plain-file helpers (no circular import with providers/zoho.ts) ──────
-
-export function loadZohoOAuthConfig(): ZohoCreds | null {
-  try {
-    const p = getZohoConfigPath()
-    if (fs.existsSync(p)) {
-      const j = JSON.parse(fs.readFileSync(p, 'utf-8'))
-      if (j?.clientId && j?.clientSecret) {
-        return {
-          clientId: String(j.clientId),
-          clientSecret: String(j.clientSecret),
-          datacenter: j.datacenter === 'eu' ? 'eu' : 'com',
-        }
-      }
-    }
-  } catch (err) {
-    credLog('loadZohoOAuthConfig error:', err)
-  }
-  return null
-}
-
-export function saveZohoOAuthConfig(
-  clientId: string,
-  clientSecret: string,
-  datacenter: 'com' | 'eu' = 'com',
-): void {
-  try {
-    fs.writeFileSync(
-      getZohoConfigPath(),
-      JSON.stringify({ clientId, clientSecret, datacenter }, null, 2),
-      'utf-8',
-    )
-  } catch (err) {
-    credLog('saveZohoOAuthConfig error:', err)
-  }
-}
-
-/** Load credentials from plain file only (legacy path; backup file preferred). */
-export function loadFromFile(
-  provider: 'gmail' | 'outlook' | 'zoho',
-): GmailCreds | OutlookCreds | ZohoCreds | null {
-  if (provider === 'gmail') {
-    const c = loadOAuthConfig()
-    return c ? { clientId: c.clientId, clientSecret: c.clientSecret || undefined } : null
-  }
-  if (provider === 'zoho') {
-    return loadZohoOAuthConfig()
-  }
-  const c = loadOutlookOAuthConfig()
-  return c ? { clientId: c.clientId, clientSecret: c.clientSecret, tenantId: c.tenantId } : null
 }
 
 const DEFAULT_TIER = 'free' as const // automation_secret is free-tier accessible
@@ -350,10 +298,9 @@ export async function checkExistingCredentials(
       const hasSecret = !!(vaultCreds as any).clientSecret
       result = { source: 'vault', credentials: vaultCreds, clientId, hasSecret }
     } else {
-      // Vault is unlocked but no vault entry — check backup file then legacy file.
+      // Vault is unlocked but no vault entry — check the encrypted backup file.
       // Migrate to vault if found, but KEEP the backup file as fallback.
-      const backupCreds = readBackupFile(provider)
-      const fileCreds = backupCreds ?? loadFromFile(provider)
+      const fileCreds = readBackupFile(provider)
       if (fileCreds) {
         writeBackupFile(provider, fileCreds)
         const vaultSaveOk = await saveToVault(provider, fileCreds)
@@ -366,7 +313,7 @@ export async function checkExistingCredentials(
       }
     }
   } else {
-    // Vault locked — check encrypted backup first, then legacy plain file
+    // Vault locked — only the encrypted backup file counts.
     const backupCreds = readBackupFile(provider)
     if (backupCreds) {
       const clientId = 'clientId' in backupCreds ? backupCreds.clientId : ''
@@ -374,15 +321,7 @@ export async function checkExistingCredentials(
       result = { source: 'backup-file', credentials: backupCreds, clientId, hasSecret }
       credLog(`checkExistingCredentials(${provider}): vault locked, using encrypted backup file`)
     } else {
-      const fileCreds = loadFromFile(provider)
-      if (fileCreds) {
-        const clientId = 'clientId' in fileCreds ? fileCreds.clientId : ''
-        const hasSecret = !!(fileCreds as any).clientSecret
-        result = { source: 'temporary', credentials: fileCreds, clientId, hasSecret }
-        credLog(`checkExistingCredentials(${provider}): vault locked, using plain file (unlock vault to secure)`)
-      } else {
-        result = { source: 'none', credentials: null, hasSecret: false }
-      }
+      result = { source: 'none', credentials: null, hasSecret: false }
     }
   }
 
@@ -393,10 +332,10 @@ export async function checkExistingCredentials(
 }
 
 /**
- * Get credentials for OAuth flow — vault first (if unlocked), then encrypted
- * backup file, then legacy plain file.
+ * Get credentials for OAuth flow — vault first (if unlocked), then the encrypted
+ * backup file. Plain files from older builds are not read.
  *
- * This three-tier lookup ensures token-refresh always succeeds even when the
+ * This two-tier lookup ensures token-refresh always succeeds even when the
  * vault is locked (session expiry, user logout, etc.) — preventing connection drops.
  */
 export async function getCredentialsForOAuth(
@@ -413,12 +352,7 @@ export async function getCredentialsForOAuth(
     credLog(`getCredentialsForOAuth(${provider}): vault unavailable, using encrypted backup`)
     return backupCreds
   }
-  // Tier 3: legacy plain JSON file (fallback for accounts set up before this fix)
-  const fileCreds = loadFromFile(provider)
-  if (fileCreds) {
-    credLog(`getCredentialsForOAuth(${provider}): using plain file (upgrade: re-save credentials to secure storage)`)
-  }
-  return fileCreds
+  return null
 }
 
 /**
@@ -427,7 +361,6 @@ export async function getCredentialsForOAuth(
  * Always writes:
  *   • vault item (if vault unlocked and storeInVault=true)
  *   • safeStorage-encrypted backup file (always — ensures fallback is never missing)
- *   • legacy plain file (only when storeInVault=false OR vault is locked, as last resort)
  *
  * The backup file is NEVER deleted by this function. Credentials will be
  * available via getCredentialsForOAuth() even after vault is locked.

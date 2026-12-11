@@ -147,41 +147,8 @@ function sha256base64url(input: string): string {
  * sandbox read-only.
  */
 
-/**
- * OAuth2 config storage path
- */
-function getOAuthConfigPath(): string {
-  return path.join(app.getPath('userData'), 'email-oauth-config.json')
-}
-
-/**
- * Load OAuth client credentials
- */
-export function loadOAuthConfig(): { clientId: string; clientSecret?: string } | null {
-  try {
-    const configPath = getOAuthConfigPath()
-    if (fs.existsSync(configPath)) {
-      return JSON.parse(fs.readFileSync(configPath, 'utf-8'))
-    }
-  } catch (err) {
-    console.error('[Gmail] Error loading OAuth config:', err)
-  }
-  return null
-}
-
-/**
- * Save OAuth client credentials (secret optional for PKCE-only developer entries).
- */
-export function saveOAuthConfig(clientId: string, clientSecret?: string): void {
-  try {
-    const configPath = getOAuthConfigPath()
-    const payload: { clientId: string; clientSecret?: string } = { clientId }
-    if (clientSecret) payload.clientSecret = clientSecret
-    fs.writeFileSync(configPath, JSON.stringify(payload), 'utf-8')
-  } catch (err) {
-    console.error('[Gmail] Error saving OAuth config:', err)
-  }
-}
+// OAuth client credentials are stored only through ../credentials.ts (vault or the OS-protected
+// backup file). The plain `email-oauth-config.json` of older builds is neither written nor read.
 
 export class GmailProvider extends BaseEmailProvider {
   readonly providerType = 'gmail' as const

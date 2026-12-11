@@ -37,17 +37,16 @@ import {
 } from './types'
 import { isLikelyEmailAuthError } from './emailAuthErrors'
 import { IEmailProvider, RawEmailMessage } from './providers/base'
-import { GmailProvider, gmailProvider, saveOAuthConfig } from './providers/gmail'
+import { GmailProvider, gmailProvider } from './providers/gmail'
 import {
   resolveGmailOAuthForConnect,
   defaultGmailOAuthCredentialSource,
   type GmailOAuthCredentialSource,
 } from './gmailOAuthResolve'
 import { logOAuthDiagnostic } from './googleOAuthBuiltin'
-import { OutlookProvider, outlookProvider, saveOutlookOAuthConfig } from './providers/outlook'
+import { OutlookProvider, outlookProvider } from './providers/outlook'
 import { ZohoProvider, zohoProvider } from './providers/zoho'
 import { ImapProvider } from './providers/imap'
-import { saveZohoOAuthConfig } from './credentials'
 import {
   sanitizeHtmlToText,
   sanitizeSubject,
@@ -64,6 +63,7 @@ import {
   encryptValue,
   decryptValue,
   SecureStorageUnavailableError,
+  PLAIN_CREDENTIAL_MESSAGE,
 } from './secure-storage'
 import { getProviderAccountCapabilities } from './domain/capabilitiesRegistry'
 import { getFoldersForAccountOperation, resolveMailboxesForAccount } from './domain/mailboxResolution'
@@ -172,6 +172,18 @@ function assertImapCredentialsUsableForConnect(account: EmailAccountConfig): voi
 function decryptImapSmtpPasswords(account: EmailAccountConfig): EmailAccountConfig {
   if (account.provider !== 'imap') return account
   let next: EmailAccountConfig = { ...account }
+  // Called on rows read from disk only: a non-empty password without the encrypted flag was stored
+  // unprotected by an earlier build. It is refused, never used as-is (fail closed).
+  for (const [slice, label] of [[next.imap, 'IMAP'], [next.smtp, 'SMTP']] as const) {
+    if (slice && !isDiskEncryptedPasswordFlag(slice._encrypted) && String(slice.password ?? '').length > 0) {
+      console.error(`[EmailGateway] ${label} password stored without protection — refused`, { accountId: account.id })
+      return {
+        ...next,
+        status: 'error',
+        lastError: `Stored ${label} credentials: ${PLAIN_CREDENTIAL_MESSAGE}`,
+      }
+    }
+  }
   if (next.imap && isDiskEncryptedPasswordFlag(next.imap._encrypted)) {
     const rawImap = next.imap.password
     try {
@@ -210,7 +222,7 @@ function decryptImapSmtpPasswords(account: EmailAccountConfig): EmailAccountConf
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      console.error('[EmailGateway] IMAP decrypt threw (unexpected — decryptValue normally does not throw)', {
+      console.error('[EmailGateway] IMAP credentials refused (not decryptable or no protected storage)', {
         accountId: account.id,
         email: account.email,
         imapEncryptedFlag: account.imap?._encrypted,
@@ -260,7 +272,7 @@ function decryptImapSmtpPasswords(account: EmailAccountConfig): EmailAccountConf
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      console.error('[EmailGateway] SMTP decrypt threw (unexpected — decryptValue normally does not throw)', {
+      console.error('[EmailGateway] SMTP credentials refused (not decryptable or no protected storage)', {
         accountId: account.id,
         email: account.email,
         smtpEncryptedFlag: account.smtp?._encrypted,
@@ -710,7 +722,12 @@ function persistEmailAccounts(accounts: EmailAccountConfig[]): void {
         } else {
           const prev = previousDiskAccounts.find((a) => a.id === enc.id)
           const prevImap = prev?.imap
-          if (prevImap?.password != null && String(prevImap.password).trim().length > 0) {
+          // Only a protected previous copy is reused; an unprotected one is never written again.
+          if (
+            prevImap?.password != null &&
+            String(prevImap.password).trim().length > 0 &&
+            isDiskEncryptedPasswordFlag(prevImap._encrypted)
+          ) {
             encryptedAccounts[i] = {
               ...encryptedAccounts[i],
               imap: {
@@ -748,7 +765,11 @@ function persistEmailAccounts(accounts: EmailAccountConfig[]): void {
       } else {
         const prev = previousDiskAccounts.find((a) => a.id === enc.id)
         const prevSmtp = prev?.smtp
-        if (prevSmtp?.password != null && String(prevSmtp.password).trim().length > 0) {
+        if (
+          prevSmtp?.password != null &&
+          String(prevSmtp.password).trim().length > 0 &&
+          isDiskEncryptedPasswordFlag(prevSmtp._encrypted)
+        ) {
           encryptedAccounts[i] = {
             ...encryptedAccounts[i],
             smtp: {
@@ -2086,13 +2107,6 @@ class EmailGateway implements IEmailGateway {
   }
   
   /**
-   * Set up Gmail OAuth credentials
-   */
-  setGmailOAuthCredentials(clientId: string, clientSecret?: string): void {
-    saveOAuthConfig(clientId, clientSecret)
-  }
-  
-  /**
    * Sandbox-role connect: read-only OAuth scopes, token in roleScopedTokenStore,
    * gateway row via registerReadOnlyAccount (status active, no account.oauth).
    */
@@ -2364,22 +2378,6 @@ class EmailGateway implements IEmailGateway {
       status: 'active',
     }
     return this.addAccount(account)
-  }
-  
-  /**
-   * Set up Outlook OAuth credentials (Azure AD app)
-   */
-  setOutlookOAuthCredentials(clientId: string, clientSecret?: string): void {
-    saveOutlookOAuthConfig(clientId, clientSecret)
-  }
-
-  /** Persist Zoho OAuth client credentials (plain file; wizard also uses {@link saveCredentials}). */
-  setZohoOAuthCredentials(
-    clientId: string,
-    clientSecret: string,
-    datacenter: 'com' | 'eu' = 'com',
-  ): void {
-    saveZohoOAuthConfig(clientId, clientSecret, datacenter)
   }
   
   /**
