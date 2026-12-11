@@ -4241,15 +4241,21 @@ app.whenReady().then(async () => {
         const canUseHsContextProfiles = canAccessRecordType(tier as any, 'handshake_context', 'share')
         const userInfo = getCachedUserInfo()
         const email = userInfo?.email ?? null
+        // The vault an unlock prompt would open: the open one, else this account's last active one.
+        const targetId = currentId ?? status.lastActiveVaultId ?? null
+        const target = targetId ? vaults.find((v) => v.id === targetId) : undefined
         return {
           isUnlocked: status.isUnlocked ?? !status.locked,
           name: status.exists ? (name ?? 'Default Vault') : null,
           tier: String(tier),
           canUseHsContextProfiles,
           email,
+          vaultId: target?.id ?? null,
+          vaultKind: target?.kind ?? null,
+          needsRecoveryKey: target?.needs_recovery_key === true,
         }
       } catch {
-        return { isUnlocked: false, name: null, tier: 'unknown', canUseHsContextProfiles: false, email: null }
+        return { isUnlocked: false, name: null, tier: 'unknown', canUseHsContextProfiles: false, email: null, vaultId: null, vaultKind: null, needsRecoveryKey: false }
       }
     })
 
@@ -5181,24 +5187,43 @@ app.whenReady().then(async () => {
       }
     })
 
+    /** Work that follows every vault opening from a desktop window (password or standard). */
+    const afterIpcVaultOpened = async (label: string) => {
+      const { vaultService, setupEmbeddingServiceRef } = await import('./main/vault/rpc')
+      const db = getLedgerDb() ?? vaultService.getHsProfileDb?.() ?? null
+      setupEmbeddingServiceRef(vaultService, db)
+      completePendingContextSyncs(db, getCurrentSession())
+      if (db) setImmediate(() => processOutboundQueue(db, getOidcToken).catch((err) => logProcessOutboundQueueFailure(label, err)))
+      // Retry any inbox placeholder rows that were blocked by vault lock (W3-P8).
+      if (db) setImmediate(() => retryPendingInboxPlaceholders(db).catch((err) => console.warn('[RETRY-PLACEHOLDER] post-unlock retry error:', (err as Error)?.message ?? err)))
+      try { win?.webContents.send('handshake-list-refresh') } catch { /* no window */ }
+      try { win?.webContents.send('vault-status-changed') } catch { /* no window */ }
+    }
+
     ipcMain.handle('vault:unlockWithPassword', async (_e, password: string, vaultId?: string) => {
       try {
         if (typeof password !== 'string' || password.length === 0) {
           return { success: false, error: 'Password is required' }
         }
-        const { vaultService, setupEmbeddingServiceRef } = await import('./main/vault/rpc')
-        await vaultService.unlock(password, vaultId || 'default')
-        const db = getLedgerDb() ?? vaultService.getHsProfileDb?.() ?? null
-        setupEmbeddingServiceRef(vaultService, db)
-        completePendingContextSyncs(db, getCurrentSession())
-        if (db) setImmediate(() => processOutboundQueue(db, getOidcToken).catch((err) => logProcessOutboundQueueFailure('ipc:vault_unlockWithPassword', err)))
-        // Retry any inbox placeholder rows that were blocked by vault lock (W3-P8).
-        if (db) setImmediate(() => retryPendingInboxPlaceholders(db).catch((err) => console.warn('[RETRY-PLACEHOLDER] post-unlock retry error:', (err as Error)?.message ?? err)))
-        try { win?.webContents.send('handshake-list-refresh') } catch { /* no window */ }
-        try { win?.webContents.send('vault-status-changed') } catch { /* no window */ }
+        const { vaultService } = await import('./main/vault/rpc')
+        const targetId = vaultId || vaultService.getStatus().lastActiveVaultId || 'default'
+        await vaultService.unlock(password, targetId)
+        await afterIpcVaultOpened('ipc:vault_unlockWithPassword')
         return { success: true }
       } catch (err: any) {
-        return { success: false, error: err?.message ?? 'Unlock failed' }
+        return { success: false, error: err?.message ?? 'Unlock failed', code: err?.code }
+      }
+    })
+
+    // Standard vault: opens with this device's key, no password. The session token stays in main.
+    ipcMain.handle('vault:openStandard', async (_e, vaultId?: string) => {
+      try {
+        const { vaultService } = await import('./main/vault/rpc')
+        await vaultService.openStandard(typeof vaultId === 'string' && vaultId ? vaultId : undefined)
+        await afterIpcVaultOpened('ipc:vault_openStandard')
+        return { success: true }
+      } catch (err: any) {
+        return { success: false, error: err?.message ?? 'Opening the vault failed', code: err?.code }
       }
     })
 

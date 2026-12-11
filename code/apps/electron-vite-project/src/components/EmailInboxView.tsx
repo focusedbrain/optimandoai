@@ -2780,24 +2780,53 @@ function PendingInboxRow({
   const [showUnlockForm, setShowUnlockForm] = useState(false)
   const [unlockPassword, setUnlockPassword] = useState('')
   const [unlockState, setUnlockState] = useState<'idle' | 'unlocking' | 'error'>('idle')
+  const [unlockError, setUnlockError] = useState<string | null>(null)
+  // How the vault behind the prompt opens: a standard vault needs no password (it opens with this
+  // device's key), an extra protected one asks for its own password.
+  const [unlockMode, setUnlockMode] = useState<'password' | 'standard' | 'recovery'>('password')
+  const [unlockVaultId, setUnlockVaultId] = useState<string | undefined>(undefined)
 
-  const handleChipClick = (e: MouseEvent) => {
+  const handleChipClick = async (e: MouseEvent) => {
     e.stopPropagation()
-    if (isVaultLocked) setShowUnlockForm((v) => !v)
+    if (!isVaultLocked) return
+    if (showUnlockForm) {
+      setShowUnlockForm(false)
+      return
+    }
+    setUnlockError(null)
+    setUnlockState('idle')
+    try {
+      const status = await window.handshakeView?.getVaultStatus?.()
+      setUnlockVaultId(status?.vaultId ?? undefined)
+      if (status?.vaultKind === 'standard') setUnlockMode(status.needsRecoveryKey ? 'recovery' : 'standard')
+      else setUnlockMode('password')
+    } catch {
+      setUnlockMode('password')
+    }
+    setShowUnlockForm(true)
   }
 
   const handleUnlockSubmit = async (e: FormEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    if (!unlockPassword.trim()) return
+    if (unlockMode === 'recovery') return
+    if (unlockMode === 'password' && !unlockPassword.trim()) return
     setUnlockState('unlocking')
     try {
-      const result = await window.handshakeView?.unlockVaultWithPassword(unlockPassword)
+      const result =
+        unlockMode === 'standard'
+          ? await window.handshakeView?.openStandardVault?.(unlockVaultId)
+          : await window.handshakeView?.unlockVaultWithPassword(unlockPassword, unlockVaultId)
       if (result?.success) {
         setUnlockPassword('')
         setShowUnlockForm(false)
         setUnlockState('idle')
+        setUnlockError(null)
+      } else if (result?.code === 'ERR_VAULT_DEVICE_COPY_MISSING') {
+        setUnlockMode('recovery')
+        setUnlockState('idle')
       } else {
+        setUnlockError(unlockMode === 'standard' ? (result?.error ?? 'The vault could not be opened.') : null)
         setUnlockState('error')
       }
     } catch {
@@ -2853,7 +2882,7 @@ function PendingInboxRow({
       <div>
         <button
           type="button"
-          onClick={handleChipClick}
+          onClick={(e) => void handleChipClick(e)}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -2877,9 +2906,18 @@ function PendingInboxRow({
           onClick={(e) => e.stopPropagation()}
           style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}
         >
+          {unlockMode === 'recovery' && (
+            <span style={{ fontSize: 11, color: 'var(--color-text-muted, #94a3b8)' }}>
+              This vault has no key on this device for this account, so open it with its recovery key in the vault window.
+            </span>
+          )}
+          {unlockMode === 'standard' && unlockState === 'error' && unlockError && (
+            <span style={{ fontSize: 10, color: '#ef4444' }}>{unlockError}</span>
+          )}
+          {unlockMode === 'password' && (
           <input
             type="password"
-            placeholder="Master password"
+            placeholder="Vault password"
             value={unlockPassword}
             onChange={(e) => { setUnlockPassword(e.target.value); setUnlockState('idle') }}
             autoFocus
@@ -2893,12 +2931,14 @@ function PendingInboxRow({
               outline: 'none',
             }}
           />
-          {unlockState === 'error' && (
+          )}
+          {unlockMode === 'password' && unlockState === 'error' && (
             <span style={{ fontSize: 10, color: '#ef4444' }}>Incorrect password — try again.</span>
           )}
+          {unlockMode !== 'recovery' && (
           <button
             type="submit"
-            disabled={unlockState === 'unlocking' || !unlockPassword.trim()}
+            disabled={unlockState === 'unlocking' || (unlockMode === 'password' && !unlockPassword.trim())}
             style={{
               fontSize: 11,
               fontWeight: 600,
@@ -2910,8 +2950,9 @@ function PendingInboxRow({
               cursor: unlockState === 'unlocking' ? 'wait' : 'pointer',
             }}
           >
-            {unlockState === 'unlocking' ? 'Unlocking…' : 'Unlock vault'}
+            {unlockState === 'unlocking' ? 'Opening…' : unlockMode === 'standard' ? 'Open vault' : 'Unlock vault'}
           </button>
+          )}
         </form>
       )}
     </div>

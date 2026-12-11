@@ -894,6 +894,10 @@ contextBridge.exposeInMainWorld('handshakeView', {
     const vid = typeof vaultId === 'string' ? vaultId : undefined
     return ipcRenderer.invoke('vault:unlockWithPassword', pwd, vid)
   },
+  openStandardVault: (vaultId?: unknown) => {
+    const vid = typeof vaultId === 'string' ? vaultId : undefined
+    return ipcRenderer.invoke('vault:openStandard', vid)
+  },
   getVaultStatus: () => {
     return ipcRenderer.invoke('vault:getStatus')
   },

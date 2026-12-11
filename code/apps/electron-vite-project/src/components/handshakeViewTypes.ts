@@ -57,8 +57,19 @@ declare global {
       declineHandshake: (id: string) => Promise<any>
       deleteHandshake: (id: string) => Promise<{ success?: boolean; error?: string }>
       requestUnlockVault: () => Promise<{ success?: boolean; reason?: string; needsUnlock?: boolean }>
-      unlockVaultWithPassword: (password: string, vaultId?: string) => Promise<{ success?: boolean; error?: string }>
-      getVaultStatus?: () => Promise<{ isUnlocked?: boolean; name?: string | null; tier?: string; canUseHsContextProfiles?: boolean; email?: string | null }>
+      unlockVaultWithPassword: (password: string, vaultId?: string) => Promise<{ success?: boolean; error?: string; code?: string }>
+      openStandardVault?: (vaultId?: string) => Promise<{ success?: boolean; error?: string; code?: string }>
+      getVaultStatus?: () => Promise<{
+        isUnlocked?: boolean
+        name?: string | null
+        tier?: string
+        canUseHsContextProfiles?: boolean
+        email?: string | null
+        /** Vault an unlock prompt would open (the open one, else the account's last active one). */
+        vaultId?: string | null
+        vaultKind?: 'standard' | 'extra_protected' | null
+        needsRecoveryKey?: boolean
+      }>
       listHsContextProfiles?: (includeArchived?: boolean) => Promise<{ profiles: Array<{ id: string; name: string; description?: string; scope: 'non_confidential' | 'confidential'; tags: string[]; updated_at: number; created_at: number; document_count: number; documents_ready: number; documents_pending: number; documents_failed: number; documents_failed_names: string[] }> }>
       getDocumentPageCount?: (documentId: string) => Promise<{ count: number }>
       getDocumentPage?: (documentId: string, pageNumber: number) => Promise<{ text: string | null }>
