@@ -742,14 +742,10 @@ export function diagnoseHandshakeInactive(
   if (record.state !== HS.ACTIVE) {
     return { active: false, reason: `Handshake is in state '${record.state}', expected 'ACTIVE'` }
   }
-  // Defense-in-depth: deny if expires_at is set and in the past, even if state is ACTIVE.
-  // Guards against the background expiry process running late or a stale state transition.
-  // This check is unconditional — no grace period, no test bypass.
-  if (record.expires_at !== null && record.expires_at !== undefined) {
-    if (new Date(record.expires_at).getTime() < now.getTime()) {
-      return { active: false, reason: `Handshake expired at ${record.expires_at}` }
-    }
-  }
+  // An established handshake never lapses by time: it stays ACTIVE until one side
+  // revokes it (db.ts v52, "trust no longer time-bound"). expires_at bounds only a
+  // pending request (see isPendingRequestExpired) and is not checked here.
+  void now
   return { active: true }
 }
 

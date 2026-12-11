@@ -44,11 +44,20 @@ describe('ingress admission filter — relationship existence and state', () => 
     if (!r.admitted) expect(r.reason).toBe('relationship_expired')
   })
 
-  test('beap_message for ACTIVE relationship past expires_at → blocked (defense in depth)', () => {
+  test('G1: ACTIVE relationship past a stale expires_at → still admitted (no lapse by time)', () => {
     const db = dbWithRecord(
       buildActiveHandshakeRecord({ expires_at: new Date(Date.now() - 60_000).toISOString() }),
     )
     const r = admitInboundDelivery(db, { handshakeId: 'hs-001', kind: 'beap_message', source: 'p2p' })
+    expect(r.admitted).toBe(true)
+    expect(db.getAuditLog().length).toBe(0)
+  })
+
+  test('G1: a pending request past expires_at → blocked as expired', () => {
+    const db = dbWithRecord(
+      buildHandshakeRecord({ state: HandshakeState.PENDING_ACCEPT, expires_at: new Date(Date.now() - 60_000).toISOString() }),
+    )
+    const r = admitInboundDelivery(db, { handshakeId: 'hs-001', kind: 'handshake_capsule', source: 'p2p' })
     expect(r.admitted).toBe(false)
     if (!r.admitted) expect(r.reason).toBe('relationship_expired')
   })

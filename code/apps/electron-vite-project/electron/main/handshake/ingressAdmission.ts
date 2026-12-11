@@ -104,7 +104,18 @@ const OPERATIONAL_STATES: ReadonlySet<HandshakeState> = new Set([
   HandshakeState.ACTIVE,
 ])
 
-function isExpired(record: HandshakeRecord, now: Date): boolean {
+/** States of a handshake request that has not been accepted yet. */
+const PENDING_REQUEST_STATES: ReadonlySet<HandshakeState> = new Set([
+  HandshakeState.PENDING_ACCEPT,
+  HandshakeState.PENDING_REVIEW,
+])
+
+/**
+ * expires_at bounds only a pending request. An established handshake (ACCEPTED,
+ * ACTIVE) never lapses by time; it ends only by revocation.
+ */
+function isPendingRequestExpired(record: HandshakeRecord, now: Date): boolean {
+  if (!PENDING_REQUEST_STATES.has(record.state)) return false
   if (record.expires_at == null) return false
   const t = Date.parse(record.expires_at)
   return !isNaN(t) && t < now.getTime()
@@ -187,7 +198,7 @@ export function admitInboundDelivery(
   if (record.state === HandshakeState.REVOKED) {
     return block(db, input, 'relationship_revoked')
   }
-  if (record.state === HandshakeState.EXPIRED || isExpired(record, now)) {
+  if (record.state === HandshakeState.EXPIRED || isPendingRequestExpired(record, now)) {
     return block(db, input, 'relationship_expired')
   }
 
