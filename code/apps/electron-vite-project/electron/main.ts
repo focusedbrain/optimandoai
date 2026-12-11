@@ -12,7 +12,14 @@ import {
   LOCAL_API_ALLOWED_ORIGINS_ENV,
   LOCAL_API_PAIRING_FILE_ENV,
   LOCAL_API_PAIRING_FILE_NAME,
+  LOCAL_API_APPROVAL_TIMEOUT_ENV,
+  approvalStatusMessage,
+  handleUnapprovedMessage,
+  normalizeOrigin,
+  parseApprovalTimeoutMs,
+  type LocalApiApprovalStatus,
 } from './main/localApi/wsPairing'
+import { createApprovalPrompter, createApprovedExtensionsWindow } from './main/localApi/approvalPrompt'
 import {
   resolveTier,
   UNKNOWN_TIER,
@@ -1132,6 +1139,8 @@ let httpApiListenHost: '127.0.0.1' | '0.0.0.0' = '127.0.0.1'
 // Track connected WS clients (extension bridge)
 var wsClients: any[] = (globalThis as any).__og_ws_clients__ || [];
 (globalThis as any).__og_ws_clients__ = wsClients;
+/** "Browser extensions" settings window (approved extensions, Revoke); set once the local API socket starts. */
+let localApiExtensionsWindow: { show(): void } | null = null;
 
 // Per-socket VSBT binding for vault RPC (connection-bound, not per-message).
 // Populated on vault.create / vault.unlock success or explicit vault.bind handshake.
@@ -2487,6 +2496,13 @@ function updateTrayMenu() {
         ...triggerMenuItems,
       ] : []),
       { type: 'separator' },
+      {
+        label: 'Browser extensions…',
+        click: () => {
+          if (localApiExtensionsWindow) localApiExtensionsWindow.show()
+          else console.log('[TRAY] Browser extensions: local API not started')
+        },
+      },
       { 
         label: 'ðŸš€ Start on Login', 
         type: 'checkbox' as const,
@@ -5938,31 +5954,43 @@ app.whenReady().then(async () => {
     console.log('[MAIN] WebSocketServer available:', !!WebSocketServer)
     if (WebSocketServer) {
       console.log('[MAIN] Creating WebSocket server on 127.0.0.1:', WS_PORT)
+      // Held so the notification is not garbage-collected before the user clicks it.
+      let approvalNotification: InstanceType<typeof Notification> | null = null
+      const approvalWindowDeps = {
+        createWindow: (options: Record<string, unknown>) => new BrowserWindow(options as any) as any,
+        getMainWindow: () => (win && !win.isDestroyed() ? (win as any) : null),
+        notify: ({ title, body, onClick }: { title: string; body: string; onClick: () => void }) => {
+          if (!Notification.isSupported()) return
+          const n = new Notification({ title, body, icon: appIconPngPath() })
+          n.on('click', onClick)
+          approvalNotification = n
+          n.show()
+        },
+        log: (m: string) => console.log(m),
+      }
+      // Set right after the server is created; status pushes only happen on connections.
+      let localApiWss: any = null
+      /** Push a typed approval status to every not-yet-approved socket of that origin; approval completes them. */
+      const pushApprovalStatus = (status: LocalApiApprovalStatus) => {
+        if (!localApiWss) return
+        for (const s of localApiWss.clients as Set<any>) {
+          if (s.__wrPaired || normalizeOrigin(s.__wrOrigin) !== status.origin) continue
+          if (status.state === 'connected') {
+            try { s.__wrComplete?.() } catch {}
+            continue
+          }
+          try { s.send(approvalStatusMessage(status)) } catch {}
+        }
+      }
       const localApiPairing = new LocalApiPairing({
         store: createFilePairingStore(
           process.env[LOCAL_API_PAIRING_FILE_ENV]?.trim() ||
             path.join(app.getPath('userData'), LOCAL_API_PAIRING_FILE_NAME),
         ),
         configuredOrigins: parseConfiguredOrigins(process.env[LOCAL_API_ALLOWED_ORIGINS_ENV]),
-        prompt: async (origin: string) => {
-          const parent = win && !win.isDestroyed() ? win : undefined
-          const opts = {
-            type: 'question' as const,
-            buttons: ['Allow', 'Deny'],
-            defaultId: 1,
-            cancelId: 1,
-            noLink: true,
-            title: 'Connect browser extension?',
-            message: 'A browser extension wants to connect to WR Desk.',
-            detail:
-              `Origin: ${origin}\n\n` +
-              'Allow only if this is the WR Desk extension you installed in this browser. ' +
-              'Once allowed, it can use the local WR Desk API (vault, local model, mail). ' +
-              'If you did not expect this, choose Deny.',
-          }
-          const r = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
-          return r.response === 0
-        },
+        prompter: createApprovalPrompter(approvalWindowDeps),
+        timeoutMs: parseApprovalTimeoutMs(process.env[LOCAL_API_APPROVAL_TIMEOUT_ENV]),
+        onStatus: (status) => pushApprovalStatus(status),
         log: (m: string) => console.log(m),
       })
       const wss = new WebSocketServer({
@@ -5972,6 +6000,25 @@ app.whenReady().then(async () => {
         // Origin allowlist: only allowlisted / paired origins, or a browser-extension origin that
         // may ask to pair. Web pages (http/https/null/no Origin) are rejected with 403.
         verifyClient: createLocalApiVerifyClient(localApiPairing, WS_PORT),
+      })
+      localApiWss = wss
+      localApiExtensionsWindow = createApprovedExtensionsWindow(approvalWindowDeps, {
+        list: () => [
+          ...localApiPairing.listConfigured().map((origin) => ({ origin, source: 'configured' as const })),
+          ...localApiPairing.listPaired().map((origin) => ({ origin, source: 'approved' as const })),
+        ],
+        revoke: (origin: string) => {
+          if (!localApiPairing.revoke(origin)) return
+          const o = normalizeOrigin(origin)
+          // Disconnect it now. It keeps no access to the socket; the per-launch HTTP secret it
+          // already holds stays valid until WR Desk restarts (the secret is per launch).
+          for (const s of wss.clients as Set<any>) {
+            if (normalizeOrigin(s.__wrOrigin) !== o) continue
+            s.__wrPaired = false
+            try { wsClients = wsClients.filter((c) => c !== s) } catch {}
+            try { s.close(4001, 'approval revoked') } catch {}
+          }
+        },
       })
       console.log('[MAIN] WebSocket server created!')
       console.log('[MAIN] WebSocket server listening and ready for connections')
@@ -6010,23 +6057,25 @@ app.whenReady().then(async () => {
         }
         }
 
+        socket.__wrOrigin = socketOrigin
+        socket.__wrComplete = completePairedConnection
         if (localApiPairing.isAllowed(socketOrigin)) {
           completePairedConnection()
         } else {
-          // Browser-extension origin that is not paired yet: no secret, no message handling,
-          // until the user approves it in the desktop app.
+          // Browser-extension origin that is not approved: no secret, no message handling. It gets
+          // its typed approval status now and on every change (pushApprovalStatus); an approval
+          // completes the connection on this same socket, so the extension continues by itself.
           try {
             socket.send(JSON.stringify({
               type: 'ELECTRON_PAIRING_REQUIRED',
               message: 'Approve this extension in the WR Desk window to connect.',
             }))
           } catch {}
-          void localApiPairing.requestPairing(socketOrigin).then((ok) => {
-            if (ok) completePairedConnection()
-            else {
-              try { socket.close(4003, 'pairing denied') } catch {}
-            }
-          })
+          void localApiPairing.requestPairing(socketOrigin)
+          const st = localApiPairing.status(socketOrigin)
+          if (st && st.state !== 'connected') {
+            try { socket.send(approvalStatusMessage(st)) } catch {}
+          }
         }
 
         socket.on('close', () => { console.log('[MAIN] WebSocket connection closed'); wsVsbtBindings.delete(socket); try { wsClients = wsClients.filter(s => s !== socket) } catch {} })
@@ -6035,8 +6084,10 @@ app.whenReady().then(async () => {
         })
         socket.on('message', async (raw: any) => {
           if (!socket.__wrPaired) {
-            // Not allowlisted / paired yet: ignore everything.
-            try { socket.send(JSON.stringify({ type: 'ELECTRON_PAIRING_REQUIRED' })) } catch {}
+            // Not approved: only the typed status, "show the window" and "ask again" (wsPairing.ts).
+            for (const reply of handleUnapprovedMessage(localApiPairing, socket.__wrOrigin, raw)) {
+              try { socket.send(reply) } catch {}
+            }
             return
           }
           try {
