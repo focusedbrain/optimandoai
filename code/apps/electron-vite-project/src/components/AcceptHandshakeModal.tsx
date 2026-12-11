@@ -21,7 +21,9 @@ import {
   connectOfferConsentErrorCopy,
   connectOfferPreviewRows,
   connectOfferPrivacyInfo,
+  connectOfferIsInternal,
   readConnectOfferPreview,
+  INTERNAL_CONNECTION_NOTE,
 } from '@shared/handshake/connectOfferPreview'
 
 interface HandshakeRecord {
@@ -339,6 +341,24 @@ export default function AcceptHandshakeModal({
               ))}
             </dl>
           </section>
+        )}
+
+        {(isInternal || connectOfferIsInternal(offerPreview)) && (
+          <div
+            data-testid="internal-connection-note"
+            style={{
+              margin: '12px 16px',
+              padding: '10px 14px',
+              background: '#f8fafc',
+              color: '#0f172a',
+              border: `1px solid ${borderColor}`,
+              borderRadius: '10px',
+              fontSize: '12px',
+              lineHeight: 1.45,
+            }}
+          >
+            {INTERNAL_CONNECTION_NOTE}
+          </div>
         )}
 
         {offerPrivacy && (

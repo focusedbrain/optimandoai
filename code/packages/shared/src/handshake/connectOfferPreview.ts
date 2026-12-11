@@ -91,6 +91,16 @@ export function connectOfferPreviewRows(payload: ConnectOfferPreviewPayload): Co
   return rows
 }
 
+/** Shown instead of privacy information for an internal connection (profile internal_device). */
+export const INTERNAL_CONNECTION_NOTE =
+  'Internal connection between your own devices under one account. No third party is involved; no separate privacy agreement applies.'
+
+/** The offer is an internal connection between devices of one account (profile internal_device). */
+export function connectOfferIsInternal(payload: ConnectOfferPreviewPayload | null | undefined): boolean {
+  if (!payload) return false
+  return str(obj(payload.preview.bound_definition).profile_id) === 'internal_device'
+}
+
 /** Read-only privacy information of an offer, as both accept dialogs show it. */
 export interface ConnectOfferPrivacyInfo {
   rows: ConnectOfferPreviewRow[]
@@ -110,6 +120,8 @@ function listValueLabel(v: string): string {
  * only formats it. Nothing here is fetched, resolved or made clickable.
  */
 export function connectOfferPrivacyInfo(payload: ConnectOfferPreviewPayload): ConnectOfferPrivacyInfo | null {
+  // Internal connection: no privacy section (the dialogs show INTERNAL_CONNECTION_NOTE instead).
+  if (connectOfferIsInternal(payload)) return null
   const raw = payload.preview.privacy
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const b = raw as Record<string, unknown>

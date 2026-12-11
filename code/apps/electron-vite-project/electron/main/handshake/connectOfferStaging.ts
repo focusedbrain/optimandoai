@@ -36,7 +36,7 @@ import {
   type WrCodeClass,
 } from '@repo/ingestion-core'
 import { INPUT_LIMITS } from './types'
-import { validatePrivacyBlock, type PrivacyBlock } from './privacyBlock'
+import { validatePrivacyBlock, isInternalOffering, type PrivacyBlock } from './privacyBlock'
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 
@@ -545,6 +545,10 @@ function previewPrivacyBlock(capsule: Record<string, any>): PrivacyBlock | null 
   if (!core || typeof core !== 'object' || !('privacy' in core)) return null
   const check = validatePrivacyBlock(core.privacy)
   if (!check.ok) throw new Error(`connect offer preview: ${check.reason}`)
+  // Internal connection: no privacy agreement applies. A block an older sender attached is not
+  // shown, so it is not hashed either (the preview hash covers exactly what is shown; the
+  // internal note the dialogs show instead follows from bound_definition.profile_id).
+  if (isInternalOffering(core)) return null
   return check.block
 }
 

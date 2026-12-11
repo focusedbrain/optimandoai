@@ -188,5 +188,16 @@ describe('AcceptHandshakeModal — privacy information of the offer (read-only)'
   it('an offer without the block shows none', async () => {
     await render(record({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: PREVIEW, preview_hash: HASH } }))
     expect(container.querySelector('[data-testid="connect-offer-privacy"]')).toBeNull()
+    expect(container.querySelector('[data-testid="internal-connection-note"]')).toBeNull()
+  })
+
+  it('H: an internal connection shows the internal note and no privacy section, even if a block is present', async () => {
+    const internalPreview = { ...PREVIEW, bound_definition: { ...PREVIEW.bound_definition, profile_id: 'internal_device' }, privacy: PRIVACY }
+    await render(record({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: internalPreview, preview_hash: HASH } }))
+    expect(container.querySelector('[data-testid="connect-offer-privacy"]')).toBeNull()
+    expect(container.textContent).not.toContain('Privacy information from the sender')
+    expect(container.querySelector('[data-testid="internal-connection-note"]')?.textContent).toBe(
+      'Internal connection between your own devices under one account. No third party is involved; no separate privacy agreement applies.',
+    )
   })
 })

@@ -16,9 +16,15 @@
  *     is not part of the block, so only the format is checked.
  *   - Plan rule: tierSignals.plan "publisher" requires the complete block, at creation and at
  *     verification. Any other plan: the block is optional, but validated if present.
+ *   - Internal connections (same principal, handshake_type "internal", profile internal_device)
+ *     never carry the block: both ends belong to one account, no third party is involved and no
+ *     separate privacy agreement applies. The sender never attaches it (privacyBlockForOffering)
+ *     and the plan rule does not require it; a block an older sender attached is still validated
+ *     but never shown or hashed into the preview (connectOfferStaging).
  *   - Verification fails closed: there are no defaults on the receiving side.
  */
 import { createHash } from 'node:crypto'
+import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 
 /** Purposes an offering may declare. The single definition of this list. */
 export const PRIVACY_PURPOSES = [
@@ -183,12 +189,17 @@ export function offeringPlan(coreOrCapsule: Record<string, unknown> | null | und
  * The offering rule: the plan decides whether the block is required; a present block is always
  * validated. Used at creation (flat capsule) and at verification (signed core).
  */
+/** An internal (same-principal) offering: no privacy block applies. */
+export function isInternalOffering(coreOrCapsule: Record<string, unknown> | null | undefined): boolean {
+  return wireDeclaresSamePrincipal(coreOrCapsule as { handshake_type?: unknown } | null | undefined)
+}
+
 export function checkOfferingPrivacy(coreOrCapsule: Record<string, unknown> | null | undefined): PrivacyCheck {
   const plan = offeringPlan(coreOrCapsule)
   const raw = coreOrCapsule?.privacy
   const check = validatePrivacyBlock(raw)
   if (!check.ok) return check
-  if (check.block === null && plan !== null && PRIVACY_REQUIRED_PLANS.has(plan)) {
+  if (check.block === null && !isInternalOffering(coreOrCapsule) && plan !== null && PRIVACY_REQUIRED_PLANS.has(plan)) {
     return { ok: false, reason: `privacy: block required for plan ${plan}`, field: 'privacy' }
   }
   return check

@@ -20,6 +20,7 @@ import { parsePolicyToMode } from '@shared/handshake/policyUtils'
 import type { ProfileContextItem } from '@shared/handshake/types'
 import { getVaultStatus } from '../../vault/api'
 import { internalRelayDeliveryOutcome } from '../internalRelayDelivery'
+import { INTERNAL_CONNECTION_NOTE } from '@shared/handshake/connectOfferPreview'
 
 // =============================================================================
 // Types
@@ -760,11 +761,27 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
           </div>
         )}
 
+        {/* ---- Overview ---- */}
+        {isInternalHandshake && (
+          <div
+            data-testid="send-overview-internal-note"
+            style={{
+              padding: '10px 14px',
+              background: t.noteBg,
+              border: `1px solid ${t.noteBorder}`,
+              borderRadius: '8px',
+              fontSize: '12px',
+              color: t.noteText,
+              lineHeight: 1.5,
+            }}
+          >
+            {INTERNAL_CONNECTION_NOTE}
+          </div>
+        )}
+
         {/* ---- Delivery mode selector ----
-            Internal and external handshakes share the same picker. For internal
-            handshakes the coordination relay also pushes the capsule transparently
-            in the IPC layer; the user-visible delivery is identical to the external
-            flow (email via API or .beap download). */}
+            Internal handshakes add "Send to my device" (coordination relay, no
+            mailbox); every handshake can also be downloaded as a .beap file. */}
         <div>
           <label style={labelStyle}>Delivery method</label>
           <div style={{ display: 'flex', gap: '8px' }}>

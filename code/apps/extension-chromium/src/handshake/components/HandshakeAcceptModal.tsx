@@ -21,7 +21,9 @@ import {
   connectOfferConsentErrorCopy,
   connectOfferPreviewRows,
   connectOfferPrivacyInfo,
+  connectOfferIsInternal,
   readConnectOfferPreview,
+  INTERNAL_CONNECTION_NOTE,
 } from '@shared/handshake/connectOfferPreview'
 import { buildAcceptContextOptions } from '../buildInitiateContextOptions'
 import { HandshakeContextProfilePicker } from './HandshakeContextProfilePicker'
@@ -244,6 +246,12 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
                   ))}
                 </dl>
               </section>
+            )}
+
+            {(isInternal || connectOfferIsInternal(offerPreview)) && (
+              <div data-testid="internal-connection-note" style={{ ...cardStyle(t), fontSize: '12px', lineHeight: 1.45 }}>
+                {INTERNAL_CONNECTION_NOTE}
+              </div>
             )}
 
             {offerPrivacy && (

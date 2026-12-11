@@ -1272,7 +1272,9 @@ export async function handleHandshakeRPC(
       // missing or invalid (PrivacyBlockError from the builder).
       let initBuilt: InitiateBuildResult
       try {
-        const initPrivacy = privacyBlockForOffering(session.plan, p2pConfig, PRIVACY_REQUIRED_PLANS)
+        const initPrivacy = privacyBlockForOffering(session.plan, p2pConfig, PRIVACY_REQUIRED_PLANS, undefined, {
+          internal: initSamePrincipal,
+        })
         initBuilt = buildInitiateCapsuleWithContent(session, {
           receiverUserId,
           receiverEmail,
@@ -1588,7 +1590,9 @@ export async function handleHandshakeRPC(
 
       let dlBuilt: InitiateBuildResult
       try {
-        const dlPrivacy = privacyBlockForOffering(session.plan, dlP2PConfig, PRIVACY_REQUIRED_PLANS)
+        const dlPrivacy = privacyBlockForOffering(session.plan, dlP2PConfig, PRIVACY_REQUIRED_PLANS, undefined, {
+          internal: dlSamePrincipal,
+        })
         dlBuilt = buildInitiateCapsuleWithContent(session, {
           receiverUserId: dlReceiverUserId,
           receiverEmail: dlReceiverEmail,

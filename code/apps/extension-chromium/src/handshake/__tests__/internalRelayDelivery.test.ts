@@ -75,6 +75,9 @@ describe('SendHandshakeDelivery — internal relay send option', () => {
     expect(html).toContain('data-testid="internal-relay-send-button"')
     expect(html).not.toContain('Email via API')
     expect(html).not.toContain('No email account connected')
+    // H: the send overview names the internal connection.
+    expect(html).toContain('data-testid="send-overview-internal-note"')
+    expect(html).toContain('no separate privacy agreement applies')
   })
 
   it('external handshake: no relay option', () => {
@@ -82,5 +85,6 @@ describe('SendHandshakeDelivery — internal relay send option', () => {
     const html = renderToStaticMarkup(React.createElement(SendHandshakeDelivery, { emailAccounts: [] }))
     expect(html).not.toContain('Send to my device')
     expect(html).toContain('Email via API')
+    expect(html).not.toContain('send-overview-internal-note')
   })
 })

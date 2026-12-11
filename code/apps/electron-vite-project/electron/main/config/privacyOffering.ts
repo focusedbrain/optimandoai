@@ -160,14 +160,17 @@ export function buildPrivacyBlock(cfg: PrivacyOfferingConfig, storagePlace: Priv
 
 /**
  * The block for a new offering, or null when none is attached: attached when the plan requires
- * it, or for every plan when the configuration says so.
+ * it, or for every plan when the configuration says so. Never attached to an internal offering
+ * (profile internal_device), whatever the plan or attach_for_all_plans say.
  */
 export function privacyBlockForOffering(
   plan: string,
   relay: RelaySettingsForPrivacy,
   requiredPlans: ReadonlySet<string>,
   cfg: PrivacyOfferingConfig = loadPrivacyOfferingConfig(),
+  opts: { internal?: boolean } = {},
 ): PrivacyBlock | null {
+  if (opts.internal === true) return null
   if (!requiredPlans.has(plan) && !cfg.attach_for_all_plans) return null
   return buildPrivacyBlock(cfg, storagePlaceFromP2PConfig(relay))
 }
