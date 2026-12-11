@@ -10,8 +10,11 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const acceptHandshake = vi.fn()
+const getPrivacy = vi.fn()
 vi.mock('../../handshakeRpc', () => ({
   acceptHandshake: (...args: unknown[]) => acceptHandshake(...args),
+  getPrivacyOfferingSettings: (...args: unknown[]) => getPrivacy(...args),
+  savePrivacyOfferingSettings: vi.fn(),
   revokeHandshake: vi.fn(),
 }))
 vi.mock('../../../vault/api', () => ({ getVaultStatus: async () => ({ isUnlocked: true }) }))
@@ -144,7 +147,9 @@ describe('HandshakeAcceptModal — privacy information of the offer (read-only)'
     await render(handshake({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: { ...PREVIEW, privacy: PRIVACY }, preview_hash: HASH } }))
 
     const section = container.querySelector('[data-testid="connect-offer-privacy"]')
-    expect(section?.textContent).toContain('Privacy information from the sender')
+    // H3: a mutual agreement names the party; only a public offering says "from the sender".
+    expect(section?.textContent).toContain('Privacy information from anna@partner-firm.example')
+    expect(section?.textContent).toContain('Signed by the sender. To change this, the sender must send a new request.')
     expect(section?.textContent).toContain('Example Controller Ltd')
     expect(section?.textContent).toContain('Document exchange')
     expect(section?.textContent).toContain('Provider relay')
@@ -167,9 +172,72 @@ describe('HandshakeAcceptModal — privacy information of the offer (read-only)'
     const internalPreview = { ...PREVIEW, bound_definition: { ...PREVIEW.bound_definition, profile_id: 'internal_device' }, privacy: PRIVACY }
     await render(handshake({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: internalPreview, preview_hash: HASH } }))
     expect(container.querySelector('[data-testid="connect-offer-privacy"]')).toBeNull()
-    expect(container.textContent).not.toContain('Privacy information from the sender')
+    expect(container.textContent).not.toContain('Privacy information from')
+    expect(container.querySelector('[data-testid="accept-attach-privacy-section"]')).toBeNull()
     expect(container.querySelector('[data-testid="internal-connection-note"]')?.textContent).toBe(
       'Internal connection between your own devices under one account. No third party is involved; no separate privacy agreement applies.',
     )
+  })
+})
+
+const SETTINGS_VALID = {
+  success: true,
+  config: {
+    storage_period_basis: 'fixed_days',
+    storage_period_days: 90,
+    controller_name: 'Oscar Org',
+    privacy_contact: 'privacy@example.org',
+    objection_contact: 'object@example.org',
+    purpose: 'document_exchange',
+    legal_basis: 'contract',
+    notice_text: 'Notice.',
+    notice_version: 'n-1',
+    terms_text: 'Terms.',
+    terms_version: 't-1',
+  },
+  draft_fields: [] as string[],
+  valid: true,
+  problem: null,
+  problem_field: null,
+  computed: { notice_hash: 'c'.repeat(64), terms_hash: 'd'.repeat(64) },
+  lists: { purpose: ['document_exchange'], legal_basis: ['contract'], storage_period_basis: ['connection_lifetime', 'fixed_days'] },
+  limits: {},
+}
+
+describe('HandshakeAcceptModal — H2/H3, G3, I and J', () => {
+  beforeEach(() => {
+    getPrivacy.mockReset()
+    getPrivacy.mockResolvedValue(SETTINGS_VALID)
+    acceptHandshake.mockResolvedValue({ success: true, handshake_id: 'hs-ext-1' })
+  })
+  const q = (id: string) => container.querySelector(`[data-testid="${id}"]`)
+
+  it('public offering: "from the sender", storage line, no-expiry line, no acceptor switch', async () => {
+    const pub = { ...PREVIEW, offering_kind: 'public_offering', privacy: PRIVACY }
+    await render(handshake({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: pub, preview_hash: HASH } }))
+    expect(q('connect-offer-privacy')?.textContent).toContain('Privacy information from the sender')
+    expect(q('accept-overview-lines')?.textContent).toContain('Data storage: 30 days.')
+    expect(q('accept-overview-lines')?.textContent).toContain('This connection does not expire. It stays active until one side revokes it.')
+    expect(q('accept-attach-privacy-section')).toBeNull()
+  })
+
+  it('mutual: off by default and nothing attached; switched on, the accept carries attach_privacy', async () => {
+    await render(handshake({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: PREVIEW, preview_hash: HASH } }))
+    expect((q('attach-privacy') as HTMLInputElement).checked).toBe(false)
+    await clickAccept()
+    expect(acceptHandshake.mock.calls[0]![3]).not.toHaveProperty('attach_privacy')
+
+    acceptHandshake.mockClear()
+    await act(async () => (q('attach-privacy') as HTMLInputElement).click())
+    await clickAccept()
+    expect(acceptHandshake.mock.calls[0]![3]).toMatchObject({ attach_privacy: true })
+  })
+
+  it('J: pencils only on own fields; the sender\'s rows have none', async () => {
+    await render(handshake({ connect_offer_id: 'offer-1', connect_offer_preview: { preview: { ...PREVIEW, privacy: PRIVACY }, preview_hash: HASH } }))
+    const pencils = Array.from(container.querySelectorAll('[data-testid^="acceptor-side-edit-"]')).map((e) => e.getAttribute('data-testid'))
+    expect(pencils).toEqual(['acceptor-side-edit-policy', 'acceptor-side-edit-context', 'acceptor-side-edit-attach_privacy'])
+    expect(q('connect-offer-preview')?.querySelectorAll('button').length).toBe(0)
+    expect(q('connect-offer-preview')?.textContent).toContain('Signed by the sender. To change this, the sender must send a new request.')
   })
 })

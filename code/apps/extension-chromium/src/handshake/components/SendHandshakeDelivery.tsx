@@ -12,7 +12,7 @@
  */
 
 import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { initiateHandshake, buildHandshakeForDownload } from '../handshakeRpc'
 import { HandshakeContextProfilePicker } from './HandshakeContextProfilePicker'
 import { buildInitiateContextOptions } from '../buildInitiateContextOptions'
@@ -20,7 +20,9 @@ import { parsePolicyToMode } from '@shared/handshake/policyUtils'
 import type { ProfileContextItem } from '@shared/handshake/types'
 import { getVaultStatus } from '../../vault/api'
 import { internalRelayDeliveryOutcome } from '../internalRelayDelivery'
-import { INTERNAL_CONNECTION_NOTE } from '@shared/handshake/connectOfferPreview'
+import { OpenPrivacySettingsButton, PrivacyAttachSwitch, PrivacyOfferingEditor, usePrivacySettings } from './PrivacyOfferingEditor'
+import { SendOverview, sendContextSummary, sendPolicyLabel, type SendOverviewEditTarget } from './SendOverview'
+export { sendContextSummary, sendPolicyLabel } from './SendOverview'
 
 // =============================================================================
 // Types
@@ -319,6 +321,17 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
   // Download: the relay could not register the handshake, so the acceptance cannot come back by relay.
   const [downloadRelayWarning, setDownloadRelayWarning] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** I: the last refusal names the privacy settings; the error banner offers the editor. */
+  const [errorOpensPrivacyEditor, setErrorOpensPrivacyEditor] = useState(false)
+  /** H1: "Attach privacy information" (mutual agreements only; off by default). */
+  const [attachPrivacy, setAttachPrivacy] = useState(false)
+  const [showPrivacyEditor, setShowPrivacyEditor] = useState(false)
+  const privacySettings = usePrivacySettings()
+  const recipientInputRef = useRef<HTMLInputElement | null>(null)
+  const pairingInputRef = useRef<HTMLInputElement | null>(null)
+  const deliveryRef = useRef<HTMLDivElement | null>(null)
+  const contextRef = useRef<HTMLDivElement | null>(null)
+  const attachRef = useRef<HTMLDivElement | null>(null)
 
   // Pairing code typed by the user — stored as a digits-only string (≤6 chars).
   // Display layer adds the dash. Cleared when the form is reset after a send.
@@ -408,6 +421,33 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
     }
   }
 
+  /** H1: only a mutual agreement can carry this side's block, and only with the switch on. */
+  const privacyRpcExtras = () => (!isInternalHandshake && attachPrivacy ? { attach_privacy: true as const } : {})
+
+  /** A refusal from main that names the privacy settings opens the editor from the error banner. */
+  const showSendError = (result: { error?: string; open_privacy_editor?: boolean } | null | undefined, fallback: string) => {
+    setError(result?.error || fallback)
+    setErrorOpensPrivacyEditor(result?.open_privacy_editor === true)
+  }
+
+  /** J: a pencil opens the matching control (or the privacy editor). */
+  const editFromOverview = (target: SendOverviewEditTarget) => {
+    const focus = (el: HTMLElement | null) => {
+      if (!el) return
+      el.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      ;(el.querySelector?.('input,button') as HTMLElement | null)?.focus?.()
+      el.focus?.()
+    }
+    if (target === 'recipient') focus(recipientInputRef.current)
+    else if (target === 'pairing_code') focus(pairingInputRef.current)
+    else if (target === 'delivery') focus(deliveryRef.current)
+    else if (target === 'context') {
+      setShowContextGraph(true)
+      focus(contextRef.current)
+    } else if (target === 'attach_privacy') focus(attachRef.current)
+    else if (target === 'privacy_editor') setShowPrivacyEditor(true)
+  }
+
   // Submit gating for the internal flow: a complete (6-digit, non-self) pairing
   // code AND no local Settings gap. Without the local pre-check the IPC would
   // reject with INTERNAL_ENDPOINT_INCOMPLETE — the form-level guard turns that
@@ -461,6 +501,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
   const handleSendViaApi = async () => {
     setTouched(true)
     setError(null)
+    setErrorOpensPrivacyEditor(false)
     if (!isValid) return
     if (isInternalHandshake && !validatePairingCodeBeforeSend()) return
     // An internal handshake goes over the coordination relay, not a mailbox:
@@ -476,10 +517,10 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
         recipientEmail.trim().toLowerCase(),
         recipientEmail.trim(),
         isInternalHandshake ? '' : fromAccountId,
-        { ...opts, ...internalRpcExtras() },
+        { ...opts, ...internalRpcExtras(), ...privacyRpcExtras() },
       )
       if (!result.handshake_id || result.success === false) {
-        setError(result.error || 'Failed to send handshake.')
+        showSendError(result as { error?: string; open_privacy_editor?: boolean }, 'Failed to send handshake.')
         return
       }
       if (isInternalHandshake) {
@@ -502,6 +543,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
   const handleDownloadCapsule = async () => {
     setTouched(true)
     setError(null)
+    setErrorOpensPrivacyEditor(false)
     if (!isValid) return
     if (isInternalHandshake && !validatePairingCodeBeforeSend()) return
     setSending(true)
@@ -510,9 +552,10 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
       const result = await buildHandshakeForDownload(recipientEmail.trim(), fromAccountId, {
         ...opts,
         ...internalRpcExtras(),
+        ...privacyRpcExtras(),
       })
       if (!result.success || !result.capsule_json) {
-        setError(result.error || 'Failed to build capsule.')
+        showSendError(result as { error?: string; open_privacy_editor?: boolean }, 'Failed to build capsule.')
         return
       }
       const blob = new Blob([result.capsule_json], { type: 'application/vnd.beap+json' })
@@ -761,28 +804,59 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
           </div>
         )}
 
-        {/* ---- Overview ---- */}
-        {isInternalHandshake && (
-          <div
-            data-testid="send-overview-internal-note"
-            style={{
-              padding: '10px 14px',
-              background: t.noteBg,
-              border: `1px solid ${t.noteBorder}`,
-              borderRadius: '8px',
-              fontSize: '12px',
-              color: t.noteText,
-              lineHeight: 1.5,
-            }}
-          >
-            {INTERNAL_CONNECTION_NOTE}
+        {/* ---- Overview (J): what will be sent, rebuilt from the current state on every render ---- */}
+        <SendOverview
+          input={{
+            isInternal: !!isInternalHandshake,
+            recipientEmail,
+            recipientLocked: !!lockedRecipientEmail?.trim(),
+            pairingCode: counterpartyPairingCode,
+            deviceName: resolvedLocalComputerName ?? '',
+            deviceRole: deviceRole ?? '',
+            deliveryLabel: mode === 'relay' ? 'Send to my device' : mode === 'api' ? 'Email via API' : 'Email as attachment (.beap file)',
+            contextSummary: sendContextSummary({
+              profiles: selectedProfileItems.length,
+              adhoc: contextGraphText.trim().length > 0,
+              message: message.trim().length > 0,
+            }),
+            policyLabel: sendPolicyLabel(policySelections),
+            attachPrivacy,
+            privacy: privacySettings.settings,
+          }}
+          onEdit={editFromOverview}
+          colors={{ text: t.text, muted: t.muted, border: t.noteBorder, noteBg: t.noteBg, warn: t.isStandard ? '#b45309' : '#fbbf24' }}
+        />
+
+        {/* ---- H1: this side's privacy information (mutual agreements only) ---- */}
+        {!isInternalHandshake && (
+          <div ref={attachRef} tabIndex={-1} data-testid="send-attach-privacy-section">
+            <PrivacyAttachSwitch
+              checked={attachPrivacy}
+              onChange={setAttachPrivacy}
+              settings={privacySettings.settings}
+              loading={privacySettings.loading}
+              loadError={privacySettings.error}
+              onOpenEditor={() => setShowPrivacyEditor(true)}
+            />
           </div>
+        )}
+        {showPrivacyEditor && (
+          <PrivacyOfferingEditor
+            onClose={() => setShowPrivacyEditor(false)}
+            onSaved={(p) => {
+              privacySettings.setSettings(p)
+              if (errorOpensPrivacyEditor) {
+                setError(null)
+                setErrorOpensPrivacyEditor(false)
+              }
+            }}
+          />
         )}
 
         {/* ---- Delivery mode selector ----
             Internal handshakes add "Send to my device" (coordination relay, no
             mailbox); every handshake can also be downloaded as a .beap file. */}
-        <div>
+        <div ref={deliveryRef} tabIndex={-1}>
           <label style={labelStyle}>Delivery method</label>
           <div style={{ display: 'flex', gap: '8px' }}>
             {/* Internal handshakes go over the coordination relay — no mailbox needed,
@@ -895,6 +969,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
         <div>
           <label style={labelStyle}>Recipient email *</label>
           <input
+            ref={recipientInputRef}
             type="email"
             value={recipientEmail}
             onChange={(e) => {
@@ -985,6 +1060,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
               autoComplete="off"
               spellCheck={false}
               maxLength={7}
+              ref={pairingInputRef}
               data-testid="internal-counterparty-pairing-code"
               value={formatPairingCodeForInput(counterpartyPairingCode)}
               onChange={(e) =>
@@ -1066,7 +1142,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
 
         {/* ---- Context Graph — collapsible, tabbed: Vault Profiles + Ad-hoc ---- */}
         {/* Always visible for all users. Ad-hoc tab available to all; Vault tab gated by canUseHsContextProfiles. */}
-        <div style={{
+        <div ref={contextRef} tabIndex={-1} style={{
             border: `1px solid ${showContextGraph ? t.accentPrimaryBorder : t.border}`,
             borderRadius: '10px',
             overflow: 'hidden',
@@ -1310,7 +1386,10 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
             }}
           >
             <span style={{ flexShrink: 0, fontSize: '13px' }}>❌</span>
-            <span>{error}</span>
+            <span data-testid="send-error-text">{error}</span>
+            {errorOpensPrivacyEditor && (
+              <OpenPrivacySettingsButton onClick={() => setShowPrivacyEditor(true)} testId="send-error-open-privacy-editor" />
+            )}
           </div>
         )}
 

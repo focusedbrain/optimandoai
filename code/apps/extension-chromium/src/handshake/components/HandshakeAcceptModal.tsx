@@ -13,7 +13,7 @@
  * context when accepting, matching the initiator flow.
  */
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import type { HandshakeRecord } from '../rpcTypes'
 import { acceptHandshake, revokeHandshake } from '../handshakeRpc'
 import { isSameAccountHandshakeEmails } from '@shared/handshake/receiverEmailValidation'
@@ -27,6 +27,17 @@ import {
 } from '@shared/handshake/connectOfferPreview'
 import { buildAcceptContextOptions } from '../buildInitiateContextOptions'
 import { HandshakeContextProfilePicker } from './HandshakeContextProfilePicker'
+import {
+  AcceptOverviewLines,
+  AcceptorSideOverview,
+  OfferPrivacySection,
+  SignedRowsNote,
+  acceptOfferKind,
+  focusControl,
+  type AcceptorEditTarget,
+} from './AcceptPrivacyParts'
+import { OpenPrivacySettingsButton, PrivacyAttachSwitch, PrivacyOfferingEditor, usePrivacySettings } from './PrivacyOfferingEditor'
+import { sendContextSummary } from './SendOverview'
 import type { ProfileContextItem } from '@shared/handshake/types'
 import {
   getThemeTokens,
@@ -105,6 +116,26 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
   const offerPreview = readConnectOfferPreview(handshake.connect_offer_preview)
   const offerPreviewRows = offerPreview ? connectOfferPreviewRows(offerPreview) : []
   const offerPrivacy = offerPreview ? connectOfferPrivacyInfo(offerPreview) : null
+  const offerKind = acceptOfferKind(offerPreview, isInternal)
+  /** H2: the acceptor's own "Attach privacy information" (mutual agreements only; off by default). */
+  const [attachPrivacy, setAttachPrivacy] = useState(false)
+  const [showPrivacyEditor, setShowPrivacyEditor] = useState(false)
+  const [errorOpensPrivacyEditor, setErrorOpensPrivacyEditor] = useState(false)
+  const privacySettings = usePrivacySettings()
+  const sharingRef = useRef<HTMLDivElement | null>(null)
+  const contextRef = useRef<HTMLDivElement | null>(null)
+  const deviceNameRef = useRef<HTMLInputElement | null>(null)
+  const deviceRoleRef = useRef<HTMLDivElement | null>(null)
+  const attachRef = useRef<HTMLDivElement | null>(null)
+  const editOwnField = (target: AcceptorEditTarget) => {
+    if (target === 'device_name') focusControl(deviceNameRef.current)
+    else if (target === 'device_role') focusControl(deviceRoleRef.current)
+    else if (target === 'policy') focusControl(sharingRef.current)
+    else if (target === 'context') {
+      setShowContextGraph(true)
+      focusControl(contextRef.current)
+    } else if (target === 'attach_privacy') focusControl(attachRef.current)
+  }
 
   const t = getThemeTokens(theme)
 
@@ -128,6 +159,7 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
   const handleAccept = async () => {
     setIsSubmitting(true)
     setError(null)
+    setErrorOpensPrivacyEditor(false)
     try {
       const contextOpts =
         includeVaultProfiles
@@ -146,13 +178,15 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
         ;(opts as { device_role?: 'host' | 'sandbox' }).device_role = acceptorDeviceRole
       }
       if (offerPreview) (opts as { expected_preview_hash?: string }).expected_preview_hash = offerPreview.preview_hash
+      if (offerKind === 'mutual' && attachPrivacy) (opts as { attach_privacy?: boolean }).attach_privacy = true
       const result = (await acceptHandshake(
         handshake.handshake_id,
         sharingMode,
         fromAccountId,
         Object.keys(opts).length > 0 ? opts : undefined,
-      )) as { success?: boolean; reason?: unknown; error?: unknown } | undefined
+      )) as { success?: boolean; reason?: unknown; error?: unknown; open_privacy_editor?: boolean } | undefined
       if (result?.success === false) {
+        setErrorOpensPrivacyEditor(result.open_privacy_editor === true)
         setError(
           connectOfferConsentErrorCopy(result.reason) ??
             (typeof result.error === 'string' && result.error ? result.error : 'Accept failed'),
@@ -227,6 +261,7 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
             {offerPreviewRows.length > 0 && (
               <section aria-label="What you are agreeing to" data-testid="connect-offer-preview" style={cardStyle(t)}>
                 <div style={themeLabelStyle(t)}>What you are agreeing to</div>
+                <SignedRowsNote color={t.textMuted} />
                 <dl
                   style={{
                     margin: 0,
@@ -254,48 +289,50 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
               </div>
             )}
 
-            {offerPrivacy && (
-              <section aria-label="Privacy information from the sender" data-testid="connect-offer-privacy" style={cardStyle(t)}>
-                <div style={themeLabelStyle(t)}>Privacy information from the sender</div>
-                <div style={{ fontSize: '11px', color: t.textMuted, marginBottom: '6px' }}>Read-only. Provided and signed by the sender.</div>
-                <dl
-                  style={{
-                    margin: 0,
-                    display: 'grid',
-                    gridTemplateColumns: 'max-content 1fr',
-                    columnGap: '12px',
-                    rowGap: '4px',
-                    fontSize: '12px',
-                    lineHeight: 1.45,
-                  }}
-                >
-                  {offerPrivacy.rows.map((row) => (
-                    <React.Fragment key={row.label}>
-                      <dt style={{ color: t.textMuted, fontWeight: 600 }}>{row.label}</dt>
-                      <dd style={{ margin: 0, color: t.cardText, overflowWrap: 'anywhere' }}>{row.value}</dd>
-                    </React.Fragment>
-                  ))}
-                </dl>
-                <div
-                  data-testid="connect-offer-privacy-notice"
-                  style={{
-                    marginTop: '8px',
-                    maxHeight: '140px',
-                    overflowY: 'auto',
-                    whiteSpace: 'pre-wrap',
-                    overflowWrap: 'anywhere',
-                    fontSize: '12px',
-                    lineHeight: 1.45,
-                    color: t.cardText,
-                  }}
-                >
-                  {offerPrivacy.notice_text}
-                </div>
-              </section>
+            <AcceptOverviewLines info={offerPrivacy} colors={{ text: t.cardText, muted: t.textMuted, border: t.border, background: 'transparent', warn: '#b45309' }} style={cardStyle(t)} />
+
+            {offerPrivacy && <OfferPrivacySection info={offerPrivacy} colors={{ text: t.cardText, muted: t.textMuted, border: t.border, background: 'transparent', warn: '#b45309' }} style={cardStyle(t)} />}
+
+            <AcceptorSideOverview
+              input={{
+                kind: offerKind,
+                deviceName: acceptorDeviceName,
+                deviceRole: acceptorDeviceRole,
+                policyLabel: sharingMode === 'reciprocal' ? 'Two-way sharing' : 'Receive only',
+                policyRowLabel: 'Sharing mode',
+                contextSummary: sendContextSummary({
+                  profiles: selectedProfileItems.length,
+                  adhoc: contextGraphText.trim().length > 0,
+                  message: false,
+                }),
+                attachPrivacy,
+              }}
+              onEdit={editOwnField}
+              colors={{ text: t.cardText, muted: t.textMuted, border: t.border, background: 'transparent', warn: '#b45309' }}
+              style={cardStyle(t)}
+            />
+
+            {offerKind === 'mutual' && (
+              <div ref={attachRef} tabIndex={-1} style={cardStyle(t)} data-testid="accept-attach-privacy-section">
+                <PrivacyAttachSwitch
+                  checked={attachPrivacy}
+                  onChange={setAttachPrivacy}
+                  settings={privacySettings.settings}
+                  loading={privacySettings.loading}
+                  loadError={privacySettings.error}
+                  onOpenEditor={() => setShowPrivacyEditor(true)}
+                />
+              </div>
+            )}
+            {showPrivacyEditor && (
+              <PrivacyOfferingEditor
+                onClose={() => setShowPrivacyEditor(false)}
+                onSaved={(p) => privacySettings.setSettings(p)}
+              />
             )}
 
             {/* Sharing Mode */}
-            <div style={cardStyle(t)}>
+            <div ref={sharingRef} tabIndex={-1} style={cardStyle(t)}>
               <div style={themeLabelStyle(t)}>Sharing Mode</div>
               <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
                 {(['receive-only', 'reciprocal'] as SharingMode[]).map((mode) => {
@@ -362,7 +399,7 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
 
             {/* Context Graph — collapsible, tabbed: Vault Profiles + Ad-hoc */}
             {canUseHsContextProfiles && (
-              <div style={{
+              <div ref={contextRef} tabIndex={-1} style={{
                 border: `1px solid ${showContextGraph ? 'rgba(129,140,248,0.45)' : 'rgba(129,140,248,0.18)'}`,
                 borderRadius: '10px',
                 overflow: 'hidden',
@@ -552,7 +589,10 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
             {/* Error */}
             {error && !(includeVaultProfiles && error.toLowerCase().includes('vault')) && (
               <div style={notificationStyle('error')}>
-                ✕ {error}
+                ✕ <span data-testid="accept-error-text">{error}</span>
+                {errorOpensPrivacyEditor && (
+                  <OpenPrivacySettingsButton onClick={() => setShowPrivacyEditor(true)} testId="accept-error-open-privacy-editor" />
+                )}
               </div>
             )}
 
@@ -566,6 +606,7 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
                     Device name
                   </label>
                   <input
+                    ref={deviceNameRef}
                     type="text"
                     value={acceptorDeviceName}
                     onChange={(e) => setAcceptorDeviceName(e.target.value)}
@@ -586,7 +627,7 @@ export const HandshakeAcceptModal: React.FC<HandshakeAcceptModalProps> = ({
                   <label style={{ fontSize: '12px', color: t.textMuted, display: 'block', marginBottom: '4px' }}>
                     This device is:
                   </label>
-                  <div style={{ display: 'flex', gap: '8px' }}>
+                  <div ref={deviceRoleRef} tabIndex={-1} style={{ display: 'flex', gap: '8px' }}>
                     <button
                       type="button"
                       onClick={() => setAcceptorDeviceRole('host')}

@@ -18,6 +18,7 @@ import { parsePolicyToMode } from '@shared/handshake/policyUtils'
 import type { InternalIdentitySource } from '@shared/handshake/internalIdentityUi'
 import { InternalHandshakeIdentityPanel } from './InternalHandshakeIdentityPanel'
 import type { VerifiedContextBlock } from './contextEscaping'
+import { HandshakePrivacySections, type HandshakePrivacyBlocksView } from '@ext/handshake/components/HandshakePrivacySections'
 
 interface HandshakeRecord {
   handshake_id: string
@@ -40,6 +41,8 @@ interface HandshakeRecord {
   context_sync_pending?: boolean
   /** A background step failed and nothing else reports it (main: handshakeStepIssues). */
   step_issue?: { step: string; message: string; at: string } | null
+  /** H3: the signed privacy blocks kept at formation (main's handshake view). */
+  privacy_blocks?: HandshakePrivacyBlocksView | null
   policy_selections?: PolicySelection | { cloud_ai?: boolean; internal_ai?: boolean }
   same_principal?: boolean | null
   initiator_device_name?: string | null
@@ -372,6 +375,22 @@ export default function RelationshipDetail({ record, contextBlockCount, vaultSta
           <div style={{ fontSize: '11px', color: 'var(--color-text-muted, #94a3b8)', lineHeight: 1.45 }}>{record.step_issue.message}</div>
         </div>
       )}
+
+      <HandshakePrivacySections
+        input={{
+          handshakeId: record.handshake_id,
+          localRole: record.local_role,
+          initiatorParty: record.initiator?.email ?? 'the sender',
+          acceptorParty: record.acceptor?.email ?? 'the receiver',
+          blocks: record.privacy_blocks,
+        }}
+        colors={{ text: 'var(--color-text, #e2e8f0)', muted: 'var(--color-text-muted, #94a3b8)', border: 'var(--color-border, rgba(255,255,255,0.08))', background: 'transparent', warn: '#f59e0b' }}
+        sectionStyle={{
+          marginBottom: '14px', padding: '12px 14px',
+          background: 'var(--color-surface, rgba(255,255,255,0.03))',
+          border: '1px solid var(--color-border, rgba(255,255,255,0.08))', borderRadius: '8px',
+        }}
+      />
 
       {record.context_sync_pending && (record.state === 'ACCEPTED' || record.state === 'ACTIVE') && (
         <SecureContextSyncPendingBanner
@@ -780,7 +799,7 @@ export default function RelationshipDetail({ record, contextBlockCount, vaultSta
               </div>
               <MetaRow label="Created" value={formatDate(record.created_at)} />
               <MetaRow label="Activated" value={formatDate(record.activated_at)} />
-              <MetaRow label="Expires" value={formatDate(record.expires_at)} />
+              <MetaRow label="Expires" value={record.state === 'ACTIVE' ? 'Does not expire (active until revoked)' : formatDate(record.expires_at)} />
             </div>
 
           </div>
