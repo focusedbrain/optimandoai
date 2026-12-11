@@ -39,6 +39,8 @@ export const INTERNAL_ENDPOINT_ERROR_CODES = {
   INTERNAL_PAIRING_CODE_SELF: 'INTERNAL_PAIRING_CODE_SELF',
   /** Receiver-side acceptance: capsule.receiver_pairing_code does not match this device's own code */
   INTERNAL_PEER_DEVICE_MISMATCH: 'INTERNAL_PEER_DEVICE_MISMATCH',
+  /** Receiver-side acceptance: this device's own pairing code cannot be read, so the capsule cannot be checked against it */
+  INTERNAL_LOCAL_PAIRING_CODE_UNAVAILABLE: 'INTERNAL_LOCAL_PAIRING_CODE_UNAVAILABLE',
   /** Internal relay envelope missing required routing fields (device ids, roles, names, handshake_type) */
   INTERNAL_RELAY_WIRE_INCOMPLETE: 'INTERNAL_RELAY_WIRE_INCOMPLETE',
   /** POST body sender_device_id does not match local orchestrator device id */
@@ -437,4 +439,56 @@ export function formatPairingCodeForDisplay(code: string | null | undefined): st
   const digits = code.replace(/\D+/g, '')
   if (digits.length !== 6) return code ?? ''
   return `${digits.slice(0, 3)}-${digits.slice(3)}`
+}
+
+export type InternalAcceptPairingCodeCheck =
+  | { ok: true }
+  | {
+      ok: false
+      code:
+        | typeof INTERNAL_ENDPOINT_ERROR_CODES.INTERNAL_PEER_DEVICE_MISMATCH
+        | typeof INTERNAL_ENDPOINT_ERROR_CODES.INTERNAL_LOCAL_PAIRING_CODE_UNAVAILABLE
+      /** "CODE: message" — the wire-level error string the accept IPC returns. */
+      error: string
+    }
+
+/**
+ * Accept-time peer-device check for pairing-code-routed internal capsules.
+ *
+ * `expectedReceiverCode` is the capsule's `receiver_pairing_code` (persisted as
+ * `internal_peer_pairing_code`); `localOwnCode` is this device's own code from the
+ * orchestrator store, or undefined when it cannot be read. The two are compared
+ * directly — the user types nothing. The pairing code is a routing token only
+ * (PC-1): this comparison is its only use on the accept path.
+ */
+export function checkInternalAcceptPairingCode(
+  expectedReceiverCode: string,
+  localOwnCode: string | null | undefined,
+): InternalAcceptPairingCodeCheck {
+  const expected = expectedReceiverCode.trim()
+  const local = typeof localOwnCode === 'string' ? normalizePairingCode(localOwnCode) : null
+  const expectedDisplay = formatPairingCodeForDisplay(expected)
+  if (!local) {
+    const code = INTERNAL_ENDPOINT_ERROR_CODES.INTERNAL_LOCAL_PAIRING_CODE_UNAVAILABLE
+    return {
+      ok: false,
+      code,
+      error:
+        `${code}: This handshake was created for the device with pairing code ${expectedDisplay}, ` +
+        `but this device's own pairing code could not be read, so it cannot be checked. ` +
+        `Open Settings → Orchestrator mode on this device, check that a pairing code is shown, then accept again.`,
+    }
+  }
+  if (normalizePairingCode(expected) !== local) {
+    const code = INTERNAL_ENDPOINT_ERROR_CODES.INTERNAL_PEER_DEVICE_MISMATCH
+    return {
+      ok: false,
+      code,
+      error:
+        `${code}: This handshake was created for the device with pairing code ${expectedDisplay}. ` +
+        `This device's pairing code is ${formatPairingCodeForDisplay(local)}, so the capsule was created for a different device. ` +
+        `Open it on the device with code ${expectedDisplay}, or ask the sender to create a new handshake with code ${formatPairingCodeForDisplay(local)}.`,
+    }
+  }
+  return { ok: true }
 }

@@ -54,7 +54,7 @@ function preflightLikeHandleHandshakeAccept(
 }
 
 describe('handshakeRefactorRegression.matrix — X25519 preflight model (M2, M3, M4, M5)', () => {
-  const internalParams = { device_name: 'A', local_pairing_code_typed: '123456' }
+  const internalParams = { device_name: 'A' }
   const normalParams = { senderX25519PublicKeyB64: MOCK_EXTENSION_X25519_PUBLIC_B64 }
 
   test('matrix_M2_normal_record_without_X25519_fails_ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED', () => {

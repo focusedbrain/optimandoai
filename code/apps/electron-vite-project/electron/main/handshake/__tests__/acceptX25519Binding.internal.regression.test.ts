@@ -127,15 +127,13 @@ describe('acceptX25519Binding — internal', () => {
         fromAccountId: 'acct',
         device_role: 'sandbox',
         device_name: 'SandboxComputer',
-        local_pairing_code_typed: '123456',
       },
       db,
     )
 
     expect((result as { code?: string }).code).not.toBe('ERR_HANDSHAKE_ACCEPT_X25519_REQUIRED')
     expect((result as { success?: boolean }).success).toBe(false)
-    // Phase B: pairing-code device-mismatch check fires before the endpoint-pair
-    // distinctness check when the record carries internal_peer_device_id.
+    // The capsule's pairing code (123456) is compared with this device's own code.
     expect(String((result as { error?: string }).error ?? '')).toContain('INTERNAL_PEER_DEVICE_MISMATCH')
   })
 })

@@ -3772,7 +3772,7 @@ app.whenReady().then(async () => {
       }
     })
 
-    ipcMain.handle('handshake:accept', async (_e, id: string, sharingMode: string, fromAccountId: string, contextOpts?: { context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean; ai_processing_mode?: string }; device_name?: string; device_role?: 'host' | 'sandbox'; local_pairing_code_typed?: string; internal_peer_device_id?: string; internal_peer_device_role?: string; internal_peer_computer_name?: string; internal_peer_pairing_code?: string; expected_preview_hash?: string }) => {
+    ipcMain.handle('handshake:accept', async (_e, id: string, sharingMode: string, fromAccountId: string, contextOpts?: { context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean; ai_processing_mode?: string }; device_name?: string; device_role?: 'host' | 'sandbox'; internal_peer_device_id?: string; internal_peer_device_role?: string; internal_peer_computer_name?: string; internal_peer_pairing_code?: string; expected_preview_hash?: string }) => {
       try {
         const db = await getHandshakeDb()
         if (!db) return { success: false, error: 'No active session. Please log in first.' }
@@ -3818,14 +3818,6 @@ app.whenReady().then(async () => {
         ] as const) {
           const v = co && typeof (co as Record<string, unknown>)[peerKey] === 'string' ? String((co as Record<string, unknown>)[peerKey]).trim() : ''
           if (v) (params as Record<string, string>)[peerKey] = v
-        }
-        // 6-digit pairing code typed by the user in AcceptHandshakeModal. ipc.ts
-        // (handshake.accept) compares this against the `receiver_pairing_code` baked
-        // into the originating initiate capsule (persisted as
-        // `internal_peer_pairing_code` on the handshake record). Without it, internal
-        // accepts fail with INTERNAL_ENDPOINT_INCOMPLETE.
-        if (typeof contextOpts?.local_pairing_code_typed === 'string' && contextOpts.local_pairing_code_typed.trim()) {
-          params.local_pairing_code_typed = contextOpts.local_pairing_code_typed.trim()
         }
         if (typeof contextOpts?.expected_preview_hash === 'string') {
           params.expected_preview_hash = contextOpts.expected_preview_hash

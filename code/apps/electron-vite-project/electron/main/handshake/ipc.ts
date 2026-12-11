@@ -127,9 +127,9 @@ import {
   validateInternalEndpointFields,
   validateInternalEndpointPairDistinct,
   validateInternalInitiateContract,
-  isValidPairingCodeFormat,
   normalizePairingCode,
   formatPairingCodeForDisplay,
+  checkInternalAcceptPairingCode,
   INTERNAL_ENDPOINT_ERROR_CODES as INTERNAL_ERROR_CODES,
 } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
 import {
@@ -1697,7 +1697,7 @@ export async function handleHandshakeRPC(
     }
 
     case 'handshake.accept': {
-      const { handshake_id, sharing_mode: requested_sharing_mode, fromAccountId, context_blocks: receiverRawBlocks, profile_ids: receiverProfileIds, profile_items: receiverProfileItems, p2p_endpoint: p2pEndpointParam, policy_selections: acceptPolicySelections, device_name: acceptDeviceName, device_role: acceptDeviceRole, local_pairing_code_typed: acceptTypedPairingCode, expected_preview_hash: acceptExpectedPreviewHash } = params as {
+      const { handshake_id, sharing_mode: requested_sharing_mode, fromAccountId, context_blocks: receiverRawBlocks, profile_ids: receiverProfileIds, profile_items: receiverProfileItems, p2p_endpoint: p2pEndpointParam, policy_selections: acceptPolicySelections, device_name: acceptDeviceName, device_role: acceptDeviceRole, expected_preview_hash: acceptExpectedPreviewHash } = params as {
         handshake_id: string
         sharing_mode: 'receive-only' | 'reciprocal'
         fromAccountId: string
@@ -1708,14 +1708,6 @@ export async function handleHandshakeRPC(
         policy_selections?: { ai_processing_mode?: 'none' | 'local_only' | 'internal_and_cloud' } | { cloud_ai?: boolean; internal_ai?: boolean }
         device_name?: string
         device_role?: 'host' | 'sandbox'
-        /**
-         * Internal handshakes only — the 6-digit pairing code the user typed in the
-         * AcceptHandshakeModal (this device's own code). Must equal the capsule's
-         * `receiver_pairing_code` (persisted as `internal_peer_pairing_code` on the
-         * record). Required for new internal capsules; ignored for legacy capsules
-         * that only carry `internal_peer_device_id`.
-         */
-        local_pairing_code_typed?: string
         /**
          * Staged Connect offers only — `connect_offer_preview.preview_hash` of the
          * preview the user was shown; consent refuses a different preview. The
@@ -1840,49 +1832,18 @@ export async function handleHandshakeRPC(
         // Peer-device check.
         //
         // New capsules carry `receiver_pairing_code` (persisted as
-        // `internal_peer_pairing_code`) — verify by string-equality against the user's
-        // typed code, which must equal this device's own pairing code from
-        // orchestratorModeStore. Typing the code is a deliberate UX choice: the user
-        // confirms they're on the right device by reading the code from Settings.
+        // `internal_peer_pairing_code`). It must equal this device's own pairing code
+        // from orchestratorModeStore — compared directly, the user types nothing.
+        // The pairing code is a routing token only (PC-1): it is compared here and
+        // never used in key derivation, encryption or authentication.
         //
         // Legacy capsules (created before the pairing-code refactor) only carry
         // `internal_peer_device_id` — fall back to the original UUID-equality check
         // against the local instance id.
         const expectedReceiverCode = record.internal_peer_pairing_code?.trim() ?? ''
-        const localOwnCode = getLocalPairingCode()
-        const typedCode = normalizePairingCode(acceptTypedPairingCode ?? null)
         if (expectedReceiverCode) {
-          if (!typedCode || !isValidPairingCodeFormat(typedCode)) {
-            return {
-              success: false,
-              error:
-                `${INTERNAL_ERROR_CODES.INTERNAL_PAIRING_CODE_INVALID}: Enter the 6-digit pairing code shown in this device's Settings → Orchestrator mode to accept the handshake.`,
-            }
-          }
-          if (typedCode !== expectedReceiverCode) {
-            const expectedDisplay = formatPairingCodeForDisplay(expectedReceiverCode)
-            const localDisplay = localOwnCode
-              ? formatPairingCodeForDisplay(localOwnCode)
-              : 'unknown'
-            return {
-              success: false,
-              error:
-                `${INTERNAL_ERROR_CODES.INTERNAL_PEER_DEVICE_MISMATCH}: This handshake was sent to a device with pairing code ${expectedDisplay}. This device's code is ${localDisplay}. Open the capsule on the other device.`,
-            }
-          }
-          // Defense in depth: if we know the local pairing code from the orchestrator
-          // store, the typed code MUST also equal it. Catches a user who typed the
-          // sender's intended code but on the wrong device — same string, different
-          // physical machine.
-          if (localOwnCode && typedCode !== localOwnCode) {
-            const expectedDisplay = formatPairingCodeForDisplay(expectedReceiverCode)
-            const localDisplay = formatPairingCodeForDisplay(localOwnCode)
-            return {
-              success: false,
-              error:
-                `${INTERNAL_ERROR_CODES.INTERNAL_PEER_DEVICE_MISMATCH}: This handshake was sent to a device with pairing code ${expectedDisplay}. This device's code is ${localDisplay}. Open the capsule on the other device.`,
-            }
-          }
+          const peerCheck = checkInternalAcceptPairingCode(expectedReceiverCode, getLocalPairingCode())
+          if (!peerCheck.ok) return { success: false, error: peerCheck.error }
         } else if (
           record.internal_peer_device_id?.trim() &&
           acceptLocalDev.trim() !== record.internal_peer_device_id.trim()
