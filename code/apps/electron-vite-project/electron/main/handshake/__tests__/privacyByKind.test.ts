@@ -456,6 +456,30 @@ describe('I — saving the privacy settings', () => {
     expect(require('node:fs').readFileSync(process.env[PRIVACY_OFFERING_FILE_ENV]!, 'utf8')).toBe(before)
   })
 
+  test('RPC get: shipped defaults are drafts; hashes are computed, not stored', async () => {
+    const r = (await handleHandshakeRPC('handshake.privacySettings.get', {}, null as any)) as any
+    expect(r.success).toBe(true)
+    expect(r.valid).toBe(true)
+    expect(r.draft_fields).toEqual(expect.arrayContaining(['controller_name', 'notice_version', 'terms_version']))
+    expect(r.config.storage_period_basis).toBe('connection_lifetime')
+    expect(r.computed.notice_hash).toMatch(/^[0-9a-f]{64}$/)
+    expect(r.computed.terms_hash).toMatch(/^[0-9a-f]{64}$/)
+    expect(r.lists.storage_period_basis).toEqual(['connection_lifetime', 'fixed_days'])
+  })
+
+  test('RPC save: a valid save returns the new payload; a refusal names the field and writes nothing', async () => {
+    const ok = (await handleHandshakeRPC('handshake.privacySettings.save', { config: CONFIGURED }, null as any)) as any
+    expect(ok.success).toBe(true)
+    expect(ok.draft_fields).toEqual([])
+    expect(ok.config.controller_name).toBe('Example Controller Ltd')
+    const before = require('node:fs').readFileSync(process.env[PRIVACY_OFFERING_FILE_ENV]!, 'utf8')
+    const bad = (await handleHandshakeRPC('handshake.privacySettings.save', { config: { ...CONFIGURED, purpose: 'marketing' } }, null as any)) as any
+    expect(bad.success).toBe(false)
+    expect(bad.field).toBe('purpose')
+    expect(typeof bad.error).toBe('string')
+    expect(require('node:fs').readFileSync(process.env[PRIVACY_OFFERING_FILE_ENV]!, 'utf8')).toBe(before)
+  })
+
   test('fixed_days persists the period', () => {
     const r = savePrivacyOfferingConfig({ ...CONFIGURED, storage_period_basis: 'fixed_days', storage_period_days: 30 })
     expect(r.ok && r.config.storage_period_days).toBe(30)

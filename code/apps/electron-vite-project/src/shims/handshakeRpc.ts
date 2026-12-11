@@ -3,6 +3,7 @@
  * instead of chrome.runtime.sendMessage.
  */
 
+import type { PrivacySettingsResult, PrivacySettingsValues } from '@shared/handshake/privacySettings'
 import {
   peerKeyMaterialFromBackendRow,
   type HandshakeRecord,
@@ -147,6 +148,8 @@ export async function initiateHandshake(
     message?: string
     context_blocks?: Array<{ block_id: string; block_hash: string; type: string; content: string | Record<string, unknown>; scope_id?: string }>
     policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }
+    /** H1: "Attach privacy information" (mutual agreements; off by default). */
+    attach_privacy?: boolean
   },
 ): Promise<HandshakeInitiateResponse> {
   if (window.handshakeView?.initiateHandshake) {
@@ -167,6 +170,8 @@ export async function buildHandshakeForDownload(
     message?: string
     context_blocks?: Array<{ block_id: string; block_hash: string; type: string; content: string | Record<string, unknown>; scope_id?: string }>
     policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }
+    /** H1: "Attach privacy information" (mutual agreements; off by default). */
+    attach_privacy?: boolean
   },
 ): Promise<HandshakeBuildForDownloadResponse> {
   if (window.handshakeView?.buildForDownload) {
@@ -196,6 +201,8 @@ export async function acceptHandshake(
     device_role?: 'host' | 'sandbox'
     /** Staged Connect offer: hash of the preview the dialog rendered (required by main). */
     expected_preview_hash?: string
+    /** H2: the acceptor's "Attach privacy information" switch. */
+    attach_privacy?: boolean
   },
 ): Promise<HandshakeAcceptResponse> {
   if (!window.handshakeView?.acceptHandshake) throw new Error('Handshake IPC not available')
@@ -213,6 +220,22 @@ export async function refreshHandshake(
 
 export async function revokeHandshake(_handshakeId: string): Promise<{ status: string }> {
   throw new Error('revokeHandshake not available in Electron')
+}
+
+async function dashboardHandshakeRpc<T>(method: string, params: Record<string, unknown>): Promise<T> {
+  const fn = (window.handshakeView as any)?.vaultRpc
+  if (typeof fn !== 'function') throw new Error(`${method} not available (handshakeView bridge missing)`)
+  return (await fn({ method, params })) as T
+}
+
+/** Item I: the privacy settings for this side's offerings (no vault needed). */
+export async function getPrivacyOfferingSettings(): Promise<PrivacySettingsResult> {
+  return dashboardHandshakeRpc<PrivacySettingsResult>('handshake.privacySettings.get', { skipVaultContext: true })
+}
+
+/** Item I: save the privacy settings; main validates and computes the hashes. */
+export async function savePrivacyOfferingSettings(config: Partial<PrivacySettingsValues>): Promise<PrivacySettingsResult> {
+  return dashboardHandshakeRpc<PrivacySettingsResult>('handshake.privacySettings.save', { config, skipVaultContext: true })
 }
 
 export async function deleteHandshake(handshakeId: string): Promise<{ success: boolean; error?: string }> {

@@ -56,4 +56,11 @@ describe('buildHandshakeAcceptSafeOpts (preload handshake:accept)', () => {
       expect(buildHandshakeAcceptSafeOpts({ expected_preview_hash: bad })).toEqual({})
     }
   })
+
+  it('H2: attach_privacy passes only as true; anything else is dropped', () => {
+    expect(buildHandshakeAcceptSafeOpts({ attach_privacy: true })).toMatchObject({ attach_privacy: true })
+    for (const v of [false, 'true', 1, null, {}]) {
+      expect(buildHandshakeAcceptSafeOpts({ attach_privacy: v, device_name: 'x' }) ?? {}).not.toHaveProperty('attach_privacy')
+    }
+  })
 })

@@ -38,7 +38,44 @@ import {
   PrivacyBlockError,
   type InitiateBuildResult,
 } from './capsuleBuilder'
-import { privacyBlockForHandshake } from '../config/privacyOffering'
+import {
+  loadPrivacyOfferingConfig,
+  privacyBlockForHandshake,
+  privacyOfferingDraftFields,
+  savePrivacyOfferingConfig,
+  validatePrivacyOfferingConfig,
+  PRIVACY_SETTINGS_FROM_CONFIG,
+  type PrivacyOfferingConfig,
+} from '../config/privacyOffering'
+import {
+  PRIVACY_LEGAL_BASES,
+  PRIVACY_MAX_STORAGE_DAYS,
+  PRIVACY_PURPOSES,
+  PRIVACY_STORAGE_PERIOD_BASES,
+  PRIVACY_TEXT_LIMITS,
+  sha256HexUtf8,
+} from './privacyBlock'
+
+/** Item I: what the editor needs — the values, the lists, the limits, computed hashes, draft state. */
+function privacySettingsPayload(cfg: PrivacyOfferingConfig) {
+  const values: Record<string, unknown> = {}
+  for (const key of PRIVACY_SETTINGS_FROM_CONFIG) values[key] = cfg[key]
+  const problem = validatePrivacyOfferingConfig(cfg)
+  return {
+    config: values,
+    draft_fields: privacyOfferingDraftFields(cfg),
+    valid: problem === null,
+    problem: problem?.reason ?? null,
+    problem_field: problem?.field ?? null,
+    computed: { notice_hash: sha256HexUtf8(cfg.notice_text), terms_hash: sha256HexUtf8(cfg.terms_text) },
+    lists: {
+      purpose: [...PRIVACY_PURPOSES],
+      legal_basis: [...PRIVACY_LEGAL_BASES],
+      storage_period_basis: [...PRIVACY_STORAGE_PERIOD_BASES],
+    },
+    limits: { ...PRIVACY_TEXT_LIMITS, storage_period_days_max: PRIVACY_MAX_STORAGE_DAYS },
+  }
+}
 import { offeringKindOf, type HandshakeKindForPrivacy, type PrivacyBlock } from './privacyBlock'
 import { getHandshakePrivacyBlocks } from './privacyRecord'
 
@@ -1116,6 +1153,19 @@ export async function handleHandshakeRPC(
         notifyBeapRecipientPending(r.handshakeId)
       }
       return r
+    }
+
+    // ── Item I: privacy settings editor (no DB, no vault; settings file only) ──
+    case 'handshake.privacySettings.get': {
+      const cfg = loadPrivacyOfferingConfig()
+      return { success: true, ...privacySettingsPayload(cfg) }
+    }
+
+    case 'handshake.privacySettings.save': {
+      const input = (params as { config?: unknown })?.config
+      const r = savePrivacyOfferingConfig(input)
+      if (!r.ok) return { success: false, error: r.reason, field: r.field ?? null }
+      return { success: true, ...privacySettingsPayload(r.config) }
     }
 
     case 'handshake.checkSendReady': {

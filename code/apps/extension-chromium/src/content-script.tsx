@@ -17,6 +17,7 @@ import { BEAP_EDIT_SESSION_IMPORT_TYPE } from './beap-messages/beapSessionEditBr
 import { BEAP_RUN_AUTOMATION_TYPE } from './beap-messages/beapSessionRunBridge'
 import { electronRpc } from './rpc/electronRpc'
 import { pairingCodeRegistrationView, isPairingCodeRegistrationStatus } from '@shared/handshake/pairingCodeRegistration'
+import { openPrivacyOfferingEditorOverlay } from './handshake/components/PrivacyOfferingEditor'
 import {
   globalSessionContextStorageKeys,
   logGlobalContextSessionKey,
@@ -31464,6 +31465,15 @@ ${pageText}
               </div>
             </div>
 
+            <div data-testid="settings-privacy-offering-card" style="background:var(--cs-card-bg);border:1px solid var(--cs-border);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;">
+              <span style="font-size:13px;font-weight:500;color:var(--cs-input-text);display:block;margin-bottom:6px;">🛡️ Privacy information for your offerings</span>
+              <div style="font-size:11px;color:var(--cs-muted);line-height:1.4;margin-bottom:6px;">
+                What you attach to a handshake where you choose to (or where a public offering requires it). Never attached to connections between your own devices.
+              </div>
+              <button id="privacy-offering-settings-btn" type="button" data-testid="settings-privacy-offering-open"
+                      style="align-self:flex-start;padding:4px 10px;font-size:11px;border:1px solid var(--cs-border);background:transparent;color:var(--cs-input-text);border-radius:4px;cursor:pointer;">Edit privacy information</button>
+            </div>
+
             <div style="background:var(--cs-card-bg);border:1px solid var(--cs-border);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;">
               <span style="font-size:13px;font-weight:500;color:var(--cs-input-text);display:block;margin-bottom:6px;">🎨 Appearance</span>
               <label style="font-size:11px;color:var(--cs-muted);display:block;margin-bottom:2px;">Theme</label>
@@ -31919,6 +31929,10 @@ ${pageText}
       const sandboxBtn = document.getElementById('btn-mode-sandbox')
       const deviceNameInput = document.getElementById('device-name-input') as HTMLInputElement | null
       const pairingCodeEl = document.getElementById('this-device-pairing-code')
+      // Item I: Settings -> "Privacy information for your offerings".
+      document.getElementById('privacy-offering-settings-btn')?.addEventListener('click', () => {
+        openPrivacyOfferingEditorOverlay()
+      })
       const regenerateBtn = document.getElementById('this-device-regenerate-button') as HTMLButtonElement | null
       const pairingCodeStatusEl = document.getElementById('this-device-pairing-code-status')
       const pairingCodeRegistrationEl = document.getElementById('this-device-pairing-code-registration')

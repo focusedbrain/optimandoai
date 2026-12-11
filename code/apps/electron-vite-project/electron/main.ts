@@ -3773,7 +3773,7 @@ app.whenReady().then(async () => {
       }
     })
 
-    ipcMain.handle('handshake:accept', async (_e, id: string, sharingMode: string, fromAccountId: string, contextOpts?: { context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean; ai_processing_mode?: string }; device_name?: string; device_role?: 'host' | 'sandbox'; internal_peer_device_id?: string; internal_peer_device_role?: string; internal_peer_computer_name?: string; internal_peer_pairing_code?: string; expected_preview_hash?: string }) => {
+    ipcMain.handle('handshake:accept', async (_e, id: string, sharingMode: string, fromAccountId: string, contextOpts?: { context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean; ai_processing_mode?: string }; device_name?: string; device_role?: 'host' | 'sandbox'; internal_peer_device_id?: string; internal_peer_device_role?: string; internal_peer_computer_name?: string; internal_peer_pairing_code?: string; expected_preview_hash?: string; attach_privacy?: boolean }) => {
       try {
         const db = await getHandshakeDb()
         if (!db) return { success: false, error: 'No active session. Please log in first.' }
@@ -3820,6 +3820,7 @@ app.whenReady().then(async () => {
           const v = co && typeof (co as Record<string, unknown>)[peerKey] === 'string' ? String((co as Record<string, unknown>)[peerKey]).trim() : ''
           if (v) (params as Record<string, string>)[peerKey] = v
         }
+        if (contextOpts?.attach_privacy === true) params.attach_privacy = true
         if (typeof contextOpts?.expected_preview_hash === 'string') {
           params.expected_preview_hash = contextOpts.expected_preview_hash
         }
@@ -5085,10 +5086,11 @@ app.whenReady().then(async () => {
 
     // email:listAccounts is registered by registerEmailHandlers() â€” do not duplicate here
 
-    ipcMain.handle('handshake:initiate', async (_e, receiverEmail: string, fromAccountId: string, contextOpts?: { skipVaultContext?: boolean; message?: string; context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }; profile_id?: string; device_name?: string; device_role?: 'host' | 'sandbox'; counterparty_device_id?: string; counterparty_device_role?: 'host' | 'sandbox'; counterparty_computer_name?: string; counterparty_pairing_code?: string }) => {
+    ipcMain.handle('handshake:initiate', async (_e, receiverEmail: string, fromAccountId: string, contextOpts?: { skipVaultContext?: boolean; message?: string; context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }; profile_id?: string; device_name?: string; device_role?: 'host' | 'sandbox'; counterparty_device_id?: string; counterparty_device_role?: 'host' | 'sandbox'; counterparty_computer_name?: string; counterparty_pairing_code?: string; attach_privacy?: boolean }) => {
       try {
         const db = await getHandshakeDb()
         return await handleHandshakeRPC('handshake.initiate', {
+          ...(contextOpts?.attach_privacy === true ? { attach_privacy: true } : {}),
           receiverUserId: receiverEmail,
           receiverEmail,
           fromAccountId,
@@ -5115,7 +5117,7 @@ app.whenReady().then(async () => {
       }
     })
 
-    ipcMain.handle('handshake:buildForDownload', async (_e, receiverEmail: string, contextOpts?: { skipVaultContext?: boolean; message?: string; context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }; profile_id?: string; device_name?: string; device_role?: 'host' | 'sandbox'; counterparty_device_id?: string; counterparty_device_role?: 'host' | 'sandbox'; counterparty_computer_name?: string; counterparty_pairing_code?: string }) => {
+    ipcMain.handle('handshake:buildForDownload', async (_e, receiverEmail: string, contextOpts?: { skipVaultContext?: boolean; message?: string; context_blocks?: any[]; profile_ids?: string[]; profile_items?: any[]; policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }; profile_id?: string; device_name?: string; device_role?: 'host' | 'sandbox'; counterparty_device_id?: string; counterparty_device_role?: 'host' | 'sandbox'; counterparty_computer_name?: string; counterparty_pairing_code?: string; attach_privacy?: boolean }) => {
       try {
         const db = await getHandshakeDb()
         if (!db) {
@@ -5123,6 +5125,7 @@ app.whenReady().then(async () => {
           return { success: false, error: 'No active session. Please log in before exporting a handshake capsule.' }
         }
         return await handleHandshakeRPC('handshake.buildForDownload', {
+          ...(contextOpts?.attach_privacy === true ? { attach_privacy: true } : {}),
           receiverUserId: receiverEmail,
           receiverEmail,
           skipVaultContext: contextOpts?.skipVaultContext ?? true,

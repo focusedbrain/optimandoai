@@ -64,6 +64,9 @@ export function buildHandshakeAcceptSafeOpts(contextOpts: unknown): Record<strin
   const ipc = optString(opts, 'internal_peer_pairing_code', 32)
   if (ipc) out.internal_peer_pairing_code = ipc
 
+  // H2: the acceptor's "Attach privacy information" switch (boolean only).
+  if (opts.attach_privacy === true) out.attach_privacy = true
+
   if (typeof opts.expected_preview_hash === 'string' && /^[0-9a-f]{64}$/.test(opts.expected_preview_hash.trim())) {
     out.expected_preview_hash = opts.expected_preview_hash.trim()
   }

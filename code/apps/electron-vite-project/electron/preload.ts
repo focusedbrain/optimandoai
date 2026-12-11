@@ -1087,6 +1087,8 @@ contextBridge.exposeInMainWorld('handshakeView', {
       ...(typeof opts.counterparty_pairing_code === 'string' && /^\d{6}$/.test(opts.counterparty_pairing_code.trim())
         ? { counterparty_pairing_code: opts.counterparty_pairing_code.trim() }
         : {}),
+      // H1: the send form's "Attach privacy information" switch (boolean only).
+      ...(opts.attach_privacy === true ? { attach_privacy: true } : {}),
     } : undefined
     return ipcRenderer.invoke('handshake:initiate', email, acct, safeOpts)
   },
@@ -1118,6 +1120,8 @@ contextBridge.exposeInMainWorld('handshakeView', {
       ...(typeof opts.counterparty_pairing_code === 'string' && /^\d{6}$/.test(opts.counterparty_pairing_code.trim())
         ? { counterparty_pairing_code: opts.counterparty_pairing_code.trim() }
         : {}),
+      // H1: the send form's "Attach privacy information" switch (boolean only).
+      ...(opts.attach_privacy === true ? { attach_privacy: true } : {}),
     } : undefined
     return ipcRenderer.invoke('handshake:buildForDownload', email, safeOpts)
   },

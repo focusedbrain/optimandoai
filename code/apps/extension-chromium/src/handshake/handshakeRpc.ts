@@ -6,6 +6,7 @@
  */
 
 import { removeLocalMlkemSecret } from './mlkemHandshakeStorage'
+import type { PrivacySettingsResult, PrivacySettingsValues } from '@shared/handshake/privacySettings'
 import {
   peerKeyMaterialFromBackendRow,
   type HandshakeRecord,
@@ -143,6 +144,8 @@ export async function initiateHandshake(
      * Ignored when `counterparty_device_id` is also provided.
      */
     counterparty_pairing_code?: string
+    /** H1: "Attach privacy information" (mutual agreements; off by default). */
+    attach_privacy?: boolean
   },
 ): Promise<HandshakeInitiateResponse> {
   const inferredCounterpartyRole = inferCounterpartyDeviceRole(
@@ -171,6 +174,7 @@ export async function initiateHandshake(
     ...(options?.counterparty_computer_name?.trim()
       ? { counterparty_computer_name: options.counterparty_computer_name.trim() }
       : {}),
+    ...(options?.attach_privacy === true ? { attach_privacy: true } : {}),
     ...(options?.counterparty_pairing_code?.trim()
       ? { counterparty_pairing_code: options.counterparty_pairing_code.trim() }
       : {}),
@@ -197,6 +201,8 @@ export async function buildHandshakeForDownload(
     counterparty_computer_name?: string
     /** See {@link initiateHandshake} — pairing-code shorthand for internal handshakes. */
     counterparty_pairing_code?: string
+    /** H1: "Attach privacy information" (mutual agreements; off by default). */
+    attach_privacy?: boolean
   },
 ): Promise<HandshakeBuildForDownloadResponse> {
   const rid = receiverEmail.trim().toLowerCase()
@@ -225,6 +231,7 @@ export async function buildHandshakeForDownload(
     ...(options?.counterparty_computer_name?.trim()
       ? { counterparty_computer_name: options.counterparty_computer_name.trim() }
       : {}),
+    ...(options?.attach_privacy === true ? { attach_privacy: true } : {}),
     ...(options?.counterparty_pairing_code?.trim()
       ? { counterparty_pairing_code: options.counterparty_pairing_code.trim() }
       : {}),
@@ -245,6 +252,8 @@ export async function acceptHandshake(
     device_role?: 'host' | 'sandbox'
     /** Staged Connect offer: hash of the preview the dialog rendered (required by main). */
     expected_preview_hash?: string
+    /** H2: the acceptor's "Attach privacy information" (mutual agreements; off by default). */
+    attach_privacy?: boolean
   },
 ): Promise<HandshakeAcceptResponse> {
   const res = await sendHandshakeRpc<HandshakeAcceptResponse>('handshake.accept', {
@@ -258,6 +267,7 @@ export async function acceptHandshake(
     device_name: contextOpts?.device_name,
     device_role: contextOpts?.device_role,
     ...(contextOpts?.expected_preview_hash ? { expected_preview_hash: contextOpts.expected_preview_hash } : {}),
+    ...(contextOpts?.attach_privacy === true ? { attach_privacy: true } : {}),
   })
 
   return res
@@ -281,6 +291,16 @@ export async function revokeHandshake(handshakeId: string): Promise<{ status: st
   return sendHandshakeRpc<{ status: string }>('handshake.initiateRevocation', {
     handshakeId,
   })
+}
+
+/** Item I: the privacy settings for this side's offerings (no vault needed). */
+export async function getPrivacyOfferingSettings(): Promise<PrivacySettingsResult> {
+  return sendHandshakeRpc<PrivacySettingsResult>('handshake.privacySettings.get', { skipVaultContext: true })
+}
+
+/** Item I: save the privacy settings; main validates and computes the hashes. */
+export async function savePrivacyOfferingSettings(config: Partial<PrivacySettingsValues>): Promise<PrivacySettingsResult> {
+  return sendHandshakeRpc<PrivacySettingsResult>('handshake.privacySettings.save', { config, skipVaultContext: true })
 }
 
 export async function deleteHandshake(handshakeId: string): Promise<{ success: boolean; error?: string }> {
