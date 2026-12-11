@@ -12,6 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Copy workspace manifests first (no node_modules, no dist — .dockerignore excludes them)
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+# The root postinstall runs this desktop-only script. The relay does not use the cipher driver;
+# with apps/ excluded the script finds nothing to install, warns and exits 0.
+COPY scripts/install-sqlite-ciphers.cjs scripts/install-sqlite-ciphers.cjs
 COPY packages/ingestion-core/ packages/ingestion-core/
 COPY packages/coordination-service/ packages/coordination-service/
 
