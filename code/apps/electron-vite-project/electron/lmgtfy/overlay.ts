@@ -1,4 +1,5 @@
 ﻿import { BrowserWindow, screen } from 'electron'
+import { appIconPath } from '../main/appIcon'
 
 export interface Selection {
   displayId: number
@@ -60,6 +61,7 @@ export function beginOverlay(
     for (const d of displays){
       console.log(`[OVERLAY] Creating overlay for display ${d.id} at ${d.bounds.x},${d.bounds.y} size ${d.bounds.width}x${d.bounds.height}`)
       const overlay = new BrowserWindow({
+        icon: appIconPath(),
         x: d.bounds.x,
         y: d.bounds.y,
         width: d.bounds.width,
@@ -241,6 +243,7 @@ export function showStreamTriggerOverlay(displayId: number, rect: { x: number, y
     if (!display) return
 
     const overlay = new BrowserWindow({
+      icon: appIconPath(),
       x: display.bounds.x,
       y: display.bounds.y,
       width: display.bounds.width,

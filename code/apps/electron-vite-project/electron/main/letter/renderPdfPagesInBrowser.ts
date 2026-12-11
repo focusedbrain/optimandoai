@@ -10,6 +10,7 @@ import path from 'path'
 import os from 'os'
 import { createRequire } from 'node:module'
 import { BrowserWindow, type WebContents } from 'electron'
+import { appIconPath } from '../appIcon'
 
 const require = createRequire(import.meta.url)
 
@@ -118,6 +119,7 @@ export async function renderPdfPagesToImages(absPath: string): Promise<{
     fs.writeFileSync(path.join(tmpRoot, 'index.html'), INDEX_HTML, 'utf8')
 
     win = new BrowserWindow({
+      icon: appIconPath(),
       show: false,
       width: 1200,
       height: 1600,

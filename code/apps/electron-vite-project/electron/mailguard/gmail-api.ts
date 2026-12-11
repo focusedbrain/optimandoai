@@ -6,6 +6,7 @@
  */
 
 import { BrowserWindow, app } from 'electron'
+import { appIconPath } from '../main/appIcon'
 import * as https from 'https'
 import * as http from 'http'
 import * as url from 'url'
@@ -94,6 +95,7 @@ export function startOAuthFlow(): Promise<boolean> {
         
         // Open auth window
         authWindow = new BrowserWindow({
+          icon: appIconPath(),
           width: 600,
           height: 700,
           webPreferences: {

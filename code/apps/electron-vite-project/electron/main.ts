@@ -979,6 +979,7 @@ import {
   type WatchdogScanRequest,
 } from './watchdog/watchdogService'
 import { registerMainWindowAccessor } from './main/mainWindowAccessor'
+import { appIconPath, appIconPngPath } from './main/appIcon'
 import { readTriggerListFromRenderer } from './main/projects/triggerProjectList'
 import {
   invokeOptimizerGetStatus,
@@ -1335,8 +1336,7 @@ async function createWindow() {
   // Always create hidden - visibility is controlled by openDashboardWindow()
   win = new BrowserWindow({
     title: 'Optirando™',
-    // Legacy filename; asset displays Optirando branding (256×256 symbol).
-    icon: path.join(process.env.VITE_PUBLIC, 'wrdesk-logo.png'),
+    icon: appIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -2140,6 +2140,7 @@ async function createWindow() {
       // limited, but it should be migrated to a safe IPC-based dialog.
       // TODO(P1): Refactor to contextIsolation:true + IPC for credential input.
       const credWindow = new BrowserWindow({
+        icon: appIconPath(),
         width: 500,
         height: 400,
         webPreferences: {
@@ -2332,8 +2333,7 @@ async function createWindow() {
 
 function createTray() {
   try {
-    // Legacy filename; asset displays Optirando branding (symbol for compact tray).
-    tray = new Tray(path.join(process.env.VITE_PUBLIC, 'wrdesk-logo.png'))
+    tray = new Tray(appIconPath())
     updateTrayMenu()
     tray.setToolTip('Optirando Orchestrator')
 
@@ -2361,7 +2361,7 @@ function createTray() {
     }
     // Startup toast
     try {
-      new Notification({ title: 'Optirando Orchestrator', body: 'Running in background. Use Alt+Shift+S or chat icons to capture.' }).show()
+      new Notification({ title: 'Optirando Orchestrator', icon: appIconPngPath(), body: 'Running in background. Use Alt+Shift+S or chat icons to capture.' }).show()
     } catch {}
   } catch {}
 }

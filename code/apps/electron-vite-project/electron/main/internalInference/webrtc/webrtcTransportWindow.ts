@@ -5,6 +5,7 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow } from 'electron'
+import { appIconPath } from '../../appIcon'
 import { getP2pTransportPagePath } from '../../platform'
 import { getP2pInferenceFlags } from '../p2pInferenceFlags'
 
@@ -49,6 +50,7 @@ export async function ensureWebrtcTransportWindow(): Promise<BrowserWindow> {
   const preload = getWebrtcTransportPreloadPath()
   createPromise = (async () => {
     const w = new BrowserWindow({
+      icon: appIconPath(),
       show: false,
       width: 1,
       height: 1,

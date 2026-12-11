@@ -8,6 +8,7 @@
  */
 
 import { BrowserWindow, screen, Display } from 'electron'
+import { appIconPath } from '../main/appIcon'
 import * as path from 'path'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -151,6 +152,7 @@ export function activateMailGuard(targetDisplay?: Display, windowInfo?: WindowIn
   }
 
   mailguardOverlay = new BrowserWindow({
+    icon: appIconPath(),
     x: Math.round(overlayX),
     y: Math.round(overlayY),
     width: Math.round(overlayWidth),

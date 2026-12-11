@@ -7,6 +7,7 @@
 
 import { remoteMailChangesReadyToSend } from './mailSafetySwitch'
 import { ipcMain, BrowserWindow, shell, dialog, app } from 'electron'
+import { appIconPath } from '../appIcon'
 import { createHash, randomUUID } from 'crypto'
 import {
   DEBUG_AUTOSORT_DIAGNOSTICS,
@@ -6400,6 +6401,7 @@ ${formatSourceWeightingForPrompt(sortWeight)}`
 export async function showGmailSetupDialog(): Promise<{ success: boolean }> {
   return new Promise((resolve) => {
     const win = new BrowserWindow({
+      icon: appIconPath(),
       width: 550,
       height: 520,
       webPreferences: {
@@ -6670,6 +6672,7 @@ export async function showGmailSetupDialog(): Promise<{ success: boolean }> {
 export async function showOutlookSetupDialog(): Promise<{ success: boolean }> {
   return new Promise((resolve) => {
     const win = new BrowserWindow({
+      icon: appIconPath(),
       width: 550,
       height: 560,
       webPreferences: {

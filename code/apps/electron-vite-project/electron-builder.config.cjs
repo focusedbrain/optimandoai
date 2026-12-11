@@ -111,9 +111,14 @@ module.exports = {
     /** ASCII-only, no spaces — spaces in the .exe name have caused 0-byte or broken PE files on some Windows pack runs. */
     artifactName: 'WR-Desk-Setup-${version}.${ext}',
     executableName: 'WRDeskT',
+    /** Optirando icon; NSIS installer and uninstaller default to it (MUI_ICON / MUI_UNICON). */
+    icon: 'public/optirando-icon.ico',
     signAndEditExecutable: false,
     signDlls: false,
     verifyUpdateCodeSignature: false,
+  },
+  linux: {
+    icon: 'public/optirando-icon-512.png',
   },
   nsis: {
     oneClick: false,
