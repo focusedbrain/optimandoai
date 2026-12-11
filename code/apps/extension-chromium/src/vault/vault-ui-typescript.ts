@@ -955,7 +955,7 @@ async function loadVaultItems(container: HTMLElement, category: string) {
     
     // Ensure items is an array
     if (!Array.isArray(items)) {
-      console.error('[VAULT UI] listItems did not return an array:', items)
+      console.error('[VAULT UI] listItems did not return an array:', typeof items)
       listDiv.innerHTML = '<div style="text-align:center;padding:40px;color:var(--wrv-danger);">Error: Invalid response from server</div>'
       return
     }
@@ -1957,7 +1957,7 @@ async function loadContainersIntoTree(container: HTMLElement) {
     
     // Ensure containers is an array
     if (!Array.isArray(containers)) {
-      console.error('[VAULT UI] listContainers did not return an array:', containers)
+      console.error('[VAULT UI] listContainers did not return an array:', typeof containers)
       return
     }
     
@@ -3720,7 +3720,7 @@ function renderAddDataDialog(container: HTMLElement, preselectedCategory?: 'auto
       if (category === 'identity' || category === 'company') {
         const containerType = category === 'identity' ? 'person' : 'company'
         try {
-          console.log('[VAULT UI] Creating container:', containerType, title)
+          console.log('[VAULT UI] Creating container:', containerType, { titleLength: title.length })
           const container = await vaultAPI.createContainer(containerType, title, false)
           containerId = container.id
           console.log('[VAULT UI] Container created successfully:', containerId)
@@ -3738,7 +3738,7 @@ function renderAddDataDialog(container: HTMLElement, preselectedCategory?: 'auto
       
       // Create item with fields
       try {
-        console.log('[VAULT UI] Creating item:', { category, title, fieldsCount: fields.length, containerId })
+        console.log('[VAULT UI] Creating item:', { category, titleLength: title.length, fieldsCount: fields.length, containerId })
         const createdItem = await vaultAPI.createItem({
           container_id: containerId,
           category: category as any,

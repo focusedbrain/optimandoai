@@ -1212,7 +1212,7 @@ async function electronRequest(
 
       if (!response.ok) {
         const text = await response.text();
-        console.error(`[BG] HTTP ${response.status}:`, text.slice(0, 200));
+        console.error(`[BG] HTTP ${response.status}: bodyLength=`, text.length);
         let parsed: { error?: string; debug?: any } | null = null;
         try {
           parsed = JSON.parse(text) as { error?: string; debug?: any };
@@ -1239,7 +1239,7 @@ async function electronRequest(
 
       if (!contentType.includes('application/json')) {
         const text = await response.text();
-        console.error('[BG] Non-JSON response:', contentType, text.slice(0, 200));
+        console.error('[BG] Non-JSON response:', contentType, 'bodyLength=', text.length);
         lastError = 'Invalid response from server';
         lastErrorCode = 'INVALID_RESPONSE';
         continue;
@@ -3638,7 +3638,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           if (!response.ok) {
             return response.text().then(text => {
-              console.error('[BG] Vault API error response:', text)
+              console.error('[BG] Vault API error response:', response.status, 'bodyLength=', text.length)
               throw new Error(`HTTP ${response.status}: ${text}`)
             })
           }
@@ -5443,7 +5443,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!response.ok) {
             // Get error details from response
             return response.text().then(errorText => {
-              console.error('âŒ BG: SQLite HTTP error:', response.status, errorText)
+              console.error('âŒ BG: SQLite HTTP error:', response.status, 'bodyLength=', errorText.length)
               throw new Error(`HTTP ${response.status}: ${errorText}`)
             })
           }

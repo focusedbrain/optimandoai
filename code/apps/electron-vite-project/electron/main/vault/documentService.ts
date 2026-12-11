@@ -183,7 +183,7 @@ export async function importDocument(
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(id, safeName, mimeType, data.length, sha256, wrappedDEK, ciphertext, notes, now, now)
 
-  console.log(`[DOC VAULT] ✅ Imported "${safeName}" (${(data.length / 1024).toFixed(1)} KB, sha256=${sha256.slice(0, 12)}…)`)
+  console.log(`[DOC VAULT] ✅ Imported ${id} (${(data.length / 1024).toFixed(1)} KB, sha256=${sha256.slice(0, 12)}…)`)
 
   const doc: VaultDocument = {
     id,
@@ -238,7 +238,7 @@ export async function getDocument(
     : (Array.isArray(decryptedArr) ? decryptedArr[0] : String(decryptedArr))
   const content = Buffer.from(base64Content, 'base64')
 
-  console.log(`[DOC VAULT] ✅ Decrypted "${row.filename}" (${content.length} bytes)`)
+  console.log(`[DOC VAULT] ✅ Decrypted ${documentId} (${content.length} bytes)`)
 
   return {
     document: rowToDocument(row),

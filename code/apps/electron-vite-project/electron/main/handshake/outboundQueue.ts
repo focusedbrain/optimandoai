@@ -872,14 +872,6 @@ async function processOutboundQueueInner(
         const remaining_ms = Math.max(0, required - elapsed)
         const last_queue_error = row.error ?? null
         const p2pCfg = getP2PConfig(db)
-        const preview =
-          last_queue_error && last_queue_error.length > 0
-            ? last_queue_error.slice(0, 120)
-            : null
-        const last_queue_error_log =
-          last_queue_error && last_queue_error.length > 512
-            ? `${last_queue_error.slice(0, 512)}…`
-            : last_queue_error
         const fc = (row.failure_class as FailureClass | undefined) || undefined
         console.info(
           '[P2P-QUEUE]',
@@ -895,8 +887,6 @@ async function processOutboundQueueInner(
             throttle_extra_ms: throttleExtra,
             elapsed_ms: elapsed,
             remaining_ms,
-            last_queue_error: last_queue_error_log,
-            last_error_preview: preview,
             last_error_len: last_queue_error?.length ?? 0,
             failure_class: fc ?? null,
             use_coordination: p2pCfg.use_coordination,
@@ -1024,7 +1014,18 @@ async function processOutboundQueueInner(
       )
     }
 
-    console.log(`[P2P-QUEUE] Transport result for row ${row.id}: ${JSON.stringify(result)}`)
+    console.log(
+      `[P2P-QUEUE] Transport result for row ${row.id}: ${JSON.stringify({
+        success: result.success,
+        statusCode: result.statusCode ?? null,
+        error: result.error ?? null,
+        coordinationRelayDelivery: result.coordinationRelayDelivery ?? null,
+        recipientIngestConfirmed: result.recipientIngestConfirmed ?? null,
+        retryAfterSec: result.retryAfterSec ?? null,
+        localRelayValidationFailed: result.localRelayValidationFailed ?? false,
+        responseBodySnippetLength: result.responseBodySnippet?.length ?? 0,
+      })}`,
+    )
 
     if (result.success) {
       setP2PHealthOutboundSuccess()
@@ -1191,7 +1192,7 @@ async function processOutboundQueueInner(
           statusCode: 400,
           failure_class: failureClass,
           terminal: true,
-          response_body_snippet: snippet || undefined,
+          response_body_snippet_length: snippet.length,
           request_shape,
           queue_code: queueCode,
           relay_type_not_allowed: relayTypeNotAllowed,

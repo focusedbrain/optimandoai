@@ -236,17 +236,17 @@ function extractUserInfoFromTokens(tokens: {
       'email_verified', 'picture', 'locale', 'updated_at', 'scope',
       'realm_access', 'resource_access', 'allowed-origins',
     ]);
-    const customClaims: Record<string, string> = {};
+    const customClaimNames = new Set<string>();
     for (const p of [idPayload, accessPayload]) {
       if (p) {
-        for (const [k, v] of Object.entries(p)) {
+        for (const k of Object.keys(p)) {
           if (!standardClaims.has(k)) {
-            customClaims[k] = typeof v === 'object' ? JSON.stringify(v) : String(v);
+            customClaimNames.add(k);
           }
         }
       }
     }
-    console.log('[SESSION] ⚠️ No plan claim found in either token. Custom JWT claims:', JSON.stringify(customClaims));
+    console.log('[SESSION] ⚠️ No plan claim found in either token. Custom JWT claim names:', JSON.stringify(Array.from(customClaimNames)));
     console.log('[SESSION] ⚠️ Roles extracted:', JSON.stringify(roles));
   }
 

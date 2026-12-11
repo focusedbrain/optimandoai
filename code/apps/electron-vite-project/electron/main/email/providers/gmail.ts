@@ -427,7 +427,7 @@ export class GmailProvider extends BaseEmailProvider {
       )
       return this.parseGmailMessage(response)
     } catch (err) {
-      console.error('[Gmail] Error fetching message:', messageId, err)
+      console.error('[Gmail] Error fetching message:', messageId, err instanceof Error ? err.message : String(err))
       return null
     }
   }
@@ -456,7 +456,7 @@ export class GmailProvider extends BaseEmailProvider {
       
       return null
     } catch (err) {
-      console.error('[Gmail] Error fetching attachment:', err)
+      console.error('[Gmail] Error fetching attachment:', err instanceof Error ? err.message : String(err))
       return null
     }
   }
@@ -718,7 +718,7 @@ export class GmailProvider extends BaseEmailProvider {
       if (oauthConfig.credentialSourceUsed === 'builtin_public') {
         this.standardConnectAuthorizeClientIdFingerprint = oauthClientIdFingerprint(oauthConfig.clientId)
       }
-      console.log('[Gmail] Opening OAuth in system browser:', authUrl.substring(0, 100) + '...')
+      console.log('[Gmail] Opening OAuth in system browser: authUrlLength=', authUrl.length)
 
       try {
         await shell.openExternal(authUrl)
@@ -974,7 +974,10 @@ export class GmailProvider extends BaseEmailProvider {
           try {
             const json = JSON.parse(responseText)
             if (json.error) {
-              console.error('[Gmail OAuth] Token exchange error response (full body):', responseText)
+              console.error(
+                '[Gmail OAuth] Token exchange error response:',
+                `httpStatus=${httpStatus} error=${typeof json.error === 'string' ? json.error : typeof json.error} bodyLength=${responseText.length}`,
+              )
               logOAuthDiagnostic('gmail_token_exchange_response', {
                 httpStatus,
                 ok: false,
@@ -1048,7 +1051,10 @@ export class GmailProvider extends BaseEmailProvider {
               })
             }
           } catch (err) {
-            console.error('[Gmail OAuth] Token exchange JSON parse error; raw body:', responseText.slice(0, 500))
+            console.error(
+              '[Gmail OAuth] Token exchange JSON parse error:',
+              `httpStatus=${httpStatus} bodyLength=${responseText.length}`,
+            )
             logOAuthDiagnostic('gmail_token_exchange_response', {
               httpStatus,
               ok: false,
@@ -1074,7 +1080,8 @@ export class GmailProvider extends BaseEmailProvider {
                 httpStatus,
                 googleError: 'parse_error',
                 googleErrorDescription: wrapped.message,
-                responseBody: responseText.substring(0, 500),
+                // A body that failed to parse can still hold tokens or message data — keep it out of errors and logs.
+                responseBody: null,
               }),
             )
           }
@@ -1239,7 +1246,8 @@ export class GmailProvider extends BaseEmailProvider {
                 httpStatus: refreshStatus,
                 googleError: 'parse_error',
                 googleErrorDescription: wrapped.message,
-                responseBody: data.substring(0, 500),
+                // A body that failed to parse can still hold tokens or message data — keep it out of errors and logs.
+                responseBody: null,
               }),
             )
           }
@@ -1336,7 +1344,8 @@ export class GmailProvider extends BaseEmailProvider {
                 httpStatus,
                 googleError: 'parse_error',
                 googleErrorDescription: wrapped.message,
-                responseBody: data.substring(0, 500),
+                // A body that failed to parse can still hold tokens or message data — keep it out of errors and logs.
+                responseBody: null,
               }),
             )
           }

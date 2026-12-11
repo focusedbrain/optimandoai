@@ -515,7 +515,9 @@ export async function executeElectronRpcRequest(
     const result = (def.schema as z.ZodType).safeParse(msg.params)
     if (!result.success) {
       const issues = result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
-      console.warn(`[RPC] Rejected: schema validation failed for "${msg.method}": ${issues}`)
+      console.warn(
+        `[RPC] Rejected: schema validation failed for "${msg.method}": ${result.error.issues.map((i) => `${i.path.join('.')}: ${i.code}`).join('; ')}`,
+      )
       return { success: false, error: `Invalid params: ${issues}` }
     }
     validatedParams = result.data

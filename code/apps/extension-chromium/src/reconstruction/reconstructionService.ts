@@ -253,7 +253,7 @@ export async function runReconstruction(
   try {
     // Process each attachment
     for (const attachment of request.attachments) {
-      console.log(`[Reconstruction] Processing: ${attachment.name} (${attachment.mimeType})`)
+      console.log(`[Reconstruction] Processing: ${attachment.artefactId} (${attachment.mimeType})`)
       
       // 1. Extract semantic text via Tika
       const semanticEntry = await extractSemanticText(attachment)

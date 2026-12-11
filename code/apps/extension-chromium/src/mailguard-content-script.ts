@@ -1026,7 +1026,7 @@ async function extractEmailContent(rowId: string): Promise<SanitizedEmail | null
         }
       }
       
-      console.log('[MailGuard] Outlook extraction result:', { from, subject: subject.substring(0, 50), snippet: snippet.substring(0, 50), date })
+      console.log('[MailGuard] Outlook extraction result:', { hasFrom: !!from, subjectLength: subject.length, snippetLength: snippet.length, hasDate: !!date })
     } else {
       // Gmail extraction (original logic)
       const senderEl = row.querySelector(selectors.sender)
@@ -1065,7 +1065,7 @@ async function extractEmailContent(rowId: string): Promise<SanitizedEmail | null
       attachments
     }
     
-    console.log('[MailGuard] Email extraction complete:', result.subject.substring(0, 50))
+    console.log('[MailGuard] Email extraction complete:', { subjectLength: result.subject.length, bodyLength: result.body.length })
     return result
   } catch (err) {
     console.error('[MailGuard] Error extracting preview:', err)

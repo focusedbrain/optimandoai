@@ -245,7 +245,7 @@ export function useBeapDraftActions(options: UseBeapDraftActionsOptions): [BeapD
             message: result.message,
             action: result.action,
             clientSendFailureDebug: result.clientSendFailureDebug,
-            outbound_debug: result.p2pOutboundDebug,
+            outbound_debug: result.p2pOutboundDebug && { ...result.p2pOutboundDebug, response_body_snippet: undefined },
           }),
         )
         if (onError) {

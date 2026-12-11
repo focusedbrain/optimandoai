@@ -300,7 +300,7 @@ if (process.send) {
     // objects with a 'type: "Buffer"' key.  Ignore them silently to avoid
     // noisy test output; they are not our protocol messages.
     if (typeof (msg as Record<string, unknown>).type === 'string') return
-    console.error('[VALIDATOR_SUBPROCESS] Unknown message shape:', JSON.stringify(msg).slice(0, 200))
+    console.error('[VALIDATOR_SUBPROCESS] Unknown message shape:', JSON.stringify(Object.keys(msg).slice(0, 20)))
   })
 
   process.on('uncaughtException', (err) => {

@@ -382,7 +382,7 @@ export async function mergeExtensionDepackaged(
     bodyTextLength: bodyText != null ? bodyText.length : null,
     attachmentCount: atts.length,
     attachmentsCanonicalCount: attachmentsCanonical.length,
-    packageJsonSnippet: rawPkg.slice(0, 100),
+    packageJsonLength: rawPkg.length,
     messageId: row.id,
   })
 

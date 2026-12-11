@@ -41,7 +41,7 @@ export function startAutoOptimization(project: Project): void {
   const intervalMs = project.autoOptimizationIntervalMs || 300_000
 
   console.log(
-    `[AutoOpt] Starting for project "${project.title}" every ${intervalMs}ms`,
+    `[AutoOpt] Starting for project id=${project.id} every ${intervalMs}ms`,
     `(sessions: ${ids.length})`,
     ids,
   )

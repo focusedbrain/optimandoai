@@ -117,8 +117,8 @@ export function BackendSwitcher({ theme = 'default' }: BackendSwitcherProps) {
     const logSteps: any[] = [];
     
     try {
-      logSteps.push({ step: 'Starting connection test', timestamp: new Date().toISOString(), config: config.postgres.config });
-      console.log('[BackendSwitcher] Starting connection test:', config.postgres.config);
+      logSteps.push({ step: 'Starting connection test', timestamp: new Date().toISOString(), config: { host: config.postgres.config.host, port: config.postgres.config.port, database: config.postgres.config.database } });
+      console.log('[BackendSwitcher] Starting connection test:', { host: config.postgres.config.host, port: config.postgres.config.port, database: config.postgres.config.database });
       
       const response = await fetch('http://127.0.0.1:51248/api/db/test-connection', {
         method: 'POST',
@@ -132,8 +132,8 @@ export function BackendSwitcher({ theme = 'default' }: BackendSwitcherProps) {
 
       if (!response.ok) {
         const errorText = await response.text();
-        logSteps.push({ step: 'HTTP error', errorText });
-        console.error('[BackendSwitcher] HTTP error:', errorText);
+        logSteps.push({ step: 'HTTP error', errorTextLength: errorText.length });
+        console.error('[BackendSwitcher] HTTP error: bodyLength=', errorText.length);
         throw new Error(`HTTP ${response.status}: ${response.statusText} - ${errorText}`);
       }
 

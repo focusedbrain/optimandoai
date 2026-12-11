@@ -784,15 +784,18 @@ export function BeapInlineComposer({
         ...(builtSessionImportArtefact ? { sessionImportArtefact: builtSessionImportArtefact } : {}),
       };
 
-      const logPayload = {
-        config,
-
+      console.log('[BeapInlineComposer] send payload:', {
+        messageId,
+        recipientMode,
+        deliveryMethod,
+        messageBodyLength: publicMessage.length,
+        encryptedMessageLength: recipientMode === 'private' ? encryptedMessage.trim().length : 0,
+        attachmentCount: capsuleAttachments.length,
+        originalFileCount: originalFiles.length,
+        hasSessionImportArtefact: !!builtSessionImportArtefact,
         orchestratorSessionId: sessionId || undefined,
-
         selectedEmailAccountId: selectedEmailAccountId ?? undefined,
-      };
-
-      console.log('[BeapInlineComposer] send payload:', logPayload);
+      });
       console.log(`[BEAP_MSG_RENDERER] before_executeDeliveryAction messageId=${messageId}`);
 
       pendingAckHandshakeRef.current = recipientMode === 'private' ? (selectedHandshakeId ?? null) : null

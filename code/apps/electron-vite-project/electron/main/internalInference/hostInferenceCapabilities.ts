@@ -207,7 +207,7 @@ export async function buildInternalInferenceCapabilitiesResult(
       source: 'host_local_v1_models',
       ok: meta.provider_probe_ok,
       models_count: parsed.rawCount,
-      error: tagsFetch.error,
+      error: tagsFetch.error != null && tagsFetch.httpStatus > 0 ? `http_${tagsFetch.httpStatus}` : tagsFetch.error,
     })
 
     const hashedNames = parsed.rawModels.map((m) => hashModelNameForLog(String(m.model ?? m.name ?? '')))

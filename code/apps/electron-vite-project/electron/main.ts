@@ -4921,9 +4921,9 @@ app.whenReady().then(async () => {
         console.log('[RAG] LLM prompt size:', userPrompt.length)
         if (debug) {
           console.log('[RAG] Embedding generation:', embeddingUnavailable ? 'skipped (unavailable)' : 'success')
-          console.log('[RAG] Context blocks:', contextBlocksStr || '(none - retrieval failed or empty)')
-          console.log('[RAG] System prompt:', systemPrompt)
-          console.log('[RAG] User prompt:', userPrompt)
+          console.log('[RAG] Context blocks length:', contextBlocksStr ? contextBlocksStr.length : 0)
+          console.log('[RAG] System prompt length:', systemPrompt.length)
+          console.log('[RAG] User prompt length:', userPrompt.length)
         }
 
         let answer = ''
@@ -6265,7 +6265,7 @@ app.whenReady().then(async () => {
             }
 
             if (!msg || !msg.type) {
-              console.warn('[MAIN] Message has no type or method, ignoring:', msg)
+              console.warn('[MAIN] Message has no type or method, ignoring:', msg && typeof msg === 'object' ? Object.keys(msg) : typeof msg)
               try {
                 socket.send(JSON.stringify({ 
                   type: 'ELECTRON_LOG', 
@@ -6619,7 +6619,13 @@ app.whenReady().then(async () => {
             if (msg.type === 'SAVE_TRIGGER') {
               // Extension sends back trigger to save in Electron's presets
               // (can be from Electron overlay with displayId, or extension-native without displayId)
-              console.log('[MAIN] Received SAVE_TRIGGER from extension:', msg)
+              console.log('[MAIN] Received SAVE_TRIGGER from extension:', {
+                name: msg.name,
+                mode: msg.mode,
+                displayId: msg.displayId,
+                hasRect: !!msg.rect,
+                commandLength: typeof msg.command === 'string' ? msg.command.length : 0,
+              })
               try {
                 let displayId = msg.displayId
                 
@@ -6681,7 +6687,7 @@ app.whenReady().then(async () => {
               }
             }
             if (msg.type === 'EXECUTE_TRIGGER') {
-              console.log('[MAIN] Received EXECUTE_TRIGGER from extension:', msg.trigger, 'surface=', msg.targetSurface)
+              console.log('[MAIN] Received EXECUTE_TRIGGER from extension:', msg.trigger?.name, 'mode=', msg.trigger?.mode, 'surface=', msg.targetSurface)
               void executeTriggerFromExtension(msg.trigger, msg.targetSurface)
             }
             if (msg.type === 'WATCHDOG_DOM_RESPONSE') {
@@ -6731,7 +6737,6 @@ app.whenReady().then(async () => {
                     hasConfig: !!msg.config,
                     hasData: !!msg.data,
                     dataKeys: msg.data ? Object.keys(msg.data) : [],
-                    fullMsg: msg
                   })
                   const errorResponse = { 
                     type: 'DB_TEST_CONNECTION_RESULT', 
@@ -6742,7 +6747,7 @@ app.whenReady().then(async () => {
                       availableKeys: Object.keys(msg)
                     }
                   }
-                  console.log('[MAIN] Sending error response:', JSON.stringify(errorResponse, null, 2))
+                  console.log('[MAIN] Sending error response:', errorResponse.message, 'availableKeys:', errorResponse.details.availableKeys)
                   try { 
                     socket.send(JSON.stringify(errorResponse))
                     console.log('[MAIN] Error response sent successfully')
@@ -7458,7 +7463,7 @@ app.whenReady().then(async () => {
           body.targetSurface === 'popup' || body.targetSurface === 'dashboard' || body.targetSurface === 'sidepanel'
             ? body.targetSurface
             : undefined
-        console.log('[execute-trigger] starting â€” surface:', targetSurface, '| trigger:', JSON.stringify(trigger).slice(0, 200))
+        console.log('[execute-trigger] starting â€” surface:', targetSurface, '| trigger:', (trigger as { name?: unknown }).name, 'mode=', (trigger as { mode?: unknown }).mode)
         const result = await executeTriggerFromExtension(trigger, targetSurface)
         console.log('[execute-trigger] result dataUrl length:', result?.dataUrl?.length ?? 0, '| promptContext:', result?.promptContext)
         // Always return dataUrl in the HTTP body when the capture succeeded.
@@ -9045,7 +9050,7 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
     // POST /api/vault/items - List items (capability-gated: only returns allowed categories)
     httpApp.post('/api/vault/items', async (req, res) => {
       try {
-        console.log('[HTTP-VAULT] POST /api/vault/items', req.body)
+        console.log('[HTTP-VAULT] POST /api/vault/items', { category: req.body?.category, containerId: req.body?.containerId })
         const tier = await getEffectiveTier()
         const vaultService = await getVaultService()
         const { canAccessCategory: canAccess } = await getVaultCapHelpers()
@@ -9080,7 +9085,7 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
     httpApp.post('/api/vault/item/create', async (req, res) => {
       try {
         console.log('[HTTP-VAULT] POST /api/vault/item/create')
-        console.log('[HTTP-VAULT] Request body:', JSON.stringify(req.body, null, 2))
+        console.log('[HTTP-VAULT] Request body:', { category: req.body?.category, keys: Object.keys(req.body ?? {}) })
         const tier = await getEffectiveTier()
 
         // â”€â”€ Capability gate (before any encryption/storage) â”€â”€
@@ -9105,7 +9110,7 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
           } else {
             console.error('[HTTP-VAULT] âš ï¸ WARNING: Item created but NOT found in listItems query!')
             console.error('[HTTP-VAULT] Created item ID:', item.id)
-            console.error('[HTTP-VAULT] Items returned:', verifyItems.map(i => ({ id: i.id, title: i.title })))
+            console.error('[HTTP-VAULT] Items returned:', verifyItems.length, verifyItems.map(i => i.id))
           }
         } catch (verifyError: any) {
           console.error('[HTTP-VAULT] âš ï¸ Verification query failed:', verifyError?.message)
@@ -11295,7 +11300,14 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
           unreadOnly: req.query.unreadOnly === 'true',
           hasAttachments: req.query.hasAttachments === 'true'
         }
-        console.log('[HTTP-EMAIL] GET /api/email/accounts/:id/messages', id, options)
+        console.log('[HTTP-EMAIL] GET /api/email/accounts/:id/messages', id, {
+          folder: options.folder,
+          limit: options.limit,
+          unreadOnly: options.unreadOnly,
+          hasAttachments: options.hasAttachments,
+          hasFromFilter: !!options.from,
+          hasSubjectFilter: !!options.subject,
+        })
         const { emailGateway } = await import('./main/email/gateway')
         const messages = await emailGateway.listMessages(id, options)
         res.json({ ok: true, data: messages })

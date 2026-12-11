@@ -135,7 +135,7 @@ function saveGridConfiguration() {
     
     console.log(`🔍 SAVE GRID DEBUG: Slot ${index + 1} (ID: ${slotId}):`);
     console.log(`  - Title input found:`, titleInput ? 'YES' : 'NO');
-    console.log(`  - Title value:`, titleInput ? titleInput.value : 'N/A');
+    console.log(`  - Title length:`, titleInput ? titleInput.value.length : 'N/A');
     console.log(`  - Agent select found:`, agentSelect ? 'YES' : 'NO');
     console.log(`  - Agent value:`, agentSelect ? agentSelect.value : 'N/A');
     
@@ -147,7 +147,7 @@ function saveGridConfiguration() {
     }
   });
   
-  console.log('🔍 SAVE GRID DEBUG: Final config object:', JSON.stringify(config, null, 2));
+  console.log('🔍 SAVE GRID DEBUG: Final config object:', JSON.stringify({ layout: config.layout, sessionId: config.sessionId, slotCount: Object.keys(config.slots).length }));
   
   // Test chrome.runtime.sendMessage availability
   try {
@@ -158,7 +158,7 @@ function saveGridConfiguration() {
       data: config
     };
     
-    console.log('🔍 SAVE GRID DEBUG: Message to send:', JSON.stringify(message, null, 2));
+    console.log('🔍 SAVE GRID DEBUG: Message to send:', message.type, 'slotCount=', Object.keys(message.data.slots).length);
     
     chrome.runtime.sendMessage(message, (response) => {
       console.log('🔍 SAVE GRID DEBUG: ========== RESPONSE RECEIVED ==========');
@@ -215,7 +215,7 @@ function loadGridConfiguration() {
     if (chrome.runtime.lastError) {
       console.error('❌ ISSUE 2: Error loading config:', chrome.runtime.lastError);
     } else if (response && response.success && response.config) {
-      console.log('📚 ISSUE 2: Applying loaded config:', response.config);
+      console.log('📚 ISSUE 2: Applying loaded config, slotCount:', Object.keys(response.config.slots ?? {}).length);
       applyConfiguration(response.config);
     } else {
       console.log('📚 ISSUE 2: No saved config found');

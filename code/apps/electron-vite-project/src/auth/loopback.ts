@@ -106,7 +106,7 @@ function startServerOnPort(port: number): Promise<LoopbackServer> {
 
     server = createServer((req, res) => {
       const reqUrl = req.url ?? '/';
-      console.log(`[AUTH] Loopback request: ${req.method} ${reqUrl}`);
+      console.log(`[AUTH] Loopback request: ${req.method} ${reqUrl.split('?')[0]}`);
 
       // Only accept GET requests
       if (req.method !== 'GET') {

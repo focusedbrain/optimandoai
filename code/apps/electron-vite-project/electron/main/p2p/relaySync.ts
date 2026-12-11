@@ -126,9 +126,9 @@ export async function registerHandshakeWithRelay(
       })
       const responseText = await res.text()
       console.log('[RELAY-REG] Response status:', res.status)
-      console.log('[RELAY-REG] Response body:', responseText.slice(0, 8000))
+      console.log('[RELAY-REG] Response body length:', responseText.length)
       if (!res.ok) {
-        console.error('[RELAY-REG] Failed:', { handshakeId, status: res.status, body: responseText })
+        console.error('[RELAY-REG] Failed:', { handshakeId, status: res.status, bodyLength: responseText.length })
         return { success: false, error: res.status === 401 ? 'Auth failed' : `HTTP ${res.status}` }
       }
       try {
@@ -182,7 +182,7 @@ export async function registerHandshakeWithRelay(
   }
   try {
     console.log('[RELAY-REG] URL:', registerUrl)
-    console.log('[RELAY-REG] Body:', JSON.stringify(registrationBody, null, 2))
+    console.log('[RELAY-REG] Body:', JSON.stringify({ handshake_id: handshakeId, has_expected_token: !!expectedToken }))
     const res = await fetch(registerUrl, {
       method: 'POST',
       headers: {
@@ -194,10 +194,10 @@ export async function registerHandshakeWithRelay(
 
     const responseText = await res.text()
     console.log('[RELAY-REG] Response status:', res.status)
-    console.log('[RELAY-REG] Response body:', responseText.slice(0, 8000))
+    console.log('[RELAY-REG] Response body length:', responseText.length)
 
     if (!res.ok) {
-      console.error('[Relay] Register handshake failed:', res.status, responseText)
+      console.error('[Relay] Register handshake failed:', res.status, 'bodyLength=', responseText.length)
       return { success: false, error: res.status === 401 ? 'Relay auth failed' : `HTTP ${res.status}` }
     }
     try {

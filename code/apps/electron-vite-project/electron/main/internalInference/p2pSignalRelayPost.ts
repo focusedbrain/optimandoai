@@ -233,26 +233,24 @@ function logHostAiRelayPostFailed(args: {
   clientKind: 'local_client' | 'holder_client' | 'unknown'
 }): void {
   let responseBodyCode: string | null = null
-  let responseBodyMessage: string | null = null
+  let responseBodyReason: string | null = null
   try {
-    const o = JSON.parse(args.bodyText) as { error?: string; reason?: string; detail?: unknown; code?: string }
+    const o = JSON.parse(args.bodyText) as { error?: string; reason?: string; code?: string }
     responseBodyCode =
       (typeof o.error === 'string' && o.error) || (typeof o.code === 'string' && o.code) || null
-    if (typeof o.reason === 'string' && o.reason) {
-      responseBodyMessage = o.reason
-    } else if (o.detail !== undefined) {
-      const d = o.detail
-      responseBodyMessage = typeof d === 'string' ? d.slice(0, 500) : JSON.stringify(d).slice(0, 500)
+    if (typeof o.reason === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(o.reason)) {
+      responseBodyReason = o.reason
     }
   } catch {
-    responseBodyMessage = args.bodyText ? args.bodyText.slice(0, 200) : null
+    /* non-JSON body: log length only */
   }
   console.log(
     `[HOST_AI_RELAY_POST_FAILED] ${JSON.stringify({
       status: args.status,
       statusText: args.statusText,
       responseBodyCode,
-      responseBodyMessage,
+      responseBodyReason,
+      responseBodyLength: args.bodyText ? args.bodyText.length : 0,
       endpoint: args.endpoint,
       messageType: args.messageType,
       handshakeId: args.handshakeId,
@@ -310,45 +308,61 @@ function buildP2pSignalBody(params: {
 }
 
 /**
- * Full wire + relay body when schema is rejected (400). **Only** when
- * `WRDESK_P2P_INFERENCE_VERBOSE_LOGS=1` — dumps may include SDP/ICE-shaped fields; use `console.debug`.
+ * Wire + relay body metadata when schema is rejected (400). **Only** when
+ * `WRDESK_P2P_INFERENCE_VERBOSE_LOGS=1` — metadata only (keys, sizes, error codes; no SDP/ICE values); use `console.debug`.
  */
 function logP2pSignalSchemaDebug(payloadJson: string, responseBody: string, kind: OutboundRelayP2pKind): void {
   const f = getP2pInferenceFlags()
   if (!f.p2pInferenceVerboseLogs) {
     return
   }
+  const candidateMeta = (p: Record<string, unknown>) => {
+    const cand = p.candidate ?? p.candidateString
+    return JSON.stringify({
+      candidate_len: typeof cand === 'string' ? cand.length : null,
+      sdpMid: p.sdpMid,
+      sdpMLineIndex: p.sdpMLineIndex,
+      has_username_fragment: typeof p.usernameFragment === 'string' && p.usernameFragment.length > 0,
+    })
+  }
+  let payloadMeta: Record<string, unknown> = { bytes: payloadJson.length, parse_failed: true }
   let candidateExtra = ''
-  if (kind === 'ice') {
-    try {
-      const o = JSON.parse(payloadJson) as Record<string, unknown>
+  try {
+    const o = JSON.parse(payloadJson) as Record<string, unknown>
+    payloadMeta = {
+      bytes: payloadJson.length,
+      keys: Object.keys(o).sort(),
+      signal_type: typeof o.signal_type === 'string' ? o.signal_type : null,
+      schema_version: o.schema_version ?? null,
+      sdp_len: typeof o.sdp === 'string' ? o.sdp.length : null,
+    }
+    if (kind === 'ice') {
       const c = o.candidate
       if (typeof c === 'string') {
         try {
-          const parsed = JSON.parse(c) as Record<string, unknown>
-          candidateExtra = ` candidate_object=${JSON.stringify({
-            candidate: parsed.candidate ?? parsed.candidateString,
-            sdpMid: parsed.sdpMid,
-            sdpMLineIndex: parsed.sdpMLineIndex,
-            usernameFragment: parsed.usernameFragment,
-          })}`
+          candidateExtra = ` candidate_object=${candidateMeta(JSON.parse(c) as Record<string, unknown>)}`
         } catch {
-          candidateExtra = ` candidate_raw=${JSON.stringify(c)}`
+          candidateExtra = ` candidate_raw_len=${c.length}`
         }
       } else if (c && typeof c === 'object') {
-        const p = c as Record<string, unknown>
-        candidateExtra = ` candidate_object=${JSON.stringify({
-          candidate: p.candidate ?? p.candidateString,
-          sdpMid: p.sdpMid,
-          sdpMLineIndex: p.sdpMLineIndex,
-          usernameFragment: p.usernameFragment,
-        })}`
+        candidateExtra = ` candidate_object=${candidateMeta(c as Record<string, unknown>)}`
       }
-    } catch {
-      /* keep candidateExtra empty */
     }
+  } catch {
+    /* keep parse_failed payload meta */
   }
-  const line = `[P2P_SIGNAL_SCHEMA_DEBUG] payload_sent=${JSON.stringify(payloadJson)}${candidateExtra} response_body=${JSON.stringify(responseBody)}`
+  let responseMeta: Record<string, unknown> = { bytes: responseBody.length }
+  try {
+    const r = JSON.parse(responseBody) as Record<string, unknown>
+    if (r && typeof r === 'object') {
+      for (const k of ['error', 'code', 'reason', 'field']) {
+        if (typeof r[k] === 'string') responseMeta[k] = (r[k] as string).slice(0, 120)
+      }
+    }
+  } catch {
+    responseMeta = { bytes: responseBody.length, parse_failed: true }
+  }
+  const line = `[P2P_SIGNAL_SCHEMA_DEBUG] payload_sent=${JSON.stringify(JSON.stringify(payloadMeta))}${candidateExtra} response_body=${JSON.stringify(JSON.stringify(responseMeta))}`
   console.debug(line)
 }
 

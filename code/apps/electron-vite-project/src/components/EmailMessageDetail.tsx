@@ -690,7 +690,7 @@ export default function EmailMessageDetail({
 
   useEffect(() => {
     if (!import.meta.env.DEV || !message || !useNativePbeapQbeapSplit) return
-    console.log('[BEAP attachment debug] message.attachments:', message.attachments)
+    console.log('[BEAP attachment debug] message.attachments length:', message.attachments?.length ?? 0)
     console.log('[BEAP attachment debug] message.attachment_count:', message.attachment_count)
     console.log('[BEAP attachment debug] message.has_attachments:', message.has_attachments)
   }, [message, useNativePbeapQbeapSplit])
@@ -929,7 +929,7 @@ export default function EmailMessageDetail({
         }
       } else {
         // eslint-disable-next-line no-console
-        console.log('[BEAP_SANDBOX_CLONE] send_result', { message_id: message.id, error: r })
+        console.log('[BEAP_SANDBOX_CLONE] send_result', { message_id: message.id, code: r.code ?? null, error: r.error })
         setHostSandboxInlineFeedback(sandboxCloneFeedbackFromOutcome(r).view)
       }
     } catch (e) {

@@ -109,7 +109,7 @@ export function postPeerDeliveryAckToSender(
       } else {
         const text = await res.text().catch(() => '')
         console.warn(
-          `[BEAP_DELIVERY] peer_ack_http_fail handshake=${hid} status=${res.status} body=${text.slice(0, 200)}`,
+          `[BEAP_DELIVERY] peer_ack_http_fail handshake=${hid} status=${res.status} bodyLength=${text.length}`,
         )
       }
     } catch (err: unknown) {

@@ -226,11 +226,17 @@ export async function mergeSandboxCapabilitiesWireWithPeerLanOllamaTags(
     source: 'sandbox_peer_lan_api_tags',
     ok: fetchRes.ok && fetchRes.json != null,
     models_count: fetchRes.ok && fetchRes.json != null ? parseLlamacppModelsBody(fetchRes.json).rawCount : 0,
-    error: fetchRes.ok ? null : fetchRes.error,
+    error: fetchRes.ok ? null : fetchRes.httpStatus > 0 ? `http_${fetchRes.httpStatus}` : fetchRes.error,
   })
 
   if (!fetchRes.ok || fetchRes.json == null) {
-    return reject(fetchRes.error ?? 'peer_ollama_tags_fetch_failed', 'capabilities_wire', wire.models?.length ?? 0)
+    return reject(
+      fetchRes.httpStatus > 0 && !fetchRes.ok
+        ? `http_${fetchRes.httpStatus}`
+        : (fetchRes.error ?? 'peer_ollama_tags_fetch_failed'),
+      'capabilities_wire',
+      wire.models?.length ?? 0,
+    )
   }
 
   const parsed = parseLlamacppModelsBody(fetchRes.json)

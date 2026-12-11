@@ -839,7 +839,7 @@ async function fillFromItem(item: VaultItem): Promise<void> {
   try {
     fullItem = await vaultAPI.getItem(item.id) as VaultItem
   } catch (err) {
-    auditLog('error', 'POPOVER_FILL_FETCH_ERROR', `Failed to fetch full item "${item.title}": ${err}`)
+    auditLog('error', 'POPOVER_FILL_FETCH_ERROR', `Failed to fetch full item ${item.id}: ${err}`)
     return
   }
 
@@ -853,9 +853,9 @@ async function fillFromItem(item: VaultItem): Promise<void> {
   const submitSelector = detectSubmitButtonSelector() ?? undefined
   try {
     await remapItemDomain(fullItem.id, origin, submitSelector)
-    auditLog('info', 'DOMAIN_REMAP', `Remapped item "${fullItem.title}" to ${origin} for future matching`)
+    auditLog('info', 'DOMAIN_REMAP', `Remapped item ${fullItem.id} to ${origin} for future matching`)
   } catch {
-    auditLog('warn', 'REMAP_FAILED', `Failed to remap item "${fullItem.title}" to ${origin}`)
+    auditLog('warn', 'REMAP_FAILED', `Failed to remap item ${fullItem.id} to ${origin}`)
   }
 
   if (_mode === 'auto') {
@@ -868,14 +868,14 @@ async function fillFromItem(item: VaultItem): Promise<void> {
       setPopoverFillActive(false)
     }
 
-    auditLog('info', 'POPOVER_FILL', `Filled ${filledCount} fields from item "${fullItem.title}"`)
+    auditLog('info', 'POPOVER_FILL', `Filled ${filledCount} fields from item ${fullItem.id}`)
     emitTelemetryEvent('popover_fill', { itemId: fullItem.id, fieldCount: filledCount })
 
     resolveAndClose({ action: 'filled', itemId: fullItem.id, fieldCount: filledCount })
 
     // Guarded submit: use security gates from submitGuard.ts
     if (filledCount > 0) {
-      popoverGuardedSubmit(candidates, fullItem.title)
+      popoverGuardedSubmit(candidates, fullItem.id)
     }
   } else {
     // ── MANUAL mode: autofill only, no auto-submit ──
@@ -889,7 +889,7 @@ async function fillFromItem(item: VaultItem): Promise<void> {
       setPopoverFillActive(false)
     }
 
-    auditLog('info', 'POPOVER_AUTOFILL', `Auto-filled ${filledCount} fields from item "${fullItem.title}" (manual mode — no submit)`)
+    auditLog('info', 'POPOVER_AUTOFILL', `Auto-filled ${filledCount} fields from item ${fullItem.id} (manual mode — no submit)`)
     emitTelemetryEvent('popover_autofill', { itemId: fullItem.id, fieldCount: filledCount })
 
     resolveAndClose({ action: 'filled', itemId: fullItem.id, fieldCount: filledCount })
@@ -903,7 +903,7 @@ async function fillFromItem(item: VaultItem): Promise<void> {
  */
 function popoverGuardedSubmit(
   candidates: FieldCandidate[],
-  itemTitle: string,
+  itemId: string,
 ): void {
   let form: HTMLFormElement | null = null
   for (const c of candidates) {
@@ -917,7 +917,7 @@ function popoverGuardedSubmit(
   const submitEl = form ? resolveSubmitTarget(form) : null
   if (!submitEl) {
     auditLog('info', 'POPOVER_SUBMIT_NO_BUTTON',
-      `No submit button found for guarded submit after filling "${itemTitle}"`)
+      `No submit button found for guarded submit after filling item ${itemId}`)
     return
   }
 
@@ -935,11 +935,11 @@ function popoverGuardedSubmit(
 
   if (result.submitted) {
     auditLog('info', 'POPOVER_GUARDED_SUBMIT_OK',
-      `Guarded submit succeeded after filling "${itemTitle}"`)
+      `Guarded submit succeeded after filling item ${itemId}`)
     emitTelemetryEvent('popover_guarded_submit', { code: result.code })
   } else {
     auditLog('warn', 'POPOVER_GUARDED_SUBMIT_BLOCKED',
-      `Guarded submit blocked: ${result.reason ?? result.code} for "${itemTitle}". Degrading to fill-only.`)
+      `Guarded submit blocked: ${result.reason ?? result.code} for item ${itemId}. Degrading to fill-only.`)
     emitTelemetryEvent('popover_guarded_submit_blocked', {
       code: result.code,
       reason: result.reason ?? 'unknown',

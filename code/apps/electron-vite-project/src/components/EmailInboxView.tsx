@@ -622,7 +622,6 @@ export function InboxDetailAiPanel({ messageId, message, onSendDraft, onArchive,
           `[INBOX_AUDIT] renderer_first_chunk ${JSON.stringify({
             messageId,
             chunk_chars: chunk.length,
-            chunk_prefix: chunk.slice(0, 100),
           })}`,
         )
       }
@@ -738,7 +737,7 @@ export function InboxDetailAiPanel({ messageId, message, onSendDraft, onArchive,
         console.log(
           `[INBOX_AUDIT] renderer_done_parsed_ok ${JSON.stringify({
             messageId,
-            parsed_keys: Object.keys(final),
+            parsed_key_count: Object.keys(final).length,
             has_summary: !!final.summary,
             has_needs_reply: 'needsReply' in final,
             text_length: accumulatedText.length,
@@ -755,16 +754,12 @@ export function InboxDetailAiPanel({ messageId, message, onSendDraft, onArchive,
             trimmed_preamble_chars: meta.trimmedPreambleChars,
             balanced_extract: meta.usedBalancedExtract,
             trailing_comma_repair: meta.usedTrailingCommaRepair,
-            ...(import.meta.env.DEV
-              ? { dev_raw_sample: accumulatedText.slice(0, 240).replace(/\r?\n/g, ' ') }
-              : {}),
           })}`,
         )
         console.log(
           `[INBOX_AUDIT] renderer_done_parse_failed ${JSON.stringify({
             messageId,
             text_length: accumulatedText.length,
-            text_full: accumulatedText.slice(0, 5000),
           })}`,
         )
         setAnalysisStreamParseFailed(true)
@@ -926,9 +921,8 @@ export function InboxDetailAiPanel({ messageId, message, onSendDraft, onArchive,
       `[INBOX_AUDIT] renderer_panel_state ${JSON.stringify({
         messageId,
         has_analysis: !!analysis,
-        analysis_keys: analysis ? Object.keys(analysis) : [],
+        analysis_key_count: analysis ? Object.keys(analysis).length : 0,
         has_error: !!analysisError,
-        error_text: analysisError,
         parse_failed: analysisStreamParseFailed,
         is_loading: analysisLoading,
       })}`,

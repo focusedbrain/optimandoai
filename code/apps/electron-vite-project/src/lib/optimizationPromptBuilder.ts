@@ -150,9 +150,9 @@ export function buildMessagesForAgent(
   console.log('[AutoOpt] LLM prompt for', agent.title, ':', {
     systemLength: messages[0].content.length,
     userLength: messages[1].content.length,
-    projectDesc: ctx.project.description?.substring(0, 80),
+    projectDescLength: ctx.project.description?.length ?? 0,
     milestoneCount: ctx.project.milestones?.length,
-    activeMilestone: focusTitle.substring(0, 60),
+    activeMilestoneTitleLength: focusTitle.length,
     attachmentSummariesOnly: true,
     existingBoxOutputInPrompt: false,
   })

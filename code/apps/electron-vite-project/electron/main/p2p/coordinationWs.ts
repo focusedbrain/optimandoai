@@ -937,7 +937,7 @@ export function createCoordinationWsClient(
             '[RELAY-WS] Capsule type:',
             capForType?.capsule_type ?? (msg as Record<string, unknown>)?.capsule_type ?? '(n/a)',
           )
-          console.log('[RELAY-WS] Full message:', JSON.stringify(msg).substring(0, 500))
+          console.log('[RELAY-WS] Message size:', text.length)
 
           // System events (e.g. tier_changed) are no longer processed — tier/entitlement
           // updates come from /api/vault/status and auth status polling only.

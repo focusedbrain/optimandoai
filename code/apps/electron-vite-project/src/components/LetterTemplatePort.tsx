@@ -661,7 +661,7 @@ export function LetterTemplatePort() {
           return
         }
         const fieldRecord = buildBuiltinFieldRecord()
-        console.log('[PDF-UI] Field record for export:', JSON.stringify(fieldRecord, null, 2))
+        console.log('[PDF-UI] Field record for export, field count:', Object.keys(fieldRecord).length)
         console.log(
           '[PDF-UI] Non-empty fields:',
           Object.entries(fieldRecord).filter(([_, v]) => v?.trim()).length,

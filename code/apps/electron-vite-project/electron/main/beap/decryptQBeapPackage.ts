@@ -18,10 +18,6 @@ const wc = webcrypto as Crypto
 /** Set `WR_QBEAP_DECRYPT_DEBUG=1` for hex previews and full HKDF inner-envelope derivation logs. */
 const QBEAP_DBG = process.env.WR_QBEAP_DECRYPT_DEBUG === '1'
 
-function hexPreview(u8: Uint8Array, maxBytes = 8): string {
-  return Buffer.from(u8).toString('hex').slice(0, maxBytes * 2) + '...'
-}
-
 /** HKDF labels — must match extension / sender exactly. */
 const HKDF_CAPSULE = 'BEAP v1 capsule'
 const HKDF_ARTEFACT = 'BEAP v1 artefact'
@@ -438,7 +434,6 @@ export async function decryptQBeapPackage(
     if (QBEAP_DBG) {
       console.log('[qBEAP-decrypt] X25519 result:', {
         secretLength: x25519Secret.length,
-        secretHex: hexPreview(x25519Secret),
       })
     }
 
@@ -456,7 +451,6 @@ export async function decryptQBeapPackage(
       if (QBEAP_DBG) {
         console.log('[qBEAP-decrypt] ML-KEM decapsulate result:', {
           secretLength: mlkemSecret.length,
-          secretHex: hexPreview(mlkemSecret),
         })
       }
       cryptoStep = 'hybrid-concat'
@@ -467,7 +461,6 @@ export async function decryptQBeapPackage(
       if (QBEAP_DBG) {
         console.log('[qBEAP-decrypt] Hybrid secret (ML-KEM || X25519):', {
           length: hybrid.length,
-          hex: hexPreview(hybrid, 16),
         })
       }
     } else {
@@ -490,7 +483,6 @@ export async function decryptQBeapPackage(
         capsuleKeyLen: capsuleKey.length,
         artefactKeyLen: artefactKey.length,
         innerEnvelopeKeyLen: innerEnvelopeKey.length,
-        capsuleKeyHex: hexPreview(capsuleKey),
         hkdfLabels: [HKDF_CAPSULE, HKDF_ARTEFACT, HKDF_INNER_ENVELOPE],
       })
     }

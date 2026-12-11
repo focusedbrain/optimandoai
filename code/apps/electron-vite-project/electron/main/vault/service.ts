@@ -1161,7 +1161,7 @@ export class VaultService {
         id: newItem.id,
         category: newItem.category,
         record_type: recordType,
-        title: newItem.title,
+        titleLength: newItem.title?.length ?? 0,
       })
 
       this.db!.exec('BEGIN IMMEDIATE')
@@ -1208,7 +1208,7 @@ export class VaultService {
       throw new Error(`Failed to save item: ${error?.message || error}`)
     }
 
-    console.log('[VAULT] ✅ Created item successfully:', newItem.id, 'category:', newItem.category, 'title:', newItem.title)
+    console.log('[VAULT] ✅ Created item successfully:', newItem.id, 'category:', newItem.category)
     return newItem
   }
 

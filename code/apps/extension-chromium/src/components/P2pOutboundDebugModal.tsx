@@ -20,7 +20,7 @@ export function P2pOutboundDebugModal(props: {
     console.error(
       '[BEAP-SEND] Debug payload for failed P2P send:',
       JSON.stringify({
-        outbound_debug: outbound,
+        outbound_debug: outbound && { ...outbound, response_body_snippet: undefined },
         clientSendFailureDebug: client,
       }),
     )

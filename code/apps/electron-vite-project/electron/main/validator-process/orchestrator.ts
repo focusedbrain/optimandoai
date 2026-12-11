@@ -362,7 +362,7 @@ export class ValidatorOrchestrator {
 
     console.warn(
       '[VALIDATOR_ORCHESTRATOR] Unknown message from subprocess:',
-      JSON.stringify(raw).slice(0, 200),
+      JSON.stringify(raw && typeof raw === 'object' ? Object.keys(raw).slice(0, 20) : typeof raw),
     )
   }
 

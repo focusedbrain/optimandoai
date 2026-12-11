@@ -244,7 +244,7 @@ export async function processEmailForBeap(
     try {
       console.log('[BEAP Sync] Message package detected in email body:', {
         sender: message.from?.email,
-        subject: message.subject?.slice(0, 80),
+        subjectLength: message.subject?.length ?? 0,
         messageId: message.id,
       })
       const handshakeId = (() => {
@@ -326,7 +326,7 @@ export async function processEmailForBeap(
           if (msgPkgDetection.detected && msgPkgDetection.packageJson) {
             console.log('[BEAP Sync] Message package detected in attachment:', {
               sender: message.from?.email,
-              subject: message.subject?.slice(0, 80),
+              subjectLength: message.subject?.length ?? 0,
               attachment: att.filename,
               messageId: message.id,
             })

@@ -48,7 +48,7 @@ export function logHostAiSignalSchemaRejected(p: {
     }
   } catch {
     const t = p.response_body_text.trim()
-    rejectionPath = t.length > 240 ? `${t.slice(0, 240)}…` : t || 'empty_response_body'
+    rejectionPath = t ? `non_json_response_body_len_${t.length}` : 'empty_response_body'
   }
   const line = {
     handshake_id: p.handshake_id,

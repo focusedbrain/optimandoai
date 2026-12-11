@@ -122,7 +122,6 @@ async function* streamLocalLlmChatSseFromBaseUrl(
   let lineCount = 0
   let chunkCount = 0
   let cumulativeChars = 0
-  let finalText = ''
   let sawDone = false
   try {
     if (opts.gpuChatGate.kind === 'local') {
@@ -161,23 +160,13 @@ async function* streamLocalLlmChatSseFromBaseUrl(
       expectedSchemaKeys: opts.expectedSchemaKeys ?? [],
     })
     const bodyRaw = JSON.stringify(body)
-    const __auditBodyParsed = (() => {
-      try {
-        return JSON.parse(bodyRaw) as unknown
-      } catch {
-        return null
-      }
-    })()
-    console.log(
-      `[INBOX_AUDIT_REQ_BODY] ${JSON.stringify({
-        surface: 'inbox_ai_analyze_stream',
-        url,
-        method: 'POST',
-        body_full: __auditBodyParsed,
-        body_raw: bodyRaw,
-        body_length: bodyRaw.length,
-      })}`,
-    )
+    // Log lines carry identifiers, sizes, states and error codes — never the prompt or the answer.
+    logStreamEvent('INBOX_AI_REQUEST', {
+      surface: 'inbox_ai_analyze_stream',
+      requestId: opts.diag.requestId ?? null,
+      method: 'POST',
+      body_length: bodyRaw.length,
+    })
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -217,7 +206,6 @@ async function* streamLocalLlmChatSseFromBaseUrl(
           logStreamEvent('INBOX_OLLAMA_STREAM_FIRST_LINE', {
             requestId: opts.diag.requestId ?? null,
             lineChars: line.length,
-            linePrefix: line.slice(0, 120),
           })
         }
         const parsed = parseOpenAiChatCompletionsSseLine(line)
@@ -234,7 +222,6 @@ async function* streamLocalLlmChatSseFromBaseUrl(
           const chunk = parsed.content
           chunkCount += 1
           cumulativeChars += chunk.length
-          finalText += chunk
           logStreamEvent('INBOX_OLLAMA_STREAM_CHUNK', {
             requestId: opts.diag.requestId ?? null,
             chunkCount,
@@ -261,7 +248,6 @@ async function* streamLocalLlmChatSseFromBaseUrl(
         const chunk = parsed.content
         chunkCount += 1
         cumulativeChars += chunk.length
-        finalText += chunk
         logStreamEvent('INBOX_OLLAMA_STREAM_CHUNK', {
           requestId: opts.diag.requestId ?? null,
           chunkCount,
@@ -277,12 +263,6 @@ async function* streamLocalLlmChatSseFromBaseUrl(
       chunkCount,
       cumulativeChars,
       sawDone,
-    })
-    logStreamEvent('ANALYSIS_STREAM_FINAL_SAMPLE', {
-      requestId: opts.diag.requestId ?? null,
-      cumulativeChars,
-      first120: finalText.slice(0, 120),
-      last120: finalText.slice(-120),
     })
   } catch (err: unknown) {
     logStreamFetchErr(err, { ...opts.diag, baseUrl: normalizedBase, url })

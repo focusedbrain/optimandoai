@@ -270,7 +270,7 @@ export function BackendConfigLightbox({ isOpen, onClose, theme = 'default' }: Ba
     if (!config.postgres?.config) return;
 
     setIsTesting(true);
-    console.log('[BackendConfigLightbox] Starting connection test:', config.postgres.config);
+    console.log('[BackendConfigLightbox] Starting connection test:', { host: config.postgres.config.host, port: config.postgres.config.port, database: config.postgres.config.database });
     
     try {
       const result = await electronRpc('db.testConnection', config.postgres.config, 10000);

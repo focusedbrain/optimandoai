@@ -41,8 +41,8 @@ export function getVaultSessionToken(): string | null { return _vsbt }
 // Global log storage for UI debugging
 const debugLogs: Array<{time: string, level: string, message: string, data?: any}> = []
 
-/** Field names whose values never reach a log line (passwords, keys, tokens, item contents). */
-const SECRET_KEYS = /^(password|masterPassword|currentPassword|newPassword|recoveryKey|sessionToken|vsbt|token|apiKey|value|fields|data|content)$/i
+/** Field names whose values never reach a log line (passwords, keys, tokens, item contents, titles, notes). */
+const SECRET_KEYS = /^(password|masterPassword|currentPassword|newPassword|recoveryKey|sessionToken|vsbt|token|apiKey|value|fields|data|content|title|name|notes|filename|meta|updates|domain|url)$/i
 
 /** Copy of `data` with every secret field replaced, safe to log. */
 export function redactForLog(data: any, depth = 0): any {
@@ -306,7 +306,7 @@ export async function listContainers(): Promise<Container[]> {
   const result = await apiCall('/containers')
   // Ensure result is an array
   if (!Array.isArray(result)) {
-    console.error('[VAULT API] listContainers did not return an array:', result)
+    console.error('[VAULT API] listContainers did not return an array:', typeof result)
     return []
   }
   return result
@@ -384,7 +384,7 @@ export async function listItems(filters?: {
   const result = await apiCall('/items', body)
   // Ensure result is an array
   if (!Array.isArray(result)) {
-    console.error('[VAULT API] listItems did not return an array:', result)
+    console.error('[VAULT API] listItems did not return an array:', typeof result)
     return []
   }
   return result
@@ -494,7 +494,7 @@ export async function getDocument(
 export async function listDocuments(): Promise<VaultDocumentMeta[]> {
   const result = await apiCall('/documents')
   if (!Array.isArray(result)) {
-    console.error('[VAULT API] listDocuments did not return an array:', result)
+    console.error('[VAULT API] listDocuments did not return an array:', typeof result)
     return []
   }
   return result

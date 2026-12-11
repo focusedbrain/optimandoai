@@ -759,7 +759,7 @@ export class OutlookProvider extends BaseEmailProvider {
       )
 
       const authUrl = this.buildAuthUrl(oauthConfig.clientId, oauthConfig.tenantId, callbackUrl, scopeRole)
-      console.log('[Outlook] Opening OAuth in system browser:', authUrl.substring(0, 100) + '...')
+      console.log('[Outlook] Opening OAuth in system browser: authUrlLength=', authUrl.length)
       
       // Open browser
       try {
@@ -892,19 +892,8 @@ export class OutlookProvider extends BaseEmailProvider {
         let data = ''
         res.on('data', chunk => { data += chunk })
         res.on('end', () => {
-          // TEMPORARY DEBUG - remove after debugging
-          try {
-            const responseBody = JSON.parse(data)
-            console.log('=== OUTLOOK TOKEN RESPONSE ===')
-            console.log('Status:', res.statusCode)
-            console.log('Body:', JSON.stringify(responseBody))
-            console.log('=== END RESPONSE ===')
-          } catch {
-            console.log('=== OUTLOOK TOKEN RESPONSE ===')
-            console.log('Status:', res.statusCode)
-            console.log('Body (raw):', data)
-            console.log('=== END RESPONSE ===')
-          }
+          // Status and size only — the body carries access and refresh tokens.
+          console.log('=== OUTLOOK TOKEN RESPONSE ===', 'Status:', res.statusCode, 'bodyLength:', data.length)
           try {
             const json = JSON.parse(data)
             if (json.error) {

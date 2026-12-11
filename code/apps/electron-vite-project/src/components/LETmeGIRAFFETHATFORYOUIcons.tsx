@@ -55,9 +55,9 @@ export default function LETmeGIRAFFETHATFORYOUIcons({ onCapture }: { onCapture: 
       <select title="Tagged triggers" onChange={async (e) => {
         const id = e.target.value
         console.log('[UI] Trigger selected, id:', id)
-        console.log('[UI] Available presets:', presets)
+        console.log('[UI] Available presets:', presets.length)
         const p = presets.find((r) => r.id === id)
-        console.log('[UI] Found preset:', p)
+        console.log('[UI] Found preset:', p ? { id: p.id, mode: p.mode } : p)
         if (!p) {
           console.log('[UI] No preset found for id:', id)
           return

@@ -124,7 +124,7 @@ function createBlockOverlay(
 }
 
 function logBypassEvent(type: string, details: string): void {
-  console.log('[WRGuard] Bypass event:', { type, details, timestamp: Date.now() })
+  console.log('[WRGuard] Bypass event:', { type, detailsLength: details.length, timestamp: Date.now() })
   
   // Send to background script for logging
   if (typeof chrome !== 'undefined' && chrome.runtime) {

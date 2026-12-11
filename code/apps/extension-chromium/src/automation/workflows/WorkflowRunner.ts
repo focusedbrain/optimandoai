@@ -113,7 +113,7 @@ export class WorkflowRunner {
     this.registerHandler('notify', async (step, context) => {
       console.log(`[WorkflowRunner] Notify step: ${step.id}`)
       const { type, message } = step.config
-      console.log(`[Notification] ${type}: ${message}`)
+      console.log(`[Notification] ${type}: messageLength=${String(message ?? '').length}`)
       return { notified: true, type, message }
     })
     

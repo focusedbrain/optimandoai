@@ -12480,7 +12480,7 @@ function initializeExtension() {
 
             console.error('❌ Could not parse previously saved data:', e)
 
-            console.error('Raw data:', existingData)
+            console.error('Raw data length:', typeof existingData === 'string' ? existingData.length : 0)
 
             isFirstRender = false // Clear flag on error
 
@@ -40520,7 +40520,7 @@ ${pageText}
         const agentName = agentConfig.name;
         const agentKey = agentConfig.key;
         if (!agentName && !agentKey) {
-          console.warn('[restoreAgentConfigs] Skipping agent with no name or key:', agentConfig);
+          console.warn('[restoreAgentConfigs] Skipping agent with no name or key, fieldCount:', agentConfig && typeof agentConfig === 'object' ? Object.keys(agentConfig).length : 0);
           return;
         }
 

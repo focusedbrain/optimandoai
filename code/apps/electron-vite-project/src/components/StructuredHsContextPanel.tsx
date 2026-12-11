@@ -480,7 +480,6 @@ export default function StructuredHsContextPanel({
   const handleOpenReader = (doc: { id: string; filename: string; extracted_text?: string | null }) => {
     console.log('[StructuredHsContextPanel] Open Document Reader:', {
       documentId: doc.id,
-      filename: doc.filename,
       hasExtractedText: !!doc.extracted_text,
       extractedTextLength: doc.extracted_text?.length ?? 0,
     })

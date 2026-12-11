@@ -822,8 +822,8 @@ export async function gate4Decryption(
       handshakeId: (pkg.header as Record<string, unknown>)?.receiver_binding
         ? ((pkg.header as Record<string, unknown>).receiver_binding as Record<string, unknown>)?.handshake_id ?? 'unknown'
         : 'unknown',
-      hsPeerX25519: hsBoundKey.substring(0, 24) || 'NULL',
-      headerSenderX25519: headerSenderKey.substring(0, 24) || 'NULL',
+      hsPeerX25519Present: hsBoundKey.length > 0,
+      headerSenderX25519Present: headerSenderKey.length > 0,
       match: keyMatch,
     }))
     if (hsBoundKey && headerSenderKey && keyMatch === false) {

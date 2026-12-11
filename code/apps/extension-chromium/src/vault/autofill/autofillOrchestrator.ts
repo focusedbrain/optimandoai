@@ -608,7 +608,7 @@ async function handleQsoButtonClick(
       setPopoverFillActive(false)
     }
 
-    auditLog('info', 'QSO_FILL', `QSO filled ${filledCount} fields from "${item.title}"`)
+    auditLog('info', 'QSO_FILL', `QSO filled ${filledCount} fields from item ${item.id}`)
     emitTelemetryEvent('direct_fill', { itemId: item.id, fieldCount: filledCount })
 
     // ── Guarded auto-submit: use safeSubmitAfterFill with security gates ──
@@ -760,7 +760,7 @@ export async function openQuickSelectForElement(anchor: HTMLElement): Promise<vo
     const result = await quickSelectOpen({ anchor, domain })
 
     if (result.action === 'selected') {
-      auditLog('info', 'QUICKSELECT_FLOW', `QuickSelect → entry selected: ${result.entry.title}`)
+      auditLog('info', 'QUICKSELECT_FLOW', `QuickSelect → entry selected: ${result.entry.category}:${result.entry.itemId}`)
       // TODO: Phase 2 — create an OverlaySession from the selected entry,
       // show the overlay preview for consent, then commit insert.
       // For now, log the selection. The overlay integration depends on

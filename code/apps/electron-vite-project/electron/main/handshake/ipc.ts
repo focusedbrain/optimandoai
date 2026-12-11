@@ -422,10 +422,8 @@ function resolveProfileIdsToContextBlocks(
     console.log('[HS Profile Resolution] Resolved:', {
       profileCount: resolved?.length ?? 0,
       profiles: (resolved ?? []).map((r: any) => ({
-        name: r?.profile?.name,
         docCount: r?.documents?.length ?? 0,
         docs: (r?.documents ?? []).map((d: any) => ({
-          filename: d?.filename,
           hasExtractedText: !!(d?.extracted_text),
           extractionStatus: d?.extraction_status,
         })),
@@ -2193,7 +2191,14 @@ export async function handleHandshakeRPC(
       }
 
       const localResult = await submitCapsuleViaRpc(v4Accept.wire, db, session)
-      console.log('[ACCEPT-2] submitCapsuleViaRpc result:', JSON.stringify(localResult))
+      console.log(
+        '[ACCEPT-2] submitCapsuleViaRpc result:',
+        JSON.stringify({
+          success: localResult.success,
+          error: localResult.error ?? null,
+          distribution_target: localResult.distribution_target ?? null,
+        }),
+      )
 
       const postAcceptRecord = localResult.success && db ? getHandshakeRecord(db, handshake_id) : null
       console.log(

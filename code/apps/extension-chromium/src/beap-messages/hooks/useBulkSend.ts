@@ -167,7 +167,7 @@ export function useBulkSend(config: UseBulkSendConfig = {}): UseBulkSendReturn {
               message: beapEmailResult.message,
               action: beapEmailResult.action,
               clientSendFailureDebug: beapEmailResult.clientSendFailureDebug,
-              outbound_debug: beapEmailResult.p2pOutboundDebug,
+              outbound_debug: beapEmailResult.p2pOutboundDebug && { ...beapEmailResult.p2pOutboundDebug, response_body_snippet: undefined },
             }),
           )
           return { success: false, error: err }
@@ -186,7 +186,7 @@ export function useBulkSend(config: UseBulkSendConfig = {}): UseBulkSendReturn {
               message: emailResult.message,
               action: emailResult.action,
               clientSendFailureDebug: emailResult.clientSendFailureDebug,
-              outbound_debug: emailResult.p2pOutboundDebug,
+              outbound_debug: emailResult.p2pOutboundDebug && { ...emailResult.p2pOutboundDebug, response_body_snippet: undefined },
             }),
           )
           return { success: false, error: err }

@@ -208,7 +208,7 @@ function setupMessageHandlers(): void {
   // Listen for messages from extension
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      console.log('[FrameOverlay Bootstrap] Received message:', message);
+      console.log('[FrameOverlay Bootstrap] Received message:', message?.type);
       
       switch (message.type) {
         case 'MOUNT_FRAME_OVERLAY':

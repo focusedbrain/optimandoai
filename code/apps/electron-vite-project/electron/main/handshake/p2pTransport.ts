@@ -532,11 +532,13 @@ export function buildOutboundRequestDebugSnapshot(
 function logOutboundRequestFailureDiagnostics(
   snapshot: OutboundRequestDebugSnapshot,
 ): void {
+  const { response_body_snippet, ...meta } = snapshot
   console.info(
     '[P2P-OUTBOUND]',
     JSON.stringify({
       event: 'outbound_request_diagnostics',
-      ...snapshot,
+      ...meta,
+      response_body_snippet_length: response_body_snippet?.length ?? 0,
     }),
   )
 }
@@ -708,7 +710,7 @@ async function sendCapsuleViaHttpWithAuth(
       }),
     )
     console.log('[RELAY-POST] Response status:', response.status)
-    console.log('[RELAY-POST] Response body:', responseText.slice(0, 8000))
+    console.log('[RELAY-POST] Response body length:', responseText.length)
 
     console.log('[HANDSHAKE-DEBUG] Sending to relay:', targetEndpoint, 'status:', response.status)
 
@@ -738,7 +740,7 @@ async function sendCapsuleViaHttpWithAuth(
     let responseBodySnippet: string | undefined
     if (!response.ok) {
       responseBodySnippet = sanitizeHttpResponseBodyForLogs(responseText)
-      console.log('[P2P-DEBUG] Error body:', responseBodySnippet)
+      console.log('[P2P-DEBUG] Error body length:', responseBodySnippet.length)
     }
     const snapshot = buildOutboundRequestDebugSnapshot(
       'coordination',

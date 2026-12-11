@@ -23,7 +23,7 @@ Electron-builder does not inject main-process env. Verify at runtime via `[HOST_
 
 ## Verbose signal dumps (SDP / ICE)
 
-`[P2P_SIGNAL_SCHEMA_DEBUG]` (full wire + relay body on schema reject) logs **only** when `WRDESK_P2P_INFERENCE_VERBOSE_LOGS=1`. It uses `console.debug` (may include SDP/ICE-shaped fields). There is no separate env for this dump.
+`[P2P_SIGNAL_SCHEMA_DEBUG]` (wire shape on schema reject) logs **only** when `WRDESK_P2P_INFERENCE_VERBOSE_LOGS=1`. It uses `console.debug` and carries sizes, key names, signal type, schema version and the relay's error code/field — never SDP text, ICE candidate strings or credentials. There is no separate env for this dump.
 
 ## P2P signal wire schema version (drift detection)
 
@@ -149,7 +149,7 @@ Every line below is a **known signature**. If you see one in main-process or ren
 
 - **`P2P_SIGNAL_SCHEMA_REJECTED`** / **`status=400`**  
   **Meaning:** Relay schema does not match what the WebRTC stack emits.  
-  **Fix:** Capture payload with **`WRDESK_P2P_INFERENCE_VERBOSE_LOGS=1`** → **`[P2P_SIGNAL_SCHEMA_DEBUG]`**; loosen schema for the failing field or align wire versions (`[P2P_SIGNAL_SCHEMA]`).
+  **Fix:** Inspect the wire shape with **`WRDESK_P2P_INFERENCE_VERBOSE_LOGS=1`** → **`[P2P_SIGNAL_SCHEMA_DEBUG]`** (key names, sizes, rejected field); loosen schema for the failing field or align wire versions (`[P2P_SIGNAL_SCHEMA]`).
 
 - **`dc_open_timeout`** after answer accepted  
   **Meaning:** Real WebRTC connectivity failure (NAT / firewall / ICE), not a code bug by itself.  

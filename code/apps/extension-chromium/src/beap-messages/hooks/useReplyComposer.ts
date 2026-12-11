@@ -532,7 +532,7 @@ export function useReplyComposer(
               message: beapEmailResult.message,
               action: beapEmailResult.action,
               clientSendFailureDebug: beapEmailResult.clientSendFailureDebug,
-              outbound_debug: beapEmailResult.p2pOutboundDebug,
+              outbound_debug: beapEmailResult.p2pOutboundDebug && { ...beapEmailResult.p2pOutboundDebug, response_body_snippet: undefined },
             }),
           )
           throw new Error(beapEmailResult.message || 'BEAP reply delivery failed.')
@@ -571,7 +571,7 @@ export function useReplyComposer(
               message: emailResult.message,
               action: emailResult.action,
               clientSendFailureDebug: emailResult.clientSendFailureDebug,
-              outbound_debug: emailResult.p2pOutboundDebug,
+              outbound_debug: emailResult.p2pOutboundDebug && { ...emailResult.p2pOutboundDebug, response_body_snippet: undefined },
             }),
           )
           throw new Error(emailResult.message || 'Email send failed.')

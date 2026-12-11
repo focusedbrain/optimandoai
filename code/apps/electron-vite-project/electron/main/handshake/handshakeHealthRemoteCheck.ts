@@ -104,7 +104,6 @@ export async function runHandshakeHealthRemoteCheckAfterRelayConnect(
           JSON.stringify({
             handshake_id: r.handshake_id,
             status: postRes.status,
-            detail: (await postRes.text()).slice(0, 200),
           }),
         )
         continue

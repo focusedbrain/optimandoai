@@ -3948,7 +3948,7 @@ Rules:
       if (!db) return { ok: false, error: 'Database unavailable' }
       const row = db.prepare('SELECT from_address, from_name, subject, body_text, received_at FROM inbox_messages WHERE id = ?').get(messageId) as { from_address?: string; from_name?: string; subject?: string; body_text?: string; received_at?: string } | undefined
       if (!row) return { ok: false, error: 'Message not found' }
-      console.log('[AI-SUMMARIZE] Message fetched:', { from: row.from_address, subject: row.subject, bodyLength: (row.body_text ?? '').length })
+      console.log('[AI-SUMMARIZE] Message fetched:', { hasFrom: !!row.from_address, subjectLength: (row.subject ?? '').length, bodyLength: (row.body_text ?? '').length })
 
       const available = await isLlmAvailable()
       if (!available) {
@@ -3967,7 +3967,7 @@ Rules:
       console.log('[AI-SUMMARIZE] Calling LLM...')
       const summary = await inboxLlmChat({ system: systemPrompt, user: userPrompt, contentTask: { kind: 'summary' }, cloudPolicy: inboxCloudPolicyForMessages(db, [messageId]) })
       const summaryProv = attachAndLogProvenance(summary, inboxProviderForProvenance())
-      console.log('[AI-SUMMARIZE] Raw LLM response:', summary.substring(0, 500))
+      console.log('[AI-SUMMARIZE] Raw LLM response length:', summary.length)
 
       /** B-7: persist to ai_analysis_json via sealed re-seal so the seal covers this addition. */
       const existingRow = db.prepare('SELECT ai_analysis_json FROM inbox_messages WHERE id = ?').get(messageId) as { ai_analysis_json?: string | null } | undefined
@@ -4314,7 +4314,7 @@ Write a reply specifically to the pbeap field above. Output ONLY the reply text.
         ...inboxProviderForProvenance(),
         ...(tkModel ? { model_id: tkModel } : {}),
       })
-      console.log('[AI-DRAFT] Raw LLM response:', draft.substring(0, 500))
+      console.log('[AI-DRAFT] Raw LLM response length:', draft.length)
 
       if (isDraftReplyRunStale(messageId, genAtStart)) {
         return buildInboxAiDraftIpcFailure(new Error('Draft superseded'), { aiExecution: aiExecDraft, model: aiExecDraft?.model }) as {
@@ -4415,7 +4415,7 @@ Write a reply specifically to the pbeap field above. Output ONLY the reply text.
           }
         | undefined
       if (!row) return { ok: false, error: 'Message not found' }
-      console.log('[AI-ANALYZE] Message fetched:', { from: row.from_address, subject: row.subject, bodyLength: (row.body_text ?? '').length })
+      console.log('[AI-ANALYZE] Message fetched:', { hasFrom: !!row.from_address, subjectLength: (row.subject ?? '').length, bodyLength: (row.body_text ?? '').length })
 
       const available = await isLlmAvailable()
       if (!available) {
@@ -4470,7 +4470,7 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
       console.log('[AI-ANALYZE] Calling LLM...')
       const raw = await inboxLlmChat({ system: systemPrompt, user: userPrompt, contentTask: { kind: 'analysis' }, cloudPolicy: inboxCloudPolicyForMessages(db, [messageId]) })
       const analyzeProv = attachAndLogProvenance(raw, inboxProviderForProvenance())
-      console.log('[AI-ANALYZE] Raw LLM response:', raw.substring(0, 500))
+      console.log('[AI-ANALYZE] Raw LLM response length:', raw.length)
       const parsed = parseAiJson(raw) as {
         needsReply?: boolean
         needsReplyReason?: string
@@ -4523,7 +4523,7 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
         }
       }
 
-      console.log('[AI-ANALYZE] Parsed result:', JSON.stringify({ needsReply, needsReplyReason: needsReplyReason.slice(0, 80), summary: summary.slice(0, 80), urgencyScore, archiveRecommendation, hasDraftReply: !!draftReply }).slice(0, 500))
+      console.log('[AI-ANALYZE] Parsed result:', JSON.stringify({ needsReply, needsReplyReasonLength: needsReplyReason.length, summaryLength: summary.length, urgencyScore, archiveRecommendation, hasDraftReply: !!draftReply }))
 
       return {
         ok: true,
@@ -4608,8 +4608,7 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
             requestId: audit?.requestId,
             reason,
             text_length: text.length,
-            parsed_keys: [] as string[],
-            missing_keys: [] as string[],
+            parsed_key_count: 0,
           })}`,
         )
         throw new Error(reason)
@@ -4635,7 +4634,7 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
           requestId: audit?.requestId,
           reason,
           text_length: text.length,
-          parsed_keys: allKeys,
+          parsed_key_count: allKeys.length,
           missing_keys: REQUIRED_ANALYSIS_KEYS.filter((k) => !allKeys.includes(k)),
         })}`,
       )
@@ -4652,14 +4651,14 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
           requestId: audit?.requestId,
           reason,
           text_length: text.length,
-          parsed_keys: allKeys,
+          parsed_key_count: allKeys.length,
           missing_keys: missing,
         })}`,
       )
       console.warn(
         `[INBOX_ANALYSIS_TOO_SHORT] ${JSON.stringify({
           cumulativeChars: text.length,
-          parsedKeys: allKeys,
+          parsedKeyCount: allKeys.length,
           presentRequiredKeys: present,
           missingKeys: missing,
         })}`,
@@ -4901,9 +4900,7 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
               messageId,
               requestId,
               isNativeBeap: isNativeBeapStream,
-              systemPrompt_full: systemPrompt,
-              userPrompt_first1000: up.slice(0, 1000),
-              userPrompt_last500: up.slice(-500),
+              systemPrompt_length: systemPrompt.length,
               userPrompt_length: up.length,
               expectedSchemaKeys: REQUIRED_ANALYSIS_KEYS,
             })}`,
@@ -4958,25 +4955,10 @@ Respond ONLY with one valid JSON object. No markdown, no backticks, no preamble,
           }
           if (!signal.aborted && !event.sender.isDestroyed()) {
             console.log(
-              `[ANALYSIS_STREAM_FINAL_SAMPLE] ${JSON.stringify({
-                messageId,
-                requestId,
-                cumulativeChars: finalAnalysisText.length,
-                first120: finalAnalysisText.slice(0, 120),
-                last120: finalAnalysisText.slice(-120),
-              })}`,
-            )
-            const INBOX_AUDIT_FINAL_MAX = 10000
-            const finalTruncated = finalAnalysisText.length > INBOX_AUDIT_FINAL_MAX
-            console.log(
               `[INBOX_AUDIT] analysis_stream_complete ${JSON.stringify({
                 messageId,
                 requestId,
-                finalText_full: finalTruncated
-                  ? finalAnalysisText.slice(0, INBOX_AUDIT_FINAL_MAX)
-                  : finalAnalysisText,
                 finalText_length: finalAnalysisText.length,
-                finalText_truncated: finalTruncated,
               })}`,
             )
             assertMinimumAnalysisOutput(finalAnalysisText, { messageId, requestId })

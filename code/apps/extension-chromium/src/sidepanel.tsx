@@ -923,8 +923,16 @@ function SidepanelOrchestrator() {
             JSON.stringify({
               message: result.message,
               action: result.action,
+              code: result.code,
               clientSendFailureDebug: result.clientSendFailureDebug,
-              outbound_debug: result.p2pOutboundDebug,
+              outbound_debug: result.p2pOutboundDebug
+                ? {
+                    route: result.p2pOutboundDebug.route,
+                    http_status: result.p2pOutboundDebug.http_status,
+                    content_length_bytes: result.p2pOutboundDebug.content_length_bytes,
+                    transport_error: result.p2pOutboundDebug.transport_error,
+                  }
+                : undefined,
             }),
           )
           if (result.code === 'REQUEST_INVALID' || result.code === 'PAYLOAD_TOO_LARGE') {
@@ -1681,7 +1689,11 @@ function SidepanelOrchestrator() {
                   }])
                 }
               } else {
-                console.error('[Sidepanel] Agent LLM response not ok:', agentResult)
+                console.error('[Sidepanel] Agent LLM response not ok:', {
+                  ok: agentResult?.ok,
+                  error: agentResult?.error,
+                  hasContent: !!agentResult?.data?.content,
+                })
               }
             } else {
               console.error('[Sidepanel] Agent LLM request failed:', agentResponse.status)

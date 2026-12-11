@@ -124,7 +124,11 @@ export const BeapMessageListView: React.FC<BeapMessageListViewProps> = ({
   const handleVerify = useCallback(async (id: string) => {
     console.log('[BEAP] Verifying message:', id)
     const result = await verifyMessage(id)
-    console.log('[BEAP] Verification result:', result)
+    console.log('[BEAP] Verification result:', {
+      passed: result.passed,
+      status: result.status,
+      rejectionCode: result.rejectionReason?.code ?? null,
+    })
   }, [verifyMessage])
   
   // Handle CTA click
