@@ -166,7 +166,25 @@ export interface VaultStatus {
   autoLockMinutes: number
   isUnlocked?: boolean
   currentVaultId?: string
-  availableVaults?: Array<{ id: string, name: string, created: number }>
+  availableVaults?: Array<{
+    id: string
+    name: string
+    created: number
+    /** 'standard' opens at sign-in; 'extra_protected' has its own password. */
+    kind?: 'standard' | 'extra_protected'
+    /** Plain file from an earlier test build: cannot be opened by this version. */
+    plain_file?: boolean
+    /** Standard vault without a key on this device for this account. */
+    needs_recovery_key?: boolean
+  }>
+  /** Kind of the current vault. */
+  vaultKind?: 'standard' | 'extra_protected'
+  /** The current vault has a recovery key. */
+  hasRecoveryKey?: boolean
+  /** The OS offers real protected storage (a standard vault can be created here). */
+  deviceProtectionAvailable?: boolean
+  /** Last vault this account opened (preselected). */
+  lastActiveVaultId?: string | null
   /** User's resolved subscription tier (for capability gating). */
   tier?: string
   /** HS Context Profiles available (Publisher+ only). Gates handshake context authoring. */

@@ -41,15 +41,31 @@ export function getVaultSessionToken(): string | null { return _vsbt }
 // Global log storage for UI debugging
 const debugLogs: Array<{time: string, level: string, message: string, data?: any}> = []
 
+/** Field names whose values never reach a log line (passwords, keys, tokens, item contents). */
+const SECRET_KEYS = /^(password|masterPassword|currentPassword|newPassword|recoveryKey|sessionToken|vsbt|token|apiKey|value|fields|data|content)$/i
+
+/** Copy of `data` with every secret field replaced, safe to log. */
+export function redactForLog(data: any, depth = 0): any {
+  if (data == null || typeof data !== 'object') return data
+  if (depth > 4) return '[…]'
+  if (Array.isArray(data)) return data.map((v) => redactForLog(v, depth + 1))
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(data)) {
+    out[k] = SECRET_KEYS.test(k) ? '[redacted]' : redactForLog(v, depth + 1)
+  }
+  return out
+}
+
 function addLog(level: string, message: string, data?: any) {
+  const safe = redactForLog(data)
   const log = {
     time: new Date().toISOString(),
     level,
     message,
-    data: data ? JSON.stringify(data, null, 2) : undefined
+    data: safe ? JSON.stringify(safe, null, 2) : undefined
   }
   debugLogs.push(log)
-  console.log(`[VAULT API ${level}]`, message, data || '')
+  console.log(`[VAULT API ${level}]`, message, safe || '')
   
   // Store in window for UI access
   if (typeof window !== 'undefined') {
@@ -60,6 +76,28 @@ function addLog(level: string, message: string, data?: any) {
   if (debugLogs.length > 100) {
     debugLogs.shift()
   }
+}
+
+/**
+ * Error with the server's one-sentence message and its code. The background relay reports HTTP
+ * errors as "HTTP <status>: <json body>"; the server's { error, code } is taken from that body.
+ */
+function toApiError(response: any): Error {
+  let message: string = response?.error || 'API call failed'
+  let code: string | undefined = response?.code
+  const m = /^HTTP \d+: (\{[\s\S]*\})$/.exec(message)
+  if (m) {
+    try {
+      const j = JSON.parse(m[1])
+      if (typeof j.error === 'string') message = j.error
+      if (typeof j.code === 'string') code = j.code
+    } catch {
+      /* keep the raw message */
+    }
+  }
+  const e = new Error(message)
+  if (code) (e as any).code = code
+  return e
 }
 
 async function apiCall(endpoint: string, body?: any): Promise<any> {
@@ -118,7 +156,7 @@ async function apiCall(endpoint: string, body?: any): Promise<any> {
             
             if (!response.success) {
               addLog('ERROR', `API call failed`, { endpoint, error: response.error })
-              reject(new Error(response.error || 'API call failed'))
+              reject(toApiError(response))
               return
             }
             
@@ -176,8 +214,16 @@ export function disconnectVault(): void {
 // Vault Management
 // ==========================================================================
 
-export async function createVault(masterPassword: string, vaultName: string, vaultId?: string): Promise<{ vaultId: string }> {
-  const result = await apiCall('/create', { password: masterPassword, vaultName, vaultId })
+export type VaultKind = 'standard' | 'extra_protected'
+
+/** Standard: no password (pass null). Extra protected: its own password. */
+export async function createVault(
+  masterPassword: string | null,
+  vaultName: string,
+  vaultId?: string,
+  kind?: VaultKind,
+): Promise<{ vaultId: string; kind?: VaultKind }> {
+  const result = await apiCall('/create', { password: masterPassword ?? undefined, vaultName, vaultId, kind })
   // Store VSBT returned by the server for subsequent requests
   const token = result?.sessionToken ?? (result?.data as any)?.sessionToken
   if (token) _storeVSBT(token)
@@ -193,6 +239,31 @@ export async function unlockVault(masterPassword: string, vaultId: string = 'def
   // Store VSBT returned by the server for subsequent requests
   const token = result?.sessionToken
   if (token) _storeVSBT(token)
+}
+
+/** Open a standard vault with this device's key (no password). */
+export async function openStandardVault(vaultId?: string): Promise<void> {
+  await apiCall('/open-standard', { vaultId })
+}
+
+/** Open a standard vault with its recovery key; restores this device's key. */
+export async function unlockWithRecoveryKey(recoveryKey: string, vaultId: string): Promise<void> {
+  await apiCall('/unlock-recovery', { recoveryKey, vaultId })
+}
+
+/** Create (or replace) the recovery key of the open standard vault. Returned once, never stored. */
+export async function createRecoveryKey(): Promise<string> {
+  const data = await apiCall('/recovery/create')
+  return data?.recoveryKey
+}
+
+/** Switch the open vault's kind. To standard: current password. To extra protected: new password. */
+export async function changeVaultKind(
+  kind: VaultKind,
+  opts: { currentPassword?: string; newPassword?: string },
+): Promise<VaultKind> {
+  const data = await apiCall('/kind', { kind, ...opts })
+  return data?.kind
 }
 
 export async function lockVault(): Promise<void> {
@@ -498,4 +569,22 @@ export async function exportCSV(): Promise<string> {
 export async function importCSV(csvData: string): Promise<void> {
   // Not yet implemented in HTTP endpoints, but keeping for API compatibility
   throw new Error('importCSV not yet implemented')
+}
+
+// ---------------------------------------------------------------------------
+// Vault status changes (any create / unlock / lock on the desktop)
+// ---------------------------------------------------------------------------
+// The background forwards VAULT_STATUS_CHANGED to extension pages and content scripts; it is
+// re-dispatched here as the window event 'vault-status-changed' that views already listen for.
+if (typeof window !== 'undefined' && typeof chrome !== 'undefined' && chrome.runtime?.onMessage && !(window as any).__wrVaultStatusBridge) {
+  ;(window as any).__wrVaultStatusBridge = true
+  chrome.runtime.onMessage.addListener((msg: any) => {
+    if (msg?.type !== 'VAULT_STATUS_CHANGED') return
+    if (msg.event?.isUnlocked === false) _clearVSBT()
+    try {
+      window.dispatchEvent(new CustomEvent('vault-status-changed', { detail: msg.event ?? null }))
+    } catch {
+      /* no window */
+    }
+  })
 }

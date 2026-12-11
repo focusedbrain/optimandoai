@@ -6,6 +6,7 @@
 import React from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import * as vaultAPI from './api'
+import { renderCreateVault, renderVaultSelect, renderVaultKindSettings, type VaultNav } from './vaultKindsUI'
 import type { VaultItem, VaultStatus, Container, CategoryNode, StandardFieldDef, VaultTier, HandshakeBindingPolicy, HandshakeTarget, AttachEvalResult, LegacyItemCategory } from './types'
 import {
   IDENTITY_STANDARD_FIELDS, COMPANY_STANDARD_FIELDS,
@@ -459,6 +460,7 @@ async function initVaultUI(container: HTMLElement) {
       tierBadge.textContent = currentVaultTier
     }
 
+    followVaultStatus(container)
     if (status.isUnlocked) {
       renderVaultDashboard(container)
     } else if (status.exists || (status.availableVaults && status.availableVaults.length > 0)) {
@@ -546,504 +548,48 @@ async function initVaultUI(container: HTMLElement) {
 }
 
 // Render Create Vault Screen
+function vaultNav(container: HTMLElement): VaultNav {
+  return {
+    toDashboard: () => renderVaultDashboard(container),
+    toUnlock: () => void renderUnlockScreen(container),
+    toCreate: () => renderCreateVaultScreen(container),
+  }
+}
+
+/**
+ * Keep an open vault view in step with the desktop: any create / unlock / lock (sign-in opening a
+ * standard vault, auto-lock, sign-out, another window) re-renders the right screen.
+ */
+const statusFollowBound = new WeakSet<HTMLElement>()
+function followVaultStatus(container: HTMLElement): void {
+  if (statusFollowBound.has(container)) return
+  statusFollowBound.add(container)
+  const onChange = (ev: Event) => {
+    if (!container.isConnected) {
+      window.removeEventListener('vault-status-changed', onChange)
+      statusFollowBound.delete(container)
+      return
+    }
+    const unlocked = (ev as CustomEvent).detail?.isUnlocked
+    const screen = container.dataset.wrvScreen
+    // Own actions mark the view 'busy' and render the next screen themselves.
+    if (screen === 'busy') return
+    const opened = unlocked === true && screen === 'locked'
+    const closed = unlocked === false && screen !== 'locked'
+    if (opened || closed) void initVaultUI(container)
+  }
+  window.addEventListener('vault-status-changed', onChange)
+}
+
 function renderCreateVaultScreen(container: HTMLElement) {
-  // Hide the Auto/Manual toggle — vault doesn't exist yet
-  const modeToggle = document.getElementById('wrv-mode-toggle')
-  if (modeToggle) modeToggle.style.display = 'none'
-
-  container.innerHTML = `
-    <div style="max-width:580px;margin:40px auto;text-align:center;">
-      <div style="font-size:64px;margin-bottom:24px;">🔐</div>
-      <h2 style="font-size:28px;font-weight:700;margin-bottom:12px;color:var(--wrv-text);">Create Your Local Vault</h2>
-      <p style="font-size:14px;color:var(--wrv-text-2);margin-bottom:32px;">
-        Establish a secure, locally-encrypted password manager for your sensitive credentials and personal data
-      </p>
-      
-      <!-- CRITICAL SECURITY WARNING -->
-      <div style="background:rgba(var(--wrv-accent-rgb),0.10);border:2px solid rgba(var(--wrv-accent-rgb),0.35);border-radius:12px;padding:20px;margin-bottom:24px;text-align:left;">
-        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
-          <div style="font-size:32px;">⚠️</div>
-          <div style="font-size:18px;font-weight:700;color:var(--wrv-header-sub);">CRITICAL SECURITY NOTICE</div>
-        </div>
-        <ul style="margin:0;padding-left:20px;font-size:13px;color:var(--wrv-text);line-height:1.8;">
-          <li><strong>Master password recovery is not available.</strong> There is no password reset mechanism by design.</li>
-          <li><strong>Loss of your master password results in permanent data loss.</strong> All vault contents will become irretrievable.</li>
-          <li><strong>No recovery assistance can be provided.</strong> Your password is known exclusively to you and never transmitted.</li>
-          <li><strong>Document your master password securely.</strong> Store it in a secure physical location, separate from digital systems.</li>
-          <li><strong>Implement a robust password policy.</strong> Utilize a minimum of 12 characters combining uppercase, lowercase, numerals, and special characters.</li>
-        </ul>
-      </div>
-      
-      <!-- DATA BACKUP INFORMATION -->
-      <div style="background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.4);border-radius:12px;padding:16px;margin-bottom:32px;text-align:left;">
-        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
-          <div style="font-size:20px;">💾</div>
-          <div style="font-size:14px;font-weight:600;color:#3b82f6;">Data Backup & Recovery</div>
-        </div>
-        <p style="margin:0;font-size:12px;color:var(--wrv-text);line-height:1.7;">
-          Your vault data can be exported as an encrypted CSV file for secure backup purposes. We recommend storing backups on encrypted external storage (e.g., VeraCrypt container on an external SSD) to maintain an air-gapped recovery option. Regular exports ensure data redundancy independent of the master password.
-        </p>
-      </div>
-      
-      <div style="background:rgba(var(--wrv-accent-rgb),0.04);border:1px solid rgba(var(--wrv-accent-rgb),0.15);border-radius:12px;padding:32px;text-align:left;">
-        <label style="display:block;font-size:13px;font-weight:600;margin-bottom:8px;color:var(--wrv-text);">
-          Vault Name <span style="color:var(--wrv-danger);">*</span>
-        </label>
-        <input type="text" id="vault-create-name" placeholder="e.g., Personal Vault, Work Vault" style="
-          width:100%;
-          padding:14px 16px;
-          border:1px solid var(--wrv-border-accent);
-          border-radius:8px;
-          background:var(--wrv-bg-card);
-          color:var(--wrv-text);
-          font-size:15px;
-          margin-bottom:24px;
-        "/>
-        
-        <label style="display:block;font-size:13px;font-weight:600;margin-bottom:8px;color:var(--wrv-text);">
-          Master Password <span style="color:var(--wrv-danger);">*</span>
-        </label>
-        <input type="password" id="vault-create-password" placeholder="Enter a strong master password (min. 12 characters)" style="
-          width:100%;
-          padding:14px 16px;
-          border:1px solid var(--wrv-border-accent);
-          border-radius:8px;
-          background:var(--wrv-bg-card);
-          color:var(--wrv-text);
-          font-size:15px;
-          margin-bottom:8px;
-        "/>
-        <div id="password-strength" style="height:4px;background:var(--wrv-bg-card);border-radius:2px;margin-bottom:16px;overflow:hidden;">
-          <div id="password-strength-bar" style="height:100%;width:0%;background:#ff3b30;transition:all 0.3s;"></div>
-        </div>
-        <div id="password-strength-text" style="font-size:12px;color:var(--wrv-text-3);margin-bottom:16px;"></div>
-        
-        <label style="display:block;font-size:13px;font-weight:600;margin-bottom:8px;color:var(--wrv-text);">
-          Confirm Master Password <span style="color:var(--wrv-danger);">*</span>
-        </label>
-        <input type="password" id="vault-create-confirm" placeholder="Re-enter your master password" style="
-          width:100%;
-          padding:14px 16px;
-          border:1px solid var(--wrv-border-accent);
-          border-radius:8px;
-          background:var(--wrv-bg-card);
-          color:var(--wrv-text);
-          font-size:15px;
-          margin-bottom:24px;
-        "/>
-        
-                <!-- Security Acknowledgment Checkbox -->
-                <div style="margin-bottom:56px;padding:16px;background:rgba(var(--wrv-accent-rgb),0.08);border:1px solid rgba(var(--wrv-accent-rgb),0.25);border-radius:8px;clear:both;">
-                  <label style="display:flex;align-items:start;gap:12px;cursor:pointer;user-select:none;">
-                    <input type="checkbox" id="vault-backup-confirm" style="width:18px;height:18px;min-width:18px;margin-top:3px;cursor:pointer;flex-shrink:0;"/>
-                    <span style="font-size:13px;line-height:1.8;color:var(--wrv-text);flex:1;padding-bottom:0;">
-                      <strong style="display:block;margin-bottom:8px;color:var(--wrv-header-sub);">I acknowledge the security implications and have documented my master password</strong>
-                      <span style="display:block;margin-bottom:0;">I understand that this password has been stored securely in a physical location and that loss of access will result in permanent, irreversible data loss. I accept full responsibility for password management and backup procedures.</span>
-                    </span>
-                  </label>
-                </div>
-        
-        <div id="vault-create-error" style="display:none;background:rgba(255,59,48,0.1);border:1px solid var(--wrv-danger-border);padding:12px;border-radius:8px;margin-bottom:24px;color:var(--wrv-danger);font-size:13px;clear:both;"></div>
-        
-        <div style="clear:both;margin-top:40px;margin-bottom:0;">
-          <button id="vault-create-btn" class="wrv-btn-primary" disabled style="
-            width:100%;
-            padding:14px;
-            background:var(--wrv-btn-primary);
-            border:none;
-            border-radius:8px;
-            color:#fff;
-            font-size:16px;
-            font-weight:600;
-            cursor:not-allowed;
-            opacity:0.5;
-            transition:all 0.2s;
-            display:block;
-            position:relative;
-            z-index:1;
-          ">Create Local Vault</button>
-        </div>
-        
-        <div style="margin-top:16px;padding:12px;background:rgba(var(--wrv-accent-rgb),0.06);border-radius:8px;font-size:12px;color:var(--wrv-text-2);text-align:center;">
-          🔒 Your data is encrypted with industry-standard AES-256-GCM + Argon2id
-        </div>
-      </div>
-    </div>
-  `
-
-  const vaultNameInput = container.querySelector('#vault-create-name') as HTMLInputElement
-  const passwordInput = container.querySelector('#vault-create-password') as HTMLInputElement
-  const confirmInput = container.querySelector('#vault-create-confirm') as HTMLInputElement
-  const createBtn = container.querySelector('#vault-create-btn') as HTMLButtonElement
-  const errorDiv = container.querySelector('#vault-create-error') as HTMLElement
-  const backupCheckbox = container.querySelector('#vault-backup-confirm') as HTMLInputElement
-  const strengthBar = container.querySelector('#password-strength-bar') as HTMLElement
-  const strengthText = container.querySelector('#password-strength-text') as HTMLElement
-
-  // Ensure checkbox starts unchecked
-  if (backupCheckbox) {
-    backupCheckbox.checked = false
-  }
-
-  // Password strength checker
-  function checkPasswordStrength(password: string) {
-    let strength = 0
-    let feedback = []
-
-    if (password.length >= 12) strength += 25
-    else feedback.push('at least 12 characters')
-
-    if (password.length >= 16) strength += 10
-    if (/[a-z]/.test(password)) strength += 15
-    else feedback.push('lowercase letters')
-    
-    if (/[A-Z]/.test(password)) strength += 15
-    else feedback.push('uppercase letters')
-    
-    if (/[0-9]/.test(password)) strength += 15
-    else feedback.push('numbers')
-    
-    if (/[^a-zA-Z0-9]/.test(password)) strength += 20
-    else feedback.push('symbols (!@#$%^&*)')
-
-    let color = '#ff3b30'
-    let label = 'Very Weak'
-    
-    if (strength >= 90) {
-      color = '#34c759'
-      label = 'Very Strong ✓'
-    } else if (strength >= 70) {
-      color = '#30d158'
-      label = 'Strong'
-    } else if (strength >= 50) {
-      color = '#ff9500'
-      label = 'Fair'
-    } else if (strength >= 30) {
-      color = '#ff9500'
-      label = 'Weak'
-    }
-
-    strengthBar.style.width = `${strength}%`
-    strengthBar.style.background = color
-    
-    if (password.length > 0) {
-      if (feedback.length > 0) {
-        strengthText.textContent = `${label} - Add: ${feedback.join(', ')}`
-        strengthText.style.color = color
-      } else {
-        strengthText.textContent = `${label} - Excellent password!`
-        strengthText.style.color = color
-      }
-    } else {
-      strengthText.textContent = ''
-    }
-
-    return strength
-  }
-
-  // Enable/disable create button based on validation
-  function validateForm() {
-    const vaultName = vaultNameInput.value.trim()
-    const password = passwordInput.value
-    const confirm = confirmInput.value
-    const isChecked = backupCheckbox.checked
-    const strength = checkPasswordStrength(password)
-
-    const isValid = vaultName.length > 0 && password.length >= 12 && password === confirm && isChecked && strength >= 50
-
-    createBtn.disabled = !isValid
-    createBtn.style.cursor = isValid ? 'pointer' : 'not-allowed'
-    createBtn.style.opacity = isValid ? '1' : '0.5'
-  }
-
-  vaultNameInput?.addEventListener('input', validateForm)
-  passwordInput?.addEventListener('input', () => {
-    checkPasswordStrength(passwordInput.value)
-    validateForm()
-  })
-  
-  confirmInput?.addEventListener('input', validateForm)
-  backupCheckbox?.addEventListener('change', validateForm)
-
-  createBtn?.addEventListener('click', async () => {
-    const vaultName = vaultNameInput?.value.trim() || ''
-    const password = passwordInput?.value || ''
-    const confirm = confirmInput?.value || ''
-
-    if (!vaultName) {
-      errorDiv.textContent = '❌ Please enter a vault name'
-      errorDiv.style.display = 'block'
-      return
-    }
-
-    if (!password || password.length < 12) {
-      errorDiv.textContent = '❌ Master password must be at least 12 characters long'
-      errorDiv.style.display = 'block'
-      return
-    }
-
-    if (checkPasswordStrength(password) < 50) {
-      errorDiv.textContent = '❌ Password is too weak. Please use a stronger password with letters, numbers, and symbols.'
-      errorDiv.style.display = 'block'
-      return
-    }
-
-    if (password !== confirm) {
-      errorDiv.textContent = '❌ Passwords do not match'
-      errorDiv.style.display = 'block'
-      return
-    }
-
-    if (!backupCheckbox.checked) {
-      errorDiv.textContent = '❌ You must acknowledge the security implications and confirm password documentation'
-      errorDiv.style.display = 'block'
-      return
-    }
-
-    try {
-      createBtn.textContent = 'Creating Vault...'
-      createBtn.disabled = true
-      await vaultAPI.createVault(password, vaultName)
-      
-      // Show success message
-      container.innerHTML = `
-        <div style="max-width:520px;margin:80px auto;text-align:center;">
-          <div style="font-size:72px;margin-bottom:24px;">✅</div>
-          <h2 style="font-size:28px;font-weight:700;margin-bottom:16px;color:#34c759;">Local Vault Successfully Initialized</h2>
-          <p style="font-size:14px;color:var(--wrv-text-2);margin-bottom:32px;">
-            Your secure, locally-encrypted vault has been established. All stored data is protected with military-grade AES-256-GCM encryption derived from your master password.
-          </p>
-          <div style="background:rgba(var(--wrv-accent-rgb),0.08);border:1px solid var(--wrv-border-accent);border-radius:12px;padding:20px;margin-bottom:24px;text-align:left;">
-            <div style="font-size:14px;font-weight:600;margin-bottom:12px;color:var(--wrv-text);">🔐 Security Best Practices:</div>
-            <ul style="margin:0;padding-left:20px;font-size:13px;color:var(--wrv-text-2);line-height:1.8;">
-              <li>Maintain your master password in a secure, offline location</li>
-              <li>Never disclose your master password to any third party</li>
-              <li>Regularly export vault data to encrypted external storage (CSV format available)</li>
-              <li>Consider implementing a VeraCrypt container on an external SSD for backup redundancy</li>
-              <li>Review and update your backup strategy periodically</li>
-            </ul>
-          </div>
-          <button id="vault-continue-btn" class="wrv-btn-primary" style="
-            padding:14px 32px;
-            background:var(--wrv-btn-primary);
-            border:none;
-            border-radius:8px;
-            color:#fff;
-            font-size:16px;
-            font-weight:600;
-            cursor:pointer;
-          ">Continue to Vault</button>
-        </div>
-      `
-      
-      container.querySelector('#vault-continue-btn')?.addEventListener('click', () => {
-        renderVaultDashboard(container)
-      })
-    } catch (err: any) {
-      errorDiv.textContent = `❌ ${err.message || 'Failed to create vault'}`
-      errorDiv.style.display = 'block'
-      createBtn.textContent = 'Create Vault'
-      createBtn.disabled = false
-      validateForm()
-    }
-  })
+  container.dataset.wrvScreen = 'locked'
+  void renderCreateVault(container, vaultNav(container))
 }
 
 // Render Unlock Screen
 async function renderUnlockScreen(container: HTMLElement) {
-  // Hide the Auto/Manual toggle while vault is locked
-  const modeToggle = document.getElementById('wrv-mode-toggle')
-  if (modeToggle) modeToggle.style.display = 'none'
-
-  // Load available vaults - always ensure dropdown has options even if API fails
-  let availableVaults: Array<{ id: string, name: string, created: number }> = []
-  let connectionError: string | null = null
-  let unlockProviders: Array<{ id: string; name: string }> = [{ id: 'passphrase', name: 'Master Password' }]
-  let activeProviderType = 'passphrase'
-  
-  try {
-    // First check health
-    const isHealthy = await vaultAPI.checkHealth()
-    if (!isHealthy) {
-      console.warn('[VAULT UI] Health check failed, but continuing with unlock screen')
-    }
-    
-    const status = await vaultAPI.getVaultStatus()
-    console.log('[VAULT UI] Status received:', status)
-    availableVaults = status.availableVaults || []
-    console.log('[VAULT UI] Available vaults:', availableVaults)
-    
-    // Provider info from status
-    if (status.unlockProviders && status.unlockProviders.length > 0) {
-      unlockProviders = status.unlockProviders
-    }
-    if (status.activeProviderType) {
-      activeProviderType = status.activeProviderType
-    }
-    
-    // If no vaults but status exists, add default vault
-    if (availableVaults.length === 0 && status.exists) {
-      availableVaults = [{ id: 'default', name: 'Default Vault', created: 0 }]
-    }
-  } catch (err: any) {
-    console.error('[VAULT UI] Failed to load vaults:', err)
-    connectionError = err.message || 'Connection error'
-    // Fallback to default vault if error - UI should still render
-  }
-  
-  // Always ensure at least one option in the dropdown
-  if (availableVaults.length === 0) {
-    availableVaults = [{ id: 'default', name: 'Default Vault', created: 0 }]
-  }
-  
-  const hasMultipleProviders = unlockProviders.length > 1
-  console.log('[VAULT UI] Rendering unlock screen with vaults:', availableVaults, 'providers:', unlockProviders)
-
-  // Build provider selector HTML (hidden if only one provider)
-  const providerSelectorHTML = hasMultipleProviders ? `
-        <label style="display:block;font-size:13px;font-weight:600;margin-bottom:8px;color:var(--wrv-text);">Unlock Method</label>
-        <select id="vault-provider-select" style="
-          width:100%;
-          padding:14px 16px;
-          border:1px solid var(--wrv-border-accent);
-          border-radius:8px;
-          background:var(--wrv-bg-card);
-          color:var(--wrv-text);
-          font-size:15px;
-          margin-bottom:24px;
-          cursor:pointer;
-          box-sizing:border-box;
-          display:block;
-        ">
-          ${unlockProviders.map(p =>
-            `<option value="${p.id}" ${p.id === activeProviderType ? 'selected' : ''}>${p.name}</option>`
-          ).join('')}
-        </select>
-  ` : `<input type="hidden" id="vault-provider-select" value="${activeProviderType}" />`
-
-  container.innerHTML = `
-    <div style="max-width:440px;margin:80px auto;text-align:center;">
-      <div style="font-size:64px;margin-bottom:24px;">🔒</div>
-      <h2 style="font-size:28px;font-weight:700;margin-bottom:12px;color:var(--wrv-text);">Unlock Vault</h2>
-      <p style="font-size:14px;color:var(--wrv-text-2);margin-bottom:40px;">
-        Select a vault and enter your master password to access it
-      </p>
-      
-      <div style="background:rgba(var(--wrv-accent-rgb),0.04);border:1px solid rgba(var(--wrv-accent-rgb),0.15);border-radius:12px;padding:32px;text-align:left;">
-        <label style="display:block;font-size:13px;font-weight:600;margin-bottom:8px;color:var(--wrv-text);">Select Vault</label>
-        <select id="vault-select" style="
-          width:100%;
-          padding:14px 16px;
-          border:1px solid var(--wrv-border-accent);
-          border-radius:8px;
-          background:var(--wrv-bg-card);
-          color:var(--wrv-text);
-          font-size:15px;
-          margin-bottom:24px;
-          cursor:pointer;
-          box-sizing:border-box;
-          display:block;
-        ">
-          ${availableVaults.length > 0 
-            ? availableVaults.map(v => `<option value="${v.id}">${v.name || v.id}</option>`).join('')
-            : '<option value="default">Default Vault</option>'
-          }
-        </select>
-        
-        ${providerSelectorHTML}
-        
-        <!-- Passphrase unlock form -->
-        <div id="vault-passphrase-form">
-          <label style="display:block;font-size:13px;font-weight:600;margin-bottom:8px;color:var(--wrv-text);">Master Password</label>
-          <input type="password" id="vault-unlock-password" placeholder="Enter master password" style="
-            width:100%;
-            padding:14px 16px;
-            border:1px solid var(--wrv-border-accent);
-            border-radius:8px;
-            background:var(--wrv-bg-card);
-            color:var(--wrv-text);
-            font-size:15px;
-            margin-bottom:24px;
-            box-sizing:border-box;
-          "/>
-        </div>
-        
-        <div id="vault-unlock-error" style="display:${connectionError ? 'block' : 'none'};background:rgba(255,59,48,0.1);border:1px solid var(--wrv-danger-border);padding:12px;border-radius:8px;margin-bottom:16px;color:var(--wrv-danger);font-size:13px;">
-          ${connectionError ? `⚠️ Connection issue: ${connectionError}. You can still try to unlock if Electron is running.` : ''}
-        </div>
-        
-        <button id="vault-unlock-btn" class="wrv-btn-primary" style="
-          width:100%;
-          padding:14px;
-          background:var(--wrv-btn-primary);
-          border:none;
-          border-radius:8px;
-          color:#fff;
-          font-size:16px;
-          font-weight:600;
-          cursor:pointer;
-          transition:all 0.2s;
-          margin-bottom:16px;
-        ">Unlock with Password</button>
-        
-        <div style="border-top:1px solid rgba(var(--wrv-accent-rgb),0.15);padding-top:16px;margin-top:16px;text-align:center;">
-          <button id="vault-create-new-btn" style="
-            width:100%;
-            padding:10px;
-            background:rgba(var(--wrv-accent-rgb),0.15);
-            border:1px solid rgba(var(--wrv-accent-rgb),0.30);
-            border-radius:6px;
-            color:var(--wrv-header-sub);
-            font-size:13px;
-            font-weight:500;
-            cursor:pointer;
-            transition:all 0.2s;
-          ">Create New Vault</button>
-        </div>
-      </div>
-    </div>
-  `
-
-  const vaultSelect = container.querySelector('#vault-select') as HTMLSelectElement
-  const providerSelect = container.querySelector('#vault-provider-select') as HTMLSelectElement | HTMLInputElement
-  const passwordInput = container.querySelector('#vault-unlock-password') as HTMLInputElement
-  const unlockBtn = container.querySelector('#vault-unlock-btn') as HTMLButtonElement
-  const errorDiv = container.querySelector('#vault-unlock-error') as HTMLElement
-
-  // Passphrase unlock handler
-  const doUnlock = async () => {
-    const vaultId = vaultSelect?.value || 'default'
-    const password = passwordInput?.value || ''
-
-    if (!password) {
-      errorDiv.textContent = 'Please enter your password'
-      errorDiv.style.display = 'block'
-      return
-    }
-
-    try {
-      unlockBtn.textContent = 'Unlocking...'
-      unlockBtn.disabled = true
-      await vaultAPI.unlockVault(password, vaultId)
-      renderVaultDashboard(container)
-    } catch (err: any) {
-      errorDiv.textContent = err.message || 'Failed to unlock vault'
-      errorDiv.style.display = 'block'
-      unlockBtn.textContent = 'Unlock with Password'
-      unlockBtn.disabled = false
-    }
-  }
-
-  unlockBtn?.addEventListener('click', doUnlock)
-  passwordInput?.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') doUnlock()
-  })
-
-  // Create New Vault button
-  const createNewBtn = container.querySelector('#vault-create-new-btn') as HTMLButtonElement
-  createNewBtn?.addEventListener('click', () => {
-    renderCreateVaultScreen(container)
-  })
+  container.dataset.wrvScreen = 'locked'
+  await renderVaultSelect(container, vaultNav(container))
 }
 
 // ---------------------------------------------------------------------------
@@ -1118,7 +664,11 @@ function buildSidebarCategoriesHTML(tier: VaultTier): string {
 }
 
 // Render Vault Dashboard (Main UI)
+/** Containers that already carry the dashboard's delegated subcategory click listener. */
+const subcategoryDelegateBound = new WeakSet<HTMLElement>()
+
 function renderVaultDashboard(container: HTMLElement) {
+  container.dataset.wrvScreen = 'dashboard'
   // Show the Auto/Manual toggle now that the vault is unlocked
   const modeToggle = document.getElementById('wrv-mode-toggle')
   if (modeToggle) modeToggle.style.display = 'inline-flex'
@@ -1250,7 +800,11 @@ function renderVaultDashboard(container: HTMLElement) {
     })
   })
 
-  // Add Password/Identity/Company/Business/Custom buttons (using event delegation for dynamically added buttons)
+  // Add Password/Identity/Company/Business/Custom buttons (using event delegation for dynamically added buttons).
+  // Added once per container: the dashboard re-renders into the same element (e.g. after lock and
+  // unlock), and a second listener made every add/view action fire twice.
+  if (!subcategoryDelegateBound.has(container)) {
+  subcategoryDelegateBound.add(container)
   container.addEventListener('click', (e) => {
     const target = e.target as HTMLElement
     const btn = target.closest('.vault-subcategory-btn[data-action]') as HTMLElement
@@ -1295,6 +849,7 @@ function renderVaultDashboard(container: HTMLElement) {
       renderDocumentUploadDialog(container)
     }
   })
+  }
 
   // Category buttons
   container.querySelectorAll('.vault-category-btn:not(.vault-category-toggle)').forEach((btn) => {
@@ -4529,13 +4084,7 @@ function renderSettingsScreen(container: HTMLElement) {
         <h2 style="font-size:24px;font-weight:700;color:var(--wrv-text);">Settings</h2>
       </div>
 
-      <div style="background:rgba(var(--wrv-accent-rgb),0.04);border:1px solid rgba(var(--wrv-accent-rgb),0.15);border-radius:12px;padding:24px;margin-bottom:16px;">
-        <h3 style="font-size:16px;font-weight:600;margin-bottom:16px;color:var(--wrv-text);">Autolock Settings</h3>
-        <label style="display:block;font-size:13px;color:var(--wrv-text-2);margin-bottom:8px;">Lock vault after inactivity:</label>
-        <select id="autolock-select" style="width:100%;min-height:44px;padding:12px 16px;padding-right:40px;background:var(--wrv-bg-card);border:1px solid var(--wrv-border-accent);border-radius:8px;color:var(--wrv-text);font-size:14px;cursor:pointer;box-sizing:border-box;display:block;visibility:visible;opacity:1;appearance:none;-webkit-appearance:none;-moz-appearance:none;background-image:url('data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\" viewBox=\"0 0 12 12\"><path fill=\"%23888\" d=\"M6 9L1 4h10z\"/></svg>');background-repeat:no-repeat;background-position:right 12px center;">
-          <option value="0">Loading...</option>
-        </select>
-      </div>
+      <div id="vault-kind-settings" style="background:rgba(var(--wrv-accent-rgb),0.04);border:1px solid rgba(var(--wrv-accent-rgb),0.15);border-radius:12px;padding:24px;margin-bottom:16px;"></div>
 
       <div id="autofill-settings-section" style="background:rgba(var(--wrv-accent-rgb),0.04);border:1px solid rgba(var(--wrv-accent-rgb),0.15);border-radius:12px;padding:24px;margin-bottom:16px;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
@@ -4604,60 +4153,9 @@ function renderSettingsScreen(container: HTMLElement) {
     renderVaultDashboard(container)
   })
 
-  // Populate autolock select options and load current settings
-  const select = container.querySelector('#autolock-select') as HTMLSelectElement
-  if (select) {
-    // Clear loading option and populate with all options
-    select.innerHTML = ''
-    const options = [
-      { value: '0', label: 'Never' },
-      { value: '15', label: '15 minutes' },
-      { value: '30', label: '30 minutes' },
-      { value: '60', label: '1 hour' },
-      { value: '180', label: '3 hours' },
-      { value: '720', label: '12 hours' },
-      { value: '1440', label: '24 hours' },
-      { value: '10080', label: '1 week' },
-      { value: '43200', label: '1 month' },
-    ]
-    
-    options.forEach(opt => {
-      const option = document.createElement('option')
-      option.value = opt.value
-      option.textContent = opt.label
-      select.appendChild(option)
-    })
-    
-    // Load current settings
-    const loadAutolockSettings = async () => {
-      try {
-        const settings = await vaultAPI.getSettings()
-        const currentMinutes = settings.autoLockMinutes || 0
-        select.value = currentMinutes.toString()
-      } catch (err) {
-        console.error('[VAULT] Error loading autolock settings:', err)
-        // Default to "Never" if settings can't be loaded
-        select.value = '0'
-      }
-    }
-    
-    loadAutolockSettings()
-    
-    // Save autolock settings when changed
-    select.addEventListener('change', async (e) => {
-      const selectEl = e.target as HTMLSelectElement
-      const minutes = parseInt(selectEl.value, 10)
-      try {
-        await vaultAPI.updateSettings({ autoLockMinutes: minutes })
-        console.log('[VAULT] Autolock settings updated:', minutes === 0 ? 'Never' : `${minutes} minutes`)
-      } catch (err: any) {
-        console.error('[VAULT] Error updating autolock settings:', err)
-        alert(`Failed to save autolock settings: ${err.message || err}`)
-        // Revert selection
-        await loadAutolockSettings()
-      }
-    })
-  }
+  // Kind of vault, auto-lock (extra protected) or recovery key (standard), and switching the kind.
+  const kindSettings = container.querySelector('#vault-kind-settings') as HTMLElement | null
+  if (kindSettings) void renderVaultKindSettings(kindSettings, container, vaultNav(container))
 
   // ── Autofill toggle wiring ──
   const globalToggle = container.querySelector('#autofill-global-toggle') as HTMLInputElement
