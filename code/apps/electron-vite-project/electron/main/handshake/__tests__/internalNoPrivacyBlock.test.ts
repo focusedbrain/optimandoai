@@ -1,16 +1,15 @@
 /**
  * H — internal connections (profile internal_device) never carry the privacy block.
- * Sender: never attached, whatever the plan or attach_for_all_plans. Plan rule: not
- * required for an internal offering. Preview: not shown, so not hashed. The publisher
- * plan still requires and shows the block for every other offering.
+ * Sender: never attached, whatever the switch says. Receive: an internal initiate with a block
+ * is refused. Preview: no block shown, so none hashed.
  */
 import { describe, test, expect, vi } from 'vitest'
 import os from 'node:os'
 
 vi.mock('electron', () => ({ app: { getPath: () => os.tmpdir() } }))
 
-import { checkOfferingPrivacy, PRIVACY_REQUIRED_PLANS, validatePrivacyBlock } from '../privacyBlock'
-import { privacyBlockForOffering, PRIVACY_OFFERING_DEFAULTS, buildPrivacyBlock } from '../../config/privacyOffering'
+import { checkOfferingPrivacy, validatePrivacyBlock } from '../privacyBlock'
+import { privacyBlockForHandshake, PRIVACY_OFFERING_DEFAULTS, buildPrivacyBlock } from '../../config/privacyOffering'
 import { buildConnectOfferPreview } from '../connectOfferStaging'
 import {
   connectOfferIsInternal,
@@ -19,7 +18,16 @@ import {
 } from '../../../../../../packages/shared/src/handshake/connectOfferPreview'
 
 const relay = { use_coordination: true, coordination_url: 'https://relay', relay_mode: 'local' as const }
-const attachAll = { ...PRIVACY_OFFERING_DEFAULTS, attach_for_all_plans: true }
+const configured = {
+  ...PRIVACY_OFFERING_DEFAULTS,
+  controller_name: 'Example Controller Ltd',
+  privacy_contact: 'privacy@example.invalid',
+  objection_contact: 'objection@example.invalid',
+  notice_text: 'Notice.',
+  notice_version: 'n-1',
+  terms_text: 'Terms.',
+  terms_version: 't-1',
+}
 const validBlock = buildPrivacyBlock(PRIVACY_OFFERING_DEFAULTS, 'provider_relay')
 
 function offerRow(profileId: string, core: Record<string, unknown>) {
@@ -42,24 +50,24 @@ describe('H — no privacy block for internal connections', () => {
     expect(validatePrivacyBlock(validBlock).ok).toBe(true)
   })
 
-  test('sender: never attached to an internal offering, for publisher and with attach_for_all_plans', () => {
-    expect(privacyBlockForOffering('publisher', relay, PRIVACY_REQUIRED_PLANS, attachAll, { internal: true })).toBeNull()
-    expect(privacyBlockForOffering('free', relay, PRIVACY_REQUIRED_PLANS, attachAll, { internal: true })).toBeNull()
-    // External publisher: still attached.
-    const ext = privacyBlockForOffering('publisher', relay, PRIVACY_REQUIRED_PLANS, PRIVACY_OFFERING_DEFAULTS, { internal: false })
-    expect(ext).not.toBeNull()
-    expect(validatePrivacyBlock(ext).ok).toBe(true)
+  test('sender: never attached to an internal connection, even with the switch on', () => {
+    expect(privacyBlockForHandshake('internal', true, relay, configured)).toEqual({ ok: true, block: null })
+    expect(privacyBlockForHandshake('internal', false, relay, configured)).toEqual({ ok: true, block: null })
+    // Mutual with the switch on: attached.
+    const mutual = privacyBlockForHandshake('mutual', true, relay, configured)
+    expect(mutual.ok && mutual.block !== null && validatePrivacyBlock(mutual.block).ok).toBe(true)
   })
 
-  test('plan rule: not required for an internal publisher offering; still required for an external one', () => {
+  test('receive: an internal initiate is never required to carry a block, and one that does is refused', () => {
     expect(checkOfferingPrivacy({ tierSignals: { plan: 'publisher' }, handshake_type: 'internal' })).toEqual({ ok: true, block: null })
-    const ext = checkOfferingPrivacy({ tierSignals: { plan: 'publisher' } })
-    expect(ext.ok).toBe(false)
-    // A present block is still validated, internal or not (fail closed).
+    const withBlock = checkOfferingPrivacy({ handshake_type: 'internal', privacy: validBlock })
+    expect(withBlock.ok).toBe(false)
+    expect(!withBlock.ok && withBlock.reason).toMatch(/internal connection carries no privacy block/)
     expect(checkOfferingPrivacy({ tierSignals: { plan: 'free' }, handshake_type: 'internal', privacy: { purpose: 'x' } }).ok).toBe(false)
   })
 
   test('preview: an internal offer shows no block and hashes none; an external one does', () => {
+    // An internal core with a block is refused at staging; the preview stays defensive anyway.
     const coreInternal = { handshake_type: 'internal', tierSignals: { plan: 'publisher' }, privacy: validBlock }
     const coreExternal = { tierSignals: { plan: 'publisher' }, privacy: validBlock }
     const pInt = buildConnectOfferPreview(offerRow('internal_device', coreInternal))

@@ -101,9 +101,25 @@ export function connectOfferIsInternal(payload: ConnectOfferPreviewPayload | nul
   return str(obj(payload.preview.bound_definition).profile_id) === 'internal_device'
 }
 
-/** Read-only privacy information of an offer, as both accept dialogs show it. */
+/** G3: shown in both accept dialogs and the send overview. */
+export const CONNECTION_NO_EXPIRY_NOTE = 'This connection does not expire. It stays active until one side revokes it.'
+
+/** G3: why a signed row cannot be edited by the receiver (J). */
+export const SIGNED_BY_SENDER_NOTE = 'Signed by the sender. To change this, the sender must send a new request.'
+
+/** The offer declares itself a public offering (signed core offering_kind, hashed into the preview). */
+export function connectOfferIsPublicOffering(payload: ConnectOfferPreviewPayload | null | undefined): boolean {
+  if (!payload) return false
+  return str(payload.preview.offering_kind) === 'public_offering'
+}
+
+/** Read-only privacy information of one side, as the dialogs and the handshake detail show it. */
 export interface ConnectOfferPrivacyInfo {
+  /** "Privacy information from the sender" (public offering) or "... from <party>". */
+  title: string
   rows: ConnectOfferPreviewRow[]
+  /** G3: "Data storage: ..." line. */
+  storage_line: string
   /** Plain text; render as text with line breaks kept, never as markup or links. */
   notice_text: string
 }
@@ -114,24 +130,35 @@ function listValueLabel(v: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s
 }
 
+/** G2/G3: the storage value of a block (a block without storage_period_basis reads as fixed_days). */
+export function privacyStorageValue(block: Record<string, unknown>): string {
+  if (block.storage_period_basis === 'connection_lifetime') {
+    return 'for as long as this connection exists; deleted after it is revoked.'
+  }
+  const days = typeof block.storage_period_days === 'number' ? block.storage_period_days : null
+  return days === null ? '' : `${days} ${days === 1 ? 'day' : 'days'}.`
+}
+
+/** G3: "Data storage: for as long as ..." or "Data storage: N days." */
+export function privacyStorageLine(block: Record<string, unknown>): string {
+  const v = privacyStorageValue(block)
+  return v ? `Data storage: ${v}` : ''
+}
+
 /**
- * The sender's privacy block from the hashed preview (`preview.privacy`), or null when the offer
- * carries none. Main validated the block from the signed core before hashing the preview; this
- * only formats it. Nothing here is fetched, resolved or made clickable.
+ * Format one side's signed block for display (any surface). Null when there is none. The
+ * block was validated in main from a signed core; this only formats it. Nothing here is
+ * fetched, resolved or made clickable.
  */
-export function connectOfferPrivacyInfo(payload: ConnectOfferPreviewPayload): ConnectOfferPrivacyInfo | null {
-  // Internal connection: no privacy section (the dialogs show INTERNAL_CONNECTION_NOTE instead).
-  if (connectOfferIsInternal(payload)) return null
-  const raw = payload.preview.privacy
+export function privacyBlockDisplay(raw: unknown, title: string): ConnectOfferPrivacyInfo | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const b = raw as Record<string, unknown>
-  const days = typeof b.storage_period_days === 'number' ? b.storage_period_days : null
   const rows: ConnectOfferPreviewRow[] = [
     { label: 'Controller', value: str(b.controller_name) },
     { label: 'Privacy contact', value: str(b.privacy_contact) },
     { label: 'Purpose', value: listValueLabel(str(b.purpose)) },
     { label: 'Legal basis', value: listValueLabel(str(b.legal_basis)) },
-    { label: 'Storage period', value: days === null ? '' : `${days} ${days === 1 ? 'day' : 'days'}` },
+    { label: 'Data storage', value: privacyStorageValue(b) },
     { label: 'Storage place', value: listValueLabel(str(b.storage_place)) },
     { label: 'Objection contact', value: str(b.objection_contact) },
     { label: 'Notice version', value: str(b.notice_version) },
@@ -139,7 +166,25 @@ export function connectOfferPrivacyInfo(payload: ConnectOfferPreviewPayload): Co
     { label: 'Terms version', value: str(b.terms_version) },
     { label: 'Terms SHA-256', value: str(b.terms_hash) },
   ]
-  return { rows, notice_text: typeof b.notice_text === 'string' ? b.notice_text : '' }
+  return { title, rows, storage_line: privacyStorageLine(b), notice_text: typeof b.notice_text === 'string' ? b.notice_text : '' }
+}
+
+/** Section title for a side's block (H3). */
+export function privacySectionTitle(publicOffering: boolean, party: string): string {
+  if (publicOffering) return 'Privacy information from the sender'
+  return `Privacy information from ${party.trim() || 'the other side'}`
+}
+
+/**
+ * The initiator's privacy block from the hashed preview (`preview.privacy`), or null when the
+ * offer carries none or is an internal connection (H3). Public offering: "from the sender";
+ * mutual agreement: "from <sender>".
+ */
+export function connectOfferPrivacyInfo(payload: ConnectOfferPreviewPayload): ConnectOfferPrivacyInfo | null {
+  // Internal connection: no privacy section (the dialogs show INTERNAL_CONNECTION_NOTE instead).
+  if (connectOfferIsInternal(payload)) return null
+  const sender = str(obj(payload.preview.bound_definition).sender_email)
+  return privacyBlockDisplay(payload.preview.privacy, privacySectionTitle(connectOfferIsPublicOffering(payload), sender))
 }
 
 /** Human copy for the consent refusals the accept can return for a staged offer. */

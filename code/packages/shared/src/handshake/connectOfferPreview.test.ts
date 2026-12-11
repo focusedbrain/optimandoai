@@ -133,7 +133,7 @@ describe('connectOfferPrivacyInfo', () => {
       { label: 'Privacy contact', value: 'privacy@example.invalid' },
       { label: 'Purpose', value: 'Contract performance' },
       { label: 'Legal basis', value: 'Legal obligation' },
-      { label: 'Storage period', value: '1 day' },
+      { label: 'Data storage', value: '1 day.' },
       { label: 'Storage place', value: 'Own relay' },
       { label: 'Objection contact', value: 'objection@example.invalid' },
       { label: 'Notice version', value: 'n-1' },
@@ -141,6 +141,30 @@ describe('connectOfferPrivacyInfo', () => {
       { label: 'Terms version', value: 't-1' },
       { label: 'Terms SHA-256', value: 'b2'.repeat(32) },
     ])
+  })
+
+  it('G3: storage by basis — a block without the basis reads as fixed days; connection_lifetime has no days', () => {
+    const fixed = connectOfferPrivacyInfo({ preview: preview({ privacy }), preview_hash: HASH })!
+    expect(fixed.storage_line).toBe('Data storage: 1 day.')
+    const { storage_period_days: _d, ...noDays } = privacy
+    const life = connectOfferPrivacyInfo({
+      preview: preview({ privacy: { ...noDays, storage_period_basis: 'connection_lifetime' } }),
+      preview_hash: HASH,
+    })!
+    expect(life.storage_line).toBe('Data storage: for as long as this connection exists; deleted after it is revoked.')
+    expect(life.rows.find((r) => r.label === 'Data storage')?.value).toBe('for as long as this connection exists; deleted after it is revoked.')
+    const ninety = connectOfferPrivacyInfo({
+      preview: preview({ privacy: { ...privacy, storage_period_basis: 'fixed_days', storage_period_days: 90 } }),
+      preview_hash: HASH,
+    })!
+    expect(ninety.storage_line).toBe('Data storage: 90 days.')
+  })
+
+  it('H3: title by kind — public offering "from the sender", mutual "from <sender>"', () => {
+    const mutual = connectOfferPrivacyInfo({ preview: preview({ privacy }), preview_hash: HASH })!
+    expect(mutual.title).toMatch(/^Privacy information from (?!the sender$)/)
+    const pub = connectOfferPrivacyInfo({ preview: preview({ privacy, offering_kind: 'public_offering' }), preview_hash: HASH })!
+    expect(pub.title).toBe('Privacy information from the sender')
   })
 
   it('is null for an offer without the block', () => {

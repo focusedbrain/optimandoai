@@ -53,8 +53,18 @@ import { indexCapsuleBlocks } from './capsuleBlockIndexer'
 import { buildSuccessAuditEntry, buildDenialAuditEntry, type WireFormatMarker } from './auditLog'
 import { admitInboundDelivery } from './ingressAdmission'
 import { verifyInboundV4, type InboundV4Result } from './inboundV4'
+import { recordHandshakeStepIssue } from './handshakeStepIssues'
+
+/** User-facing text for an accept refused because of its privacy block (H2). */
+export function acceptPrivacyRefusalMessage(detail: string): string {
+  return (
+    `The other side's acceptance was refused: its privacy information is not valid (${detail}). ` +
+    'The handshake is not active. Ask the other side to correct their privacy information, then revoke this request and send a new one.'
+  )
+}
 import { pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
-import { recordHandshakePrivacy } from './privacyRecord'
+import { recordHandshakePrivacy, recordHandshakePrivacyBlocks } from './privacyRecord'
+import { offeringKindOf } from './privacyBlock'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
 import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
@@ -261,6 +271,10 @@ export function processHandshakeCapsule(
     const r = verifyInboundV4(db, input, capsuleObj, handshakeRecord)
     if (!r.ok) {
       console.error('[HANDSHAKE] v4 capsule refused:', { handshake_id: input.handshake_id, capsuleType: input.capsuleType, step: r.step, detail: r.detail })
+      if (r.step === 'v4_accept_privacy_block') {
+        // H2: never silent — the initiator's row and detail name the cause and the next step.
+        recordHandshakeStepIssue(input.handshake_id, 'accept_privacy', acceptPrivacyRefusalMessage(r.detail))
+      }
       try {
         insertAuditLogEntry(db, buildDenialAuditEntry(input, r.reason, r.step, 0, 'core_v4'))
       } catch { /* audit must not mask */ }
@@ -459,6 +473,10 @@ export function processHandshakeCapsule(
         setHandshakeV4Local(db, record.handshake_id, { initiate_core_hash: v4.coreHash })
         // Privacy values of the verified initiate this side consented to (signed core only).
         recordHandshakePrivacy(db, record.handshake_id, capsuleObj?.wire_v4?.core?.privacy)
+        recordHandshakePrivacyBlocks(db, record.handshake_id, {
+          offering_kind: offeringKindOf(capsuleObj?.wire_v4?.core),
+          initiator_block: capsuleObj?.wire_v4?.core?.privacy,
+        })
       }
       if (formationMeta) {
         const profileRes = resolveProfile(formationMeta.profile_id, formationMeta.profile_version)
@@ -473,6 +491,11 @@ export function processHandshakeCapsule(
         record = { ...record, last_capsule_hash_received: handshakeRecord!.last_capsule_hash_received }
       }
       updateHandshakeRecord(db, record)
+      // H2: the acceptor's block, verified in verifyInboundV4 (signed accept core only). Kept on
+      // both rows: the initiator's (received accept) and the acceptor's (its own accept).
+      if (v4) {
+        recordHandshakePrivacyBlocks(db, record.handshake_id, { acceptor_block: capsuleObj?.wire_v4?.core?.privacy })
+      }
       if (v4 && !v4.own) {
         const pin = v4.peerKeys ? pinPeerKeys(db, input.handshake_id, v4.peerKeys) : 'conflict'
         if (pin !== 'pinned' && pin !== 'same') throw new Error(`V4_PIN_FAILED: accept key sets (${pin})`)

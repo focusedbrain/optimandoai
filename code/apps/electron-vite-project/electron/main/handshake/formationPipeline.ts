@@ -60,7 +60,8 @@ import { wireDeclaresSamePrincipal } from './samePrincipalWire'
 import type { AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
 import { verifyWireV4 } from './coreV4'
 import { checkOfferingPrivacy } from './privacyBlock'
-import { recordHandshakePrivacy } from './privacyRecord'
+import { recordHandshakePrivacy, recordHandshakePrivacyBlocks } from './privacyRecord'
+import { offeringKindOf } from './privacyBlock'
 import {
   createDefaultGovernance,
   createMessageGovernance,
@@ -589,6 +590,10 @@ export function formInitiatorRelationship(
     insertHandshakeRecord(db, record, prep.formation)
     // Privacy values of the own signed initiate (the view comes from the signed core).
     recordHandshakePrivacy(db, capsule.handshake_id, (capsule as unknown as Record<string, unknown>).privacy)
+    recordHandshakePrivacyBlocks(db, capsule.handshake_id, {
+      offering_kind: offeringKindOf(capsule as unknown as Record<string, unknown>),
+      initiator_block: (capsule as unknown as Record<string, unknown>).privacy,
+    })
     insertSeenCapsuleHash(db, capsule.handshake_id, capsule.capsule_hash)
     if (policySelections && ((policySelections as { ai_processing_mode?: AiProcessingMode }).ai_processing_mode !== undefined
       || (policySelections as { cloud_ai?: boolean }).cloud_ai !== undefined

@@ -170,10 +170,16 @@ describe('privacy block validation', () => {
     expect(validatePrivacyBlock(block({ notice_version: 'v 1' })).ok).toBe(false)
   })
 
-  test('plan rule: publisher requires the block; other plans: optional, validated if present', () => {
-    expect(checkOfferingPrivacy({ tierSignals: { plan: 'publisher' } }).ok).toBe(false)
+  test('H1 kind rule: a public offering requires the block; a mutual agreement does not, whatever the plan', () => {
+    expect(checkOfferingPrivacy({ tierSignals: { plan: 'publisher' }, offering_kind: 'public_offering' }).ok).toBe(false)
+    expect(checkOfferingPrivacy({ tierSignals: { plan: 'free' }, offering_kind: 'public_offering' }).ok).toBe(false)
+    expect(checkOfferingPrivacy({ offering_kind: 'public_offering', privacy: block() }).ok).toBe(true)
+    // The plan no longer decides: a publisher-plan mutual agreement needs no block.
+    expect(checkOfferingPrivacy({ tierSignals: { plan: 'publisher' } })).toEqual({ ok: true, block: null })
     expect(checkOfferingPrivacy({ tierSignals: { plan: 'publisher' }, privacy: block() }).ok).toBe(true)
     expect(checkOfferingPrivacy({ tierSignals: { plan: 'free' } })).toEqual({ ok: true, block: null })
+    // Unknown offering_kind values are refused (fail closed).
+    expect(checkOfferingPrivacy({ offering_kind: 'public', privacy: block() }).ok).toBe(false)
     expect(checkOfferingPrivacy({ tierSignals: { plan: 'pro' }, privacy: block({ purpose: 'x' }) }).ok).toBe(false)
     expect(checkOfferingPrivacy({ tierSignals: { plan: 'free' }, privacy: 'text' }).ok).toBe(false)
   })
@@ -204,12 +210,16 @@ describe('privacy offering configuration', () => {
 describe('creation', () => {
   const opts = { receiverUserId: 'rcv-001', receiverEmail: 'rcv@receiver.example' }
 
-  test('publisher without the block, or with an incomplete block, is refused', () => {
-    expect(() => buildInitiateCapsule(publisher(), opts)).toThrow(PrivacyBlockError)
+  test('a public offering without the block, or with an incomplete block, is refused; a publisher-plan mutual one is not', () => {
+    const pub = { ...opts, offering_kind: 'public_offering' as const }
+    expect(() => buildInitiateCapsule(publisher(), pub)).toThrow(PrivacyBlockError)
     const partial = block() as unknown as Record<string, unknown>
     delete partial.terms_hash
-    expect(() => buildInitiateCapsule(publisher(), { ...opts, privacy: partial as any })).toThrow(/terms_hash/)
-    expect(() => buildInitiateCapsule(publisher(), { ...opts, privacy: block({ legal_basis: 'other' }) })).toThrow(PrivacyBlockError)
+    expect(() => buildInitiateCapsule(publisher(), { ...pub, privacy: partial as any })).toThrow(/terms_hash/)
+    expect(() => buildInitiateCapsule(publisher(), { ...pub, privacy: block({ legal_basis: 'other' }) })).toThrow(PrivacyBlockError)
+    expect((buildInitiateCapsule(publisher(), { ...pub, privacy: block() }) as any).offering_kind).toBe('public_offering')
+    // Mutual (no offering_kind): no block needed, even on the publisher plan.
+    expect((buildInitiateCapsule(publisher(), opts) as any).privacy).toBeUndefined()
   })
 
   test('other plans: optional, but validated when present', () => {
@@ -260,9 +270,10 @@ describe('offering with the privacy block, end to end', () => {
     vi.restoreAllMocks()
   })
 
+  /** A mutual agreement whose initiator turned on "Attach privacy information". */
   async function createAsPublisher(): Promise<{ handshakeId: string; json: string }> {
     setSSOSessionProvider(() => publisher())
-    const r = await handleHandshakeRPC('handshake.buildForDownload', { receiverUserId: 'rcv-001', receiverEmail: 'rcv@receiver.example' }, senderDb)
+    const r = await handleHandshakeRPC('handshake.buildForDownload', { receiverUserId: 'rcv-001', receiverEmail: 'rcv@receiver.example', attach_privacy: true }, senderDb)
     expect(r.success).toBe(true)
     return { handshakeId: r.handshake_id, json: r.capsule_json }
   }
@@ -302,7 +313,7 @@ describe('offering with the privacy block, end to end', () => {
         { label: 'Controller', value: 'Example Controller Ltd' },
         { label: 'Purpose', value: 'Document exchange' },
         { label: 'Legal basis', value: 'Contract' },
-        { label: 'Storage period', value: '30 days' },
+        { label: 'Data storage', value: '30 days.' },
         { label: 'Terms version', value: 't-2.1' },
       ]),
     )
@@ -350,14 +361,16 @@ describe('offering with the privacy block, end to end', () => {
     expect(getHandshakePrivacyRecord(senderDb, r.handshake_id)).toBeNull()
   })
 
-  test('creation refused when the configured block is invalid for a publisher', async () => {
-    writeFileSync(process.env[PRIVACY_OFFERING_FILE_ENV]!, JSON.stringify({ purpose: 'marketing' }))
+  test('creation refused when the attached block would be invalid; nothing is built', async () => {
+    const cfg = JSON.parse(readFileSync(process.env[PRIVACY_OFFERING_FILE_ENV]!, 'utf8'))
+    writeFileSync(process.env[PRIVACY_OFFERING_FILE_ENV]!, JSON.stringify({ ...cfg, purpose: 'marketing' }))
     setSSOSessionProvider(() => publisher())
-    const r = await handleHandshakeRPC('handshake.buildForDownload', { receiverUserId: 'rcv-001', receiverEmail: 'rcv@receiver.example' }, senderDb)
+    const r = await handleHandshakeRPC('handshake.buildForDownload', { receiverUserId: 'rcv-001', receiverEmail: 'rcv@receiver.example', attach_privacy: true }, senderDb)
     expect(r.success).toBe(false)
-    expect(r.code).toBe('PRIVACY_BLOCK_INVALID')
-    expect(r.capsule_json).toBeNull()
-    expect(getHandshakeRecord(senderDb, r.handshake_id)).toBeNull()
+    expect(r.code).toBe('PRIVACY_SETTINGS_INVALID')
+    expect(r.open_privacy_editor).toBe(true)
+    expect(r.capsule_json).toBeUndefined()
+    expect(senderDb.prepare('SELECT COUNT(*) AS n FROM handshakes').get().n).toBe(0)
   })
 
   test('no field of the block is ever used to open a network connection', async () => {
@@ -431,9 +444,15 @@ describe('verification', () => {
     return { ...buildInitiateCapsule(freeSender(), { receiverUserId: 'rcv-001', receiverEmail: 'rcv@receiver.example' }) }
   }
 
+  /** A public offering (offering_kind) from a publisher-plan sender. */
   function publisherFlat(privacy: unknown): Record<string, unknown> {
     const flat = freeFlat()
-    return { ...flat, tierSignals: { ...(flat.tierSignals as object), plan: 'publisher' }, ...(privacy === undefined ? {} : { privacy }) }
+    return {
+      ...flat,
+      tierSignals: { ...(flat.tierSignals as object), plan: 'publisher' },
+      offering_kind: 'public_offering',
+      ...(privacy === undefined ? {} : { privacy }),
+    }
   }
 
   test('a valid signed block verifies and stages, on both receive paths', async () => {
@@ -442,7 +461,12 @@ describe('verification', () => {
     expect(stageDirect(signedFlat(publisherFlat(block())).json).listable).toBe(true)
   })
 
-  test('required block missing (publisher): refused on both receive paths', async () => {
+  test('H1 receive: a publisher-plan MUTUAL agreement without a block stages', async () => {
+    const { offering_kind: _k, ...mutual } = publisherFlat(undefined)
+    expect((await ingest(db, signedFlat(mutual).json))?.handshake_result?.staged).toBe(true)
+  })
+
+  test('required block missing (public offering): refused on both receive paths', async () => {
     const s = signedFlat(publisherFlat(undefined))
     const r = await ingest(db, s.json)
     expect(r?.handshake_result?.staged).not.toBe(true)

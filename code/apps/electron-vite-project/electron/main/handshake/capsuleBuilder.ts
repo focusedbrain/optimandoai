@@ -38,7 +38,13 @@ import { deriveRelationshipId } from './relationshipId'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { INTERNAL_ENDPOINT_ERROR_CODES } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
 import type { SealedServiceRpcEnvelope } from '../serviceRpc/sealedServiceRpc'
-import { checkOfferingPrivacy, type PrivacyBlock } from './privacyBlock'
+import {
+  checkAcceptPrivacy,
+  checkOfferingPrivacy,
+  OFFERING_KIND_PUBLIC,
+  type HandshakeKindForPrivacy,
+  type PrivacyBlock,
+} from './privacyBlock'
 
 // ── Wire format types ──
 
@@ -246,10 +252,17 @@ export interface HandshakeCapsuleWire {
    */
   readonly receiver_pairing_code?: string;
   /**
-   * Initiate only: privacy and terms information of the offering (privacyBlock.ts). Part of the
-   * signed core; required when tierSignals.plan is "publisher", validated whenever present.
+   * Privacy information of the signing side (privacyBlock.ts). Part of the signed core. Initiate:
+   * required for a public offering, optional for a mutual agreement, never for internal. Accept
+   * (H2): optional for a mutual agreement only. Validated whenever present.
    */
   readonly privacy?: PrivacyBlock;
+  /**
+   * Initiate only (H1): 'public_offering' marks a publisher's public offering, which requires
+   * the privacy block. Absent for every other handshake. Self-declared: see the binding note
+   * in privacyBlock.ts.
+   */
+  readonly offering_kind?: typeof OFFERING_KIND_PUBLIC;
 }
 
 // ── Options types ──
@@ -296,10 +309,13 @@ export interface InitiateOptions {
    */
   internalReceiverDeviceId?: string;
   /**
-   * Privacy block of the offering (built by config/privacyOffering.ts). Required when the
-   * sender's plan is "publisher"; validated whenever present. Creation is refused otherwise.
+   * Privacy block of the offering (built by config/privacyOffering.ts). Required for a public
+   * offering, optional for a mutual agreement, refused for internal (H1); validated whenever
+   * present. Creation is refused otherwise.
    */
   privacy?: PrivacyBlock | null;
+  /** H1: set only by a publisher's public-offering path (none exists in the app yet). */
+  offering_kind?: typeof OFFERING_KIND_PUBLIC;
 }
 
 /** Creation refused: the offering's privacy block is missing or invalid for the sender's plan. */
@@ -354,6 +370,14 @@ export interface AcceptOptions {
   /** Internal accept: wire receiver_* (initiator peer). Required with isInternalHandshake. */
   receiverDeviceRole?: 'host' | 'sandbox';
   receiverComputerName?: string;
+  /**
+   * H2: the acceptor's own privacy information (mutual agreements only; "Attach privacy
+   * information" in the accept dialog). Validated here, before the accept is built, so an
+   * invalid block cannot leave the device.
+   */
+  privacy?: PrivacyBlock | null;
+  /** H2: kind of the initiate this accept answers; defaults from isInternalHandshake. */
+  initiateKind?: HandshakeKindForPrivacy;
 }
 
 /**
@@ -537,6 +561,7 @@ function buildInitiateCapsuleCore(
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
     ...internalWire,
     ...(opts.privacy ? { privacy: opts.privacy } : {}),
+    ...(opts.offering_kind ? { offering_kind: opts.offering_kind } : {}),
   }
   const privacyCheck = checkOfferingPrivacy(capsule as unknown as Record<string, unknown>)
   if (!privacyCheck.ok) throw new PrivacyBlockError(privacyCheck.reason, privacyCheck.field)
@@ -642,7 +667,12 @@ export function buildAcceptCapsule(
     ...(opts.p2p_endpoint ? { p2p_endpoint: opts.p2p_endpoint } : {}),
     ...(opts.p2p_auth_token ? { p2p_auth_token: opts.p2p_auth_token } : {}),
     ...internalCoord,
+    ...(opts.privacy ? { privacy: opts.privacy } : {}),
   }
+  // H2: the acceptor's own block is checked before the accept exists (fail closed).
+  const initiateKind: HandshakeKindForPrivacy = opts.initiateKind ?? (opts.isInternalHandshake ? 'internal' : 'mutual')
+  const acceptPrivacy = checkAcceptPrivacy(capsule as unknown as Record<string, unknown>, initiateKind)
+  if (!acceptPrivacy.ok) throw new PrivacyBlockError(acceptPrivacy.reason, acceptPrivacy.field)
   return { capsule }
 }
 

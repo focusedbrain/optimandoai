@@ -1,11 +1,11 @@
 {
   "_status": "[DRAFT] Placeholder values for review only. Not legal wording. Every text below must be replaced by the operator before production use. Override per installation with privacy-offering.json in the app data folder.",
-  "attach_for_all_plans": false,
   "controller_name": "[DRAFT] Name of the controller (not configured)",
   "privacy_contact": "[DRAFT] Privacy contact (not configured)",
   "objection_contact": "[DRAFT] Contact for objections (not configured)",
   "purpose": "business_communication",
   "legal_basis": "legitimate_interest",
+  "storage_period_basis": "connection_lifetime",
   "storage_period_days": 90,
   "notice_version": "draft-0",
   "notice_text": "[DRAFT] Privacy notice placeholder. The sender has not configured a privacy notice yet. This text is not legal wording and will be replaced before production use.",

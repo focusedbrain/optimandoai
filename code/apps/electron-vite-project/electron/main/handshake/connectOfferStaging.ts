@@ -36,7 +36,7 @@ import {
   type WrCodeClass,
 } from '@repo/ingestion-core'
 import { INPUT_LIMITS } from './types'
-import { validatePrivacyBlock, isInternalOffering, type PrivacyBlock } from './privacyBlock'
+import { validatePrivacyBlock, isInternalOffering, offeringKindOf, OFFERING_KIND_PUBLIC, type PrivacyBlock } from './privacyBlock'
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 
@@ -526,6 +526,12 @@ export function buildConnectOfferPreview(offer: ConnectOfferRow): ConnectOfferPr
   // only when the core carries a block, so preview hashes of offers without one are unchanged.
   const privacy = previewPrivacyBlock(capsule)
   if (privacy) preview.privacy = privacy as unknown as Record<string, CanonicalJsonValue>
+  // H1/H3: a public offering is shown as one ("Privacy information from the sender"), so the
+  // kind is hashed with it. Added only when declared: other previews keep their hashes.
+  const core = capsule?.wire_v4?.core
+  if (core && typeof core === 'object' && offeringKindOf(core) === 'public_offering') {
+    preview.offering_kind = OFFERING_KIND_PUBLIC
+  }
   const previewHash = sha256Hex(PREVIEW_DOMAIN, canonicalJsonString(preview))
   const boundDefinitionHash = sha256Hex(BOUND_DEF_DOMAIN, canonicalJsonString(boundDefinition))
   return {

@@ -15,7 +15,8 @@
 import { checkAndRecordNonce, WR_CORE_NONCE_SCOPE } from './nonceStore'
 import { canonicalRebuild } from './canonicalRebuild'
 import { verifyWireV4, type PeerKeysV4 } from './coreV4'
-import { checkOfferingPrivacy } from './privacyBlock'
+import { checkAcceptPrivacy, checkOfferingPrivacy, type HandshakeKindForPrivacy } from './privacyBlock'
+import { getHandshakePrivacyBlocks } from './privacyRecord'
 import { getHandshakePins, type HandshakePins } from './peerKeyPins'
 import { ReasonCode, type HandshakeRecord, type VerifiedCapsuleInput } from './types'
 import type { KemPublicKeysJson, SignerPublicKeysJson } from '@repo/wr-crypto'
@@ -71,6 +72,16 @@ function viewMatchesWire(capsuleObj: Record<string, unknown>, wire: unknown): st
   return null
 }
 
+/** Kind of the initiate a row was formed from: recorded at formation; same_principal as fallback. */
+function initiateKindForRow(db: any, handshakeId: string, record: HandshakeRecord | null): HandshakeKindForPrivacy {
+  if (record?.same_principal === true) return 'internal'
+  try {
+    const kind = getHandshakePrivacyBlocks(db, handshakeId).offering_kind
+    if (kind) return kind
+  } catch { /* rows without the columns: mutual */ }
+  return 'mutual'
+}
+
 export function verifyInboundV4(
   db: any,
   input: VerifiedCapsuleInput,
@@ -107,6 +118,9 @@ export function verifyInboundV4(
     if (!own && pins?.peer_sig_kid && v.peerKeys && pins.peer_sig_kid !== v.peerKeys.sig_kid) {
       return fail(ReasonCode.SIGNATURE_INVALID, 'v4_pin_conflict', 'peer key set differs from the pinned one')
     }
+    // H2: the acceptor's optional block, by the kind of the initiate this row was formed from.
+    const privacy = checkAcceptPrivacy(v.core as unknown as Record<string, unknown>, initiateKindForRow(db, input.handshake_id, record))
+    if (!privacy.ok) return fail(ReasonCode.PRIVACY_BLOCK_INVALID, 'v4_accept_privacy_block', privacy.reason)
   }
 
   const nonce = checkAndRecordNonce(db, WR_CORE_NONCE_SCOPE, input.nonce, v.coreHash)

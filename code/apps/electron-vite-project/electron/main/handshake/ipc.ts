@@ -38,8 +38,30 @@ import {
   PrivacyBlockError,
   type InitiateBuildResult,
 } from './capsuleBuilder'
-import { privacyBlockForOffering } from '../config/privacyOffering'
-import { PRIVACY_REQUIRED_PLANS } from './privacyBlock'
+import { privacyBlockForHandshake } from '../config/privacyOffering'
+import { offeringKindOf, type HandshakeKindForPrivacy, type PrivacyBlock } from './privacyBlock'
+import { getHandshakePrivacyBlocks } from './privacyRecord'
+
+/**
+ * H2: kind of the initiate an accept answers — from the formed row (recorded kind, or
+ * same_principal), else from the staged offer's verified core. Unknown reads as mutual.
+ */
+function initiateKindForAccept(db: any, handshakeId: string): HandshakeKindForPrivacy {
+  try {
+    const rec = getHandshakeRecord(db, handshakeId)
+    if (rec) {
+      if (rec.same_principal === true) return 'internal'
+      return getHandshakePrivacyBlocks(db, handshakeId).offering_kind ?? 'mutual'
+    }
+    const offer = pendingOfferForHandshake(handshakeId)
+    if (offer) {
+      if (offer.profile_id === 'internal_device') return 'internal'
+      const cap = JSON.parse(offer.capsule_json) as Record<string, any>
+      return offeringKindOf((cap?.wire_v4?.core ?? cap) as Record<string, unknown>)
+    }
+  } catch { /* unreadable: mutual (no block is attached unless the switch is on) */ }
+  return 'mutual'
+}
 import { submitCapsuleViaRpc, deserializeCapsuleToRawInput } from './capsuleTransport'
 import {
   formInitiatorRelationship,
@@ -745,7 +767,7 @@ export async function handleHandshakeRPC(
       const gated = assertRecordVisibleToCurrentSession(raw)
       return {
         type: 'handshake-status',
-        record: gated.ok ? toHandshakeView(gated.record) : null,
+        record: gated.ok ? toHandshakeView(gated.record, { db }) : null,
         reason: gated.ok ? ReasonCode.OK : ReasonCode.HANDSHAKE_NOT_FOUND,
       }
     }
@@ -756,7 +778,7 @@ export async function handleHandshakeRPC(
       const raw = getHandshakeRecord(db, handshake_id)
       const gated = assertRecordVisibleToCurrentSession(raw)
       if (!gated.ok) return { error: 'Handshake not found', reason: ReasonCode.HANDSHAKE_NOT_FOUND }
-      return { record: toHandshakeView(gated.record) }
+      return { record: toHandshakeView(gated.record, { db }) }
     }
 
     case 'handshake.getPendingP2PBeapMessages': {
@@ -1060,7 +1082,7 @@ export async function handleHandshakeRPC(
         }
       }
 
-      return { type: 'handshake-list', records: toHandshakeViews([...records, ...offerRecords]) }
+      return { type: 'handshake-list', records: toHandshakeViews([...records, ...offerRecords], { db }) }
     }
 
     case 'handshake.delete': {
@@ -1148,6 +1170,7 @@ export async function handleHandshakeRPC(
         counterparty_device_role: initCounterpartyDeviceRole,
         counterparty_computer_name: initCounterpartyComputerNameRaw,
         counterparty_pairing_code: initCounterpartyPairingCode,
+        attach_privacy: initAttachPrivacy,
       } = params as {
         receiverUserId: string
         receiverEmail: string
@@ -1178,6 +1201,11 @@ export async function handleHandshakeRPC(
          * Ignored when `counterparty_device_id` is already provided (legacy callers).
          */
         counterparty_pairing_code?: string
+        /**
+         * H1: "Attach privacy information" switch of the send form (mutual agreements only; off by
+         * default). Ignored for internal connections, which never carry a block.
+         */
+        attach_privacy?: boolean
       }
 
       // Q9: the admission situation is a profile-registry parameter.
@@ -1234,6 +1262,24 @@ export async function handleHandshakeRPC(
         }
       }
       const p2pConfig = getP2PConfig(db)
+      // H1: the privacy block by kind (never by plan), decided before anything is built. A
+      // mutual agreement attaches one only with the switch on; draft settings refuse it here.
+      const initPrivacyDecision = privacyBlockForHandshake(
+        initSamePrincipal ? 'internal' : 'mutual',
+        initAttachPrivacy === true,
+        p2pConfig,
+      )
+      if (!initPrivacyDecision.ok) {
+        return {
+          type: 'handshake-initiate-result',
+          success: false,
+          error: initPrivacyDecision.error,
+          code: initPrivacyDecision.code,
+          open_privacy_editor: true,
+          email_sent: false,
+          local_result: { success: false, error: initPrivacyDecision.code },
+        }
+      }
       const localEndpoint = p2pConfig.local_p2p_endpoint ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const p2pEndpoint = p2pEndpointParam ?? getEffectiveRelayEndpoint(p2pConfig, localEndpoint) ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const p2pAuthToken = p2pEndpoint ? randomUUID() : null
@@ -1268,13 +1314,11 @@ export async function handleHandshakeRPC(
         }
       }
 
-      // Privacy block of the offering: required for the publisher plan, refused at creation when
-      // missing or invalid (PrivacyBlockError from the builder).
+      // Privacy block (decided above by kind); the builder re-checks the rule and refuses an
+      // invalid block (PrivacyBlockError).
       let initBuilt: InitiateBuildResult
       try {
-        const initPrivacy = privacyBlockForOffering(session.plan, p2pConfig, PRIVACY_REQUIRED_PLANS, undefined, {
-          internal: initSamePrincipal,
-        })
+        const initPrivacy = initPrivacyDecision.block
         initBuilt = buildInitiateCapsuleWithContent(session, {
           receiverUserId,
           receiverEmail,
@@ -1514,6 +1558,7 @@ export async function handleHandshakeRPC(
         counterparty_device_role: dlCounterpartyDeviceRole,
         counterparty_computer_name: dlCounterpartyComputerNameRaw,
         counterparty_pairing_code: dlCounterpartyPairingCode,
+        attach_privacy: dlAttachPrivacy,
       } = params as {
         receiverUserId: string
         receiverEmail: string
@@ -1533,6 +1578,8 @@ export async function handleHandshakeRPC(
         counterparty_computer_name?: string
         /** See `handshake.initiate` — pairing-code shorthand for internal handshakes. */
         counterparty_pairing_code?: string
+        /** See `handshake.initiate`. */
+        attach_privacy?: boolean
       }
 
       const dlProfileRes = resolveProfile(dlProfileIdParam ?? 'private_personal', 1)
@@ -1584,15 +1631,26 @@ export async function handleHandshakeRPC(
         }
       }
       const dlP2PConfig = getP2PConfig(db)
+      const dlPrivacyDecision = privacyBlockForHandshake(
+        dlSamePrincipal ? 'internal' : 'mutual',
+        dlAttachPrivacy === true,
+        dlP2PConfig,
+      )
+      if (!dlPrivacyDecision.ok) {
+        return {
+          success: false,
+          error: dlPrivacyDecision.error,
+          code: dlPrivacyDecision.code,
+          open_privacy_editor: true,
+        }
+      }
       const dlLocalEndpoint = dlP2PConfig.local_p2p_endpoint ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const dlP2PEndpoint = dlP2PEndpointParam ?? getEffectiveRelayEndpoint(dlP2PConfig, dlLocalEndpoint) ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const dlP2PAuthToken = dlP2PEndpoint ? randomUUID() : null
 
       let dlBuilt: InitiateBuildResult
       try {
-        const dlPrivacy = privacyBlockForOffering(session.plan, dlP2PConfig, PRIVACY_REQUIRED_PLANS, undefined, {
-          internal: dlSamePrincipal,
-        })
+        const dlPrivacy = dlPrivacyDecision.block
         dlBuilt = buildInitiateCapsuleWithContent(session, {
           receiverUserId: dlReceiverUserId,
           receiverEmail: dlReceiverEmail,
@@ -1740,7 +1798,7 @@ export async function handleHandshakeRPC(
     }
 
     case 'handshake.accept': {
-      const { handshake_id, sharing_mode: requested_sharing_mode, fromAccountId, context_blocks: receiverRawBlocks, profile_ids: receiverProfileIds, profile_items: receiverProfileItems, p2p_endpoint: p2pEndpointParam, policy_selections: acceptPolicySelections, device_name: acceptDeviceName, device_role: acceptDeviceRole, expected_preview_hash: acceptExpectedPreviewHash } = params as {
+      const { handshake_id, sharing_mode: requested_sharing_mode, fromAccountId, context_blocks: receiverRawBlocks, profile_ids: receiverProfileIds, profile_items: receiverProfileItems, p2p_endpoint: p2pEndpointParam, policy_selections: acceptPolicySelections, device_name: acceptDeviceName, device_role: acceptDeviceRole, expected_preview_hash: acceptExpectedPreviewHash, attach_privacy: acceptAttachPrivacy } = params as {
         handshake_id: string
         sharing_mode: 'receive-only' | 'reciprocal'
         fromAccountId: string
@@ -1757,6 +1815,11 @@ export async function handleHandshakeRPC(
          * desktop `handshake:accept` requires it; other callers may omit it.
          */
         expected_preview_hash?: string
+        /**
+         * H2: "Attach privacy information" switch of the accept dialog (mutual agreements only;
+         * off by default). Ignored for internal connections and public offerings.
+         */
+        attach_privacy?: boolean
       }
 
       if (!handshake_id || !requested_sharing_mode) {
@@ -1766,6 +1829,18 @@ export async function handleHandshakeRPC(
       let session: SSOSession
       try { session = requireSession() } catch (err: any) {
         return { success: false, error: err.message }
+      }
+
+      // H2: the acceptor's own block, decided BEFORE consent and before anything is built, so a
+      // draft or invalid setting refuses the accept without side effects.
+      const acceptInitiateKind = initiateKindForAccept(db, handshake_id)
+      let acceptPrivacyBlock: PrivacyBlock | null = null
+      if (acceptInitiateKind === 'mutual' && acceptAttachPrivacy === true) {
+        const decision = privacyBlockForHandshake('mutual', true, getP2PConfig(db))
+        if (!decision.ok) {
+          return { success: false, error: decision.error, code: decision.code, open_privacy_editor: true }
+        }
+        acceptPrivacyBlock = decision.block
       }
 
       let record = getHandshakeRecord(db, handshake_id)
@@ -2059,7 +2134,9 @@ export async function handleHandshakeRPC(
       const p2pEndpoint = p2pEndpointParam ?? getEffectiveRelayEndpoint(acceptP2PConfig, acceptLocalEndpoint) ?? (typeof process !== 'undefined' ? (process as any).env?.BEAP_P2P_ENDPOINT : null) ?? null
       const p2pAuthToken = p2pEndpoint ? randomUUID() : null
 
-      const { capsule } = buildAcceptCapsule(session, {
+      let acceptBuilt: ReturnType<typeof buildAcceptCapsule>
+      try {
+        acceptBuilt = buildAcceptCapsule(session, {
         handshake_id,
         initiatorUserId,
         initiatorEmail,
@@ -2078,7 +2155,19 @@ export async function handleHandshakeRPC(
               receiverComputerName: record.initiator_device_name?.trim() ?? undefined,
             }
           : {}),
-      })
+        ...(acceptPrivacyBlock ? { privacy: acceptPrivacyBlock } : {}),
+        initiateKind: record.same_principal === true ? 'internal' : acceptInitiateKind,
+        })
+      } catch (err) {
+        if (!(err instanceof PrivacyBlockError)) throw err
+        return {
+          success: false,
+          error: `Your privacy information is not valid (${err.reason}). Open "Privacy information for your offerings" in Settings to correct it.`,
+          code: err.code,
+          open_privacy_editor: true,
+        }
+      }
+      const { capsule } = acceptBuilt
       console.log('[ACCEPT-1] Accept capsule built for:', handshake_id)
 
       // 4. Store initiator block stubs (content NULL, status pending) + receiver blocks (content + pending_delivery)

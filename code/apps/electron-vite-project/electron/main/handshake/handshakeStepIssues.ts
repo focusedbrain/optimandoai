@@ -13,7 +13,13 @@
  * are persisted by their own owners and shown from there.
  */
 
-export type HandshakeStepName = 'accept_relay_registration' | 'accept_delivery' | 'context_sync' | 'post_accept'
+export type HandshakeStepName =
+  | 'accept_relay_registration'
+  | 'accept_delivery'
+  | 'context_sync'
+  | 'post_accept'
+  /** H2: the initiator refused a received accept because its privacy block is invalid. */
+  | 'accept_privacy'
 
 export interface HandshakeStepIssue {
   step: HandshakeStepName

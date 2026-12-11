@@ -9,6 +9,7 @@
  */
 import type { HandshakeRecord } from './types'
 import { getHandshakeStepIssue, type HandshakeStepIssue } from './handshakeStepIssues'
+import { getHandshakePrivacyBlocks, type HandshakePrivacyBlocks } from './privacyRecord'
 
 /** Members of HandshakeRecord that must never cross the main-process boundary. */
 export const HANDSHAKE_SECRET_FIELDS = [
@@ -25,19 +26,34 @@ type SecretField = (typeof HANDSHAKE_SECRET_FIELDS)[number]
 export type HandshakeView = Omit<HandshakeRecord, SecretField> & { readonly [K in SecretField]?: never } & {
   /** A background step of this handshake failed and nothing else reports it (see handshakeStepIssues). */
   step_issue?: HandshakeStepIssue | null
+  /**
+   * H3: the signed privacy blocks of both sides, read-only, as kept on the row (privacyRecord).
+   * Present only when the caller passed the DB; absent blocks are null.
+   */
+  privacy_blocks?: HandshakePrivacyBlocks
 }
 
-export function toHandshakeView(record: HandshakeRecord): HandshakeView
-export function toHandshakeView(record: HandshakeRecord | null | undefined): HandshakeView | null
-export function toHandshakeView(record: HandshakeRecord | null | undefined): HandshakeView | null {
+export interface HandshakeViewOptions {
+  /** Ledger DB: when given, the view carries privacy_blocks. */
+  db?: unknown
+}
+
+export function toHandshakeView(record: HandshakeRecord, opts?: HandshakeViewOptions): HandshakeView
+export function toHandshakeView(record: HandshakeRecord | null | undefined, opts?: HandshakeViewOptions): HandshakeView | null
+export function toHandshakeView(record: HandshakeRecord | null | undefined, opts?: HandshakeViewOptions): HandshakeView | null {
   if (!record) return null
   const view: Record<string, unknown> = { ...record }
   for (const field of HANDSHAKE_SECRET_FIELDS) delete view[field]
   const issue = getHandshakeStepIssue(record.handshake_id)
   if (issue) view.step_issue = issue
+  if (opts?.db) {
+    try {
+      view.privacy_blocks = getHandshakePrivacyBlocks(opts.db, record.handshake_id)
+    } catch { /* a row the DB does not hold (a staged offer): no blocks */ }
+  }
   return view as unknown as HandshakeView
 }
 
-export function toHandshakeViews(records: ReadonlyArray<HandshakeRecord>): HandshakeView[] {
-  return records.map((r) => toHandshakeView(r))
+export function toHandshakeViews(records: ReadonlyArray<HandshakeRecord>, opts?: HandshakeViewOptions): HandshakeView[] {
+  return records.map((r) => toHandshakeView(r, opts))
 }
