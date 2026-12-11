@@ -152,13 +152,13 @@ describe('pairing-code ↔ relay-device-id gap (real relay)', () => {
   it('resolvePairingCodeViaCoordination resolves a registered code to the peer instance id', async () => {
     const db = makeInitiatorDb(relay.baseUrl())
     const resolved = await resolvePairingCodeViaCoordination(db, ACC_CODE, async () => TOKEN)
-    expect(resolved?.instance_id).toBe(ACC_INSTANCE)
+    expect(resolved.ok && resolved.peer.instance_id).toBe(ACC_INSTANCE)
   })
 
-  it('returns null for an unknown / unregistered pairing code (fail-open)', async () => {
+  it('reports not_found for an unknown / unregistered pairing code (fail-closed)', async () => {
     const db = makeInitiatorDb(relay.baseUrl())
     const resolved = await resolvePairingCodeViaCoordination(db, '000000', async () => TOKEN)
-    expect(resolved).toBeNull()
+    expect(resolved).toMatchObject({ ok: false, reason: 'not_found', status: 404 })
   })
 
   it('RED: without a resolved receiver_device_id the relay rejects the internal initiate', async () => {

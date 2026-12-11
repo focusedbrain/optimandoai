@@ -5106,7 +5106,7 @@ app.whenReady().then(async () => {
           // Pairing-code routing for internal handshakes. ipc.ts (handshake.initiate)
           // uses this to (a) reject self-pair, (b) resolve the receiver via the
           // coordination service, and (c) bake `receiver_pairing_code` into the
-          // capsule so the acceptor can verify the typed code matches.
+          // capsule; the acceptor compares it with its own code at accept time.
           ...(contextOpts?.counterparty_pairing_code ? { counterparty_pairing_code: contextOpts.counterparty_pairing_code } : {}),
         }, db)
       } catch (err: any) {
@@ -5138,7 +5138,7 @@ app.whenReady().then(async () => {
           ...(contextOpts?.counterparty_computer_name ? { counterparty_computer_name: contextOpts.counterparty_computer_name } : {}),
           // Same pairing-code routing as `handshake:initiate`. The offline capsule
           // (file / email / USB) carries the canonical `receiver_pairing_code` so
-          // the recipient can verify their typed code at acceptance time.
+          // the recipient compares it with its own code at acceptance time.
           ...(contextOpts?.counterparty_pairing_code ? { counterparty_pairing_code: contextOpts.counterparty_pairing_code } : {}),
         }, db)
       } catch (err: any) {

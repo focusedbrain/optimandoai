@@ -113,7 +113,7 @@ import { randomBytes, randomUUID } from 'crypto'
 import { getP2PConfig, getEffectiveRelayEndpoint } from '../p2p/p2pConfig'
 import { normalizeCoordinationUrlForLocalDial } from '../p2p/coordinationUrlLocalDial'
 import { registerHandshakeWithRelay } from '../p2p/relaySync'
-import { resolvePairingCodeViaCoordination } from './resolvePairingCode'
+import { resolvePairingCodeViaCoordination, pairingCodeResolveFailureMessage } from './resolvePairingCode'
 import { processIncomingInput } from '../ingestion/ingestionPipeline'
 import { replayBufferedContextSync } from '../p2p/coordinationWs'
 import { canonicalRebuild } from './canonicalRebuild'
@@ -1243,14 +1243,27 @@ export async function handleHandshakeRPC(
       // initiate_missing_routing_fields / no_route_for_internal_initiate. The renderer
       // only knows the peer by its 6-digit code, so resolve it to the peer instance id
       // here. Legacy callers that still pass counterparty_device_id keep that value.
-      // Fail-open: null → out-of-band (email/file) delivery exactly as before.
+      // Fail-closed: a code that does not resolve ends the initiate here, before any
+      // capsule is built, signed or enqueued and before any row is written. The
+      // .beap download stays available as an explicit user choice, never as a
+      // silent fallback.
       let resolvedReceiverDeviceId: string | undefined
-      if (initSamePrincipal && initReceiverPairingCode && p2pConfig.use_coordination) {
+      if (initSamePrincipal && initReceiverPairingCode) {
         if (initCounterpartyDeviceId?.trim()) {
           resolvedReceiverDeviceId = initCounterpartyDeviceId.trim()
         } else {
-          const resolvedPeer = await resolvePairingCodeViaCoordination(db, initReceiverPairingCode, _getOidcToken)
-          if (resolvedPeer?.instance_id) resolvedReceiverDeviceId = resolvedPeer.instance_id
+          const resolved = await resolvePairingCodeViaCoordination(db, initReceiverPairingCode, _getOidcToken)
+          if (!resolved.ok) {
+            return {
+              type: 'handshake-initiate-result',
+              success: false,
+              code: 'PAIRING_CODE_UNRESOLVED',
+              reason: resolved.reason,
+              error: pairingCodeResolveFailureMessage(formatPairingCodeForDisplay(initReceiverPairingCode), resolved),
+              email_sent: false,
+            }
+          }
+          resolvedReceiverDeviceId = resolved.peer.instance_id
         }
       }
 
