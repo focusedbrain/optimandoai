@@ -8,7 +8,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { createRequire } from 'module'
 import { homedir } from 'os'
 import type { SessionUserInfo } from '../../../src/auth/session'
-import { EncryptedDbError, openEncrypted, setAsidePlaintextDb } from '../db/sqlite'
+import { EncryptedDbError, isPlaintextSqliteFile, openEncrypted } from '../db/sqlite'
 import { hasVaultOwnerMetadata, vaultOwnerMatchesSession, type VaultOwnerRecord } from './vaultOwnerIdentity'
 
 const require = createRequire(import.meta.url)
@@ -96,6 +96,27 @@ export function readVaultOwnerFromMetaFile(vaultId: string): Partial<VaultOwnerR
     }
   } catch {
     return null
+  }
+}
+
+/** Shown when a vault file from an earlier test build (plain SQLite) is opened. */
+export const VAULT_PLAIN_FILE_MESSAGE =
+  'This vault was created by an earlier test build and cannot be opened by this version.'
+
+export class VaultPlainFileError extends Error {
+  readonly code = 'ERR_VAULT_PLAIN_FILE' as const
+  constructor(readonly vaultId: string) {
+    super(VAULT_PLAIN_FILE_MESSAGE)
+    this.name = 'VaultPlainFileError'
+  }
+}
+
+/** True when the vault file is plain SQLite (written by an earlier test build). The file is not touched. */
+export function isPlainVaultFile(vaultId: string = 'default'): boolean {
+  try {
+    return isPlaintextSqliteFile(getVaultPath(vaultId))
+  } catch {
+    return false
   }
 }
 
@@ -304,6 +325,41 @@ export function unregisterVault(vaultId: string): void {
 }
 
 /**
+ * Last vault an account opened, keyed by an account tag (a hash; see vaultKeys.accountTag).
+ * Kept in the registry file under `lastActiveByAccount`. Used to preselect the vault and to pick
+ * the standard vault that opens at sign-in.
+ */
+export function getLastActiveVault(accountTagValue: string): string | null {
+  const registryPath = getVaultRegistryPath()
+  if (!existsSync(registryPath)) return null
+  try {
+    const registry = JSON.parse(readFileSync(registryPath, 'utf-8'))
+    const id = registry?.lastActiveByAccount?.[accountTagValue]
+    return typeof id === 'string' && vaultExists(id) ? id : null
+  } catch {
+    return null
+  }
+}
+
+export function setLastActiveVault(accountTagValue: string, vaultId: string): void {
+  const registryPath = getVaultRegistryPath()
+  let registry: Record<string, any> = { vaults: [] }
+  if (existsSync(registryPath)) {
+    try {
+      registry = JSON.parse(readFileSync(registryPath, 'utf-8'))
+    } catch {
+      return // never overwrite a registry that cannot be read
+    }
+  }
+  const map = (registry.lastActiveByAccount && typeof registry.lastActiveByAccount === 'object') ? registry.lastActiveByAccount : {}
+  if (map[accountTagValue] === vaultId) return
+  map[accountTagValue] = vaultId
+  registry.lastActiveByAccount = map
+  mkdirSync(dirname(registryPath), { recursive: true })
+  writeFileSync(registryPath, JSON.stringify(registry, null, 2))
+}
+
+/**
  * Create new encrypted vault database with SQLCipher
  */
 export async function createVaultDB(dek: Buffer, vaultId: string = 'default'): Promise<any> {
@@ -342,12 +398,9 @@ export async function openVaultDB(dek: Buffer, vaultId: string = 'default'): Pro
       throw new Error('Failed to decrypt vault - incorrect password')
     }
     if (error instanceof EncryptedDbError && error.code === 'PLAINTEXT_FILE') {
-      // A vault written by the old driver (PRAGMA key was ignored, so it is plain SQLite).
-      // No conversion: set it aside and start an empty encrypted vault under the same DEK.
-      setAsidePlaintextDb(vaultPath)
-      const fresh = await createVaultDB(dek, vaultId)
-      fresh.close()
-      return openVaultDB(dek, vaultId)
+      // A vault written by an earlier test build (the old driver ignored PRAGMA key, so the file
+      // is plain SQLite). Refused and left untouched: no conversion, no rename, no new vault.
+      throw new VaultPlainFileError(vaultId)
     }
     throw error
   }

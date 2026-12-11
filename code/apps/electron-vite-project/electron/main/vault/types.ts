@@ -101,7 +101,17 @@ export interface VaultStatus {
   isUnlocked?: boolean
   autoLockMinutes: number
   currentVaultId?: string
-  availableVaults?: Array<{ id: string, name: string, created: number }>
+  availableVaults?: Array<{
+    id: string
+    name: string
+    created: number
+    /** 'standard' opens at sign-in; 'extra_protected' has its own password. */
+    kind?: 'standard' | 'extra_protected'
+    /** Plain file from an earlier test build: cannot be opened by this version. */
+    plain_file?: boolean
+    /** Standard vault without a device copy for this account: opens only with its recovery key. */
+    needs_recovery_key?: boolean
+  }>
   /** Vaults on disk with no owner metadata — require migration/claim, not auto-bound */
   legacyUnclaimedVaults?: Array<{
     id: string
@@ -118,6 +128,14 @@ export interface VaultStatus {
   unlockProviders?: Array<{ id: string; name: string }>
   /** The active (default) provider type for the current vault. */
   activeProviderType?: string
+  /** Kind of the current vault. */
+  vaultKind?: 'standard' | 'extra_protected'
+  /** The current vault has a recovery copy of its vault key. */
+  hasRecoveryKey?: boolean
+  /** The OS offers real protected storage here (a standard vault can be created). */
+  deviceProtectionAvailable?: boolean
+  /** Last vault this account opened (preselected in the select box). */
+  lastActiveVaultId?: string | null
 }
 
 /**

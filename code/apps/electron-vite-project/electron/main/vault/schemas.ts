@@ -80,10 +80,33 @@ export const UpdateItemSchema = z.object({
 /**
  * RPC Request schemas
  */
-export const CreateVaultRequestSchema = z.object({
-  masterPassword: z.string().min(8).max(128),
-  vaultName: z.string().min(1).max(200).optional(),
+export const VaultKindSchema = z.enum(['standard', 'extra_protected'])
+
+/** Standard vaults have no password; extra protected vaults need one (8–128 characters). */
+export const CreateVaultRequestSchema = z
+  .object({
+    masterPassword: z.string().min(8).max(128).optional(),
+    vaultName: z.string().min(1).max(200).optional(),
+    vaultId: z.string().optional(),
+    kind: VaultKindSchema.optional(),
+  })
+  .refine((v) => (v.kind ?? (v.masterPassword ? 'extra_protected' : 'standard')) === 'standard' || !!v.masterPassword, {
+    message: 'A password is required for an extra protected vault.',
+  })
+
+export const OpenStandardVaultRequestSchema = z.object({
   vaultId: z.string().optional(),
+})
+
+export const RecoveryUnlockRequestSchema = z.object({
+  recoveryKey: z.string().min(1).max(200),
+  vaultId: z.string(),
+})
+
+export const ChangeVaultKindRequestSchema = z.object({
+  kind: VaultKindSchema,
+  currentPassword: z.string().max(128).optional(),
+  newPassword: z.string().min(8).max(128).optional(),
 })
 
 export const UnlockVaultRequestSchema = z.object({

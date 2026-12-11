@@ -2,7 +2,7 @@
 import { app, BrowserWindow, globalShortcut, Tray, Menu, Notification, screen, dialog, shell, ipcMain } from 'electron'
 import { loginWithKeycloak, prepareLoginUrl, setUrlOpener } from '../src/auth/login'
 import { saveRefreshToken, clearRefreshToken } from '../src/auth/tokenStore'
-import { ensureSession, updateSessionFromTokens, clearSession, getCachedUserInfo, getAccessToken } from '../src/auth/session'
+import { ensureSession, updateSessionFromTokens, clearSession, getCachedUserInfo, getAccessToken, onSessionLost } from '../src/auth/session'
 import {
   LocalApiPairing,
   createFilePairingStore,
@@ -185,22 +185,12 @@ function logoutFast(): void {
   let closedLedger = false
   let closedRelayWs = false
 
-  // 1. Lock vault FIRST â€” clears KEK/DEK from memory before anything else
-  lockVaultIfLoaded('logoutFast')
+  // 1. One teardown for every way a session ends: locks the vault (whichever path opened it),
+  //    closes the handshake ledger and drops every account key held in memory.
+  teardownAccountKeys('logoutFast')
   lockedVault = true
-  console.log(`[AUTH][t+${Date.now() - t0}ms] Vault lock requested`)
-
-  try {
-    const { clearEmbeddingServiceRef } = require('./main/vault/rpc') as typeof import('./main/vault/rpc')
-    clearEmbeddingServiceRef()
-  } catch {
-    /* */
-  }
-
-  // 1b. Close handshake ledger â€” discards the session-derived key from memory
-  closeLedger()
   closedLedger = true
-  console.log(`[AUTH][t+${Date.now() - t0}ms] Handshake ledger closed`)
+  console.log(`[AUTH][t+${Date.now() - t0}ms] Vault locked, ledger closed, account keys dropped`)
   try {
     void import('./main/internalInference/p2pEndpointRepair').then((m) => m.resetP2pEndpointRepairSessionGates())
   } catch {
@@ -384,14 +374,6 @@ async function resolveRequestTier(): Promise<Tier> {
   return tier
 }
 
-// Cached reference to vaultService â€” set lazily on first vault route access.
-// Allows logoutFast() (synchronous) to lock the vault without async import.
-// validateToken/getSessionToken used by the VSBT middleware.
-let _vaultServiceRef: {
-  lock: () => void
-  validateToken: (token: string) => boolean
-  getSessionToken: () => string | null
-} | null = null
 
 /**
  * Lock the vault synchronously if the module has been loaded.
@@ -410,16 +392,24 @@ function lockVaultIfLoaded(reason?: string): void {
       ts: new Date().toISOString(),
       bulkSortActive: ctx.bulkSortActive,
       sessionRunId: ctx.runId,
-      vaultModuleLoaded: !!_vaultServiceRef,
+      vaultModuleLoaded: true,
     })
   }
-  if (_vaultServiceRef) {
-    try {
-      _vaultServiceRef.lock()
-      console.log('[AUTH] Vault locked during session teardown')
-    } catch (err: any) {
-      console.error('[AUTH] Error locking vault:', err?.message || err)
-    }
+  // The statically imported singleton: locks the vault whichever path (HTTP, IPC, RPC, sign-in)
+  // opened it. (A lazily cached reference used to miss vaults opened outside the HTTP routes.)
+  try {
+    clearEmbeddingServiceRef()
+  } catch {
+    /* */
+  }
+  void import('./main/validator-process/orchestrator')
+    .then(({ validatorOrchestrator }) => validatorOrchestrator.stop())
+    .catch((err) => console.warn('[AUTH] Error stopping validator subprocess:', err?.message ?? err))
+  try {
+    vaultService.lock()
+    console.log('[AUTH] Vault locked during session teardown')
+  } catch (err: any) {
+    console.error('[AUTH] Error locking vault:', err?.message || err)
   }
   // Invalidate ALL WS vault session bindings â€” any bound connection will fail
   // on the next vault.* message and must re-bind after a new unlock.
@@ -428,7 +418,67 @@ function lockVaultIfLoaded(reason?: string): void {
     console.log('[AUTH] Cleared all WS vault session bindings')
   }
   dashboardRendererVsbt = null
+  ;(globalThis as any).__og_dashboard_vsbt__ = null
 }
+
+/**
+ * The one teardown for sign-out, session expiry, failed refresh and app exit.
+ * Locks the vault (zeroizes its data key and vault key, closes its DB, clears every vault session
+ * binding token), closes the handshake ledger (drops its key and unbinds the seal key).
+ * The orchestrator DB is keyed per device, not per account, and stays open until the process ends.
+ */
+function teardownAccountKeys(reason: string): void {
+  lockVaultIfLoaded(reason)
+  try {
+    closeLedger()
+  } catch (err: any) {
+    console.error('[AUTH] Error closing handshake ledger:', err?.message || err)
+  }
+  console.log('[AUTH] Account keys dropped:', reason)
+}
+
+/** Session lost without sign-out (refresh failed / refresh token gone): same teardown. */
+onSessionLost((why) => {
+  if (!hasValidSession) return
+  hasValidSession = false
+  teardownAccountKeys(`session-lost:${why}`)
+  try {
+    updateTrayMenu()
+  } catch {
+    /* tray not ready */
+  }
+})
+
+/** After a sign-in: open the account's standard vault without a password (never throws). */
+function openStandardVaultAfterSignIn(reason: string): void {
+  void vaultService.openStandardAtSignIn(reason).then((vaultId) => {
+    if (!vaultId) return
+    try {
+      setupEmbeddingServiceRef(vaultService, getLedgerDb() ?? vaultService.getHsProfileDb?.() ?? null)
+    } catch (err: any) {
+      console.warn('[VAULT] Embedding setup after sign-in failed:', err?.message ?? err)
+    }
+    void import('./main/validator-process/orchestrator')
+      .then(({ validatorOrchestrator }) => validatorOrchestrator.start(vaultService))
+      .catch((err) => console.warn('[VAULT] Validator start after sign-in failed:', err?.message ?? err))
+  })
+}
+
+/** Every create, unlock and lock (any path) tells every window and every extension page. */
+vaultService.onStatusChanged((event) => {
+  for (const w of BrowserWindow.getAllWindows()) {
+    try {
+      if (!w.isDestroyed()) w.webContents.send('vault-status-changed', event)
+    } catch {
+      /* window gone */
+    }
+  }
+  try {
+    broadcastToExtensions({ type: 'VAULT_STATUS_CHANGED', ...event })
+  } catch {
+    /* no extension connected */
+  }
+})
 
 // ============================================================================
 // AUTH TEST FUNCTION - Manual trigger only via IPC
@@ -468,6 +518,7 @@ async function checkStartupSession(): Promise<boolean> {
     if (session.accessToken) {
       console.log('[AUTH] Session valid - user:', session.userInfo?.displayName || session.userInfo?.email || 'unknown')
       hasValidSession = true
+      openStandardVaultAfterSignIn('startup')
       
       // Use canonical tier from session
       const tier = session.userInfo?.canonical_tier ?? resolveTier(
@@ -574,6 +625,7 @@ async function requestLogin(): Promise<{ ok: boolean; error?: string; tier?: str
     
     // Mark session as valid
     hasValidSession = true
+    openStandardVaultAfterSignIn('login')
     
     // Use canonical tier from session
     const tier = userInfo?.canonical_tier ?? resolveTier(
@@ -987,7 +1039,7 @@ import {
   invokeOptimizerSnapshot,
 } from './main/projects/optimizerHttpInvoke'
 import { registerDbHandlers, testConnection, syncChromeDataToPostgres, getConfig, getPostgresAdapter } from './ipc/db'
-import { handleVaultRPC, vaultService } from './main/vault/rpc'
+import { handleVaultRPC, vaultService, clearEmbeddingServiceRef, setupEmbeddingServiceRef } from './main/vault/rpc'
 import { handleHandshakeRPC, registerHandshakeRoutes, setSSOSessionProvider, setOidcTokenProvider, getCurrentSession } from './main/handshake/ipc'
 import { sessionFromClaims } from './main/handshake/sessionFactory'
 import { handleIngestionRPC, registerIngestionRoutes } from './main/ingestion/ipc'
@@ -1216,6 +1268,7 @@ let popupIsOpen = false
 app.on('before-quit', async () => {
   if (dbKeysCommand) return // command mode started nothing to shut down
   isAppQuitting = true
+  teardownAccountKeys('app-exit')
 
   try {
     const { shutdownHostLocalLlmLifecycle } = await import('./main/llm/localLlmLifecycle')
@@ -1238,6 +1291,7 @@ app.on('before-quit', async () => {
 process.on('SIGTERM', async () => {
   console.log('[MAIN] Received SIGTERM, shutting down gracefully...')
   isAppQuitting = true
+  teardownAccountKeys('app-exit:SIGTERM')
   
   // Shutdown OAuth server manager
   try {
@@ -1257,6 +1311,7 @@ process.on('SIGTERM', async () => {
 process.on('SIGINT', () => {
   console.log('[MAIN] Received SIGINT, shutting down gracefully...')
   isAppQuitting = true
+  teardownAccountKeys('app-exit:SIGINT')
   wsClients.forEach(client => {
     try { client.close() } catch {}
   })
@@ -2531,6 +2586,7 @@ app.on('open-url', (event, url) => {
 
 app.on('will-quit', async () => {
   if (dbKeysCommand) return // command mode started nothing to shut down
+  teardownAccountKeys('app-exit:will-quit')
   globalShortcut.unregisterAll()
 
   try {
@@ -2601,6 +2657,15 @@ async function setupFileLogging() {
       try { originalError(...args) } catch (_) { /* ignore EPIPE */ }
       try {
         const logLine = `[${new Date().toISOString()}] ERROR: ${args.map((a: any) => typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a)).join(' ')}\n`
+        fs.default.appendFileSync(logPath, logLine)
+      } catch (_) { /* ignore log write errors */ }
+    }
+    // Warnings go to the file too (e.g. "[SQLITE] Database set aside ..." with the .bak name).
+    const originalWarn = console.warn
+    console.warn = (...args: any[]) => {
+      try { originalWarn(...args) } catch (_) { /* ignore EPIPE */ }
+      try {
+        const logLine = `[${new Date().toISOString()}] WARN: ${args.map((a: any) => typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a)).join(' ')}\n`
         fs.default.appendFileSync(logPath, logLine)
       } catch (_) { /* ignore log write errors */ }
     }
@@ -6846,7 +6911,10 @@ app.whenReady().then(async () => {
 
                 // If session expired, lock vault to clear KEK/DEK from memory
                 if (!loggedIn && hasValidSession) {
-                  lockVaultIfLoaded('ws:AUTH_STATUS session expired')
+                  teardownAccountKeys('ws:AUTH_STATUS session expired')
+                }
+                if (loggedIn && !hasValidSession) {
+                  openStandardVaultAfterSignIn('ws:AUTH_STATUS')
                 }
 
                 // Update hasValidSession flag
@@ -7816,6 +7884,7 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
         }
         const session = updateSess(tokens)
         hasValidSession = true
+        openStandardVaultAfterSignIn('login-wait')
         const tier = session?.canonical_tier ?? resolve(session?.wrdesk_plan, session?.roles ?? [], session?.sso_tier)
         
         updateTrayMenu()
@@ -7902,7 +7971,10 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
 
         // If session expired, lock vault to clear KEK/DEK from memory
         if (vaultLockForExpire) {
-          lockVaultIfLoaded('http:GET /api/auth/status session expired')
+          teardownAccountKeys('http:GET /api/auth/status session expired')
+        }
+        if (loggedIn && !hasValidSession) {
+          openStandardVaultAfterSignIn('http:GET /api/auth/status')
         }
 
         // Update hasValidSession flag based on current session state
@@ -8743,12 +8815,8 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
       return { canAccessCategory, LEGACY_CATEGORY_TO_RECORD_TYPE }
     }
 
-    // Lazy vault service import â€” caches ref for sync access by logoutFast/lockVaultIfLoaded
-    const getVaultService = async () => {
-      const { vaultService } = await import('./main/vault/rpc')
-      _vaultServiceRef = vaultService
-      return vaultService
-    }
+    // The statically imported singleton (the same instance the IPC and RPC paths use).
+    const getVaultService = async () => vaultService
 
     // GET /api/vault/health - Health check (lightweight, no vault service import)
     // ========================================================================
@@ -8766,6 +8834,8 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
       '/api/vault/status',
       '/api/vault/create',
       '/api/vault/unlock',
+      '/api/vault/open-standard',
+      '/api/vault/unlock-recovery',
     ])
 
     httpApp.use('/api/vault', (req, res, next) => {
@@ -8778,7 +8848,7 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
         return
       }
 
-      if (!_vaultServiceRef || !_vaultServiceRef.validateToken(vsbt)) {
+      if (!vaultService.validateToken(vsbt)) {
         res.status(401).json({ success: false, error: 'Invalid vault session token' })
         return
       }
@@ -8817,13 +8887,12 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
       try {
         console.log('[HTTP-VAULT] POST /api/vault/create', { vaultName: req.body.vaultName })
         const vaultService = await getVaultService()
-        const vaultId = await vaultService.createVault(req.body.password, req.body.vaultName || 'My Vault', req.body.vaultId)
-        res.json({ success: true, data: { vaultId }, sessionToken: vaultService.getSessionToken() })
+        const kind = req.body.kind === 'standard' || req.body.kind === 'extra_protected' ? req.body.kind : undefined
+        const vaultId = await vaultService.createVault(req.body.password, req.body.vaultName || 'My Vault', req.body.vaultId, 'passphrase', kind)
+        res.json({ success: true, data: { vaultId, kind: vaultService.getVaultKind(vaultId) }, sessionToken: vaultService.getSessionToken() })
       } catch (error: any) {
-        console.error('[HTTP-VAULT] Error in create:', error)
-        console.error('[HTTP-VAULT] Error message:', error?.message)
-        console.error('[HTTP-VAULT] Error stack:', error?.stack)
-        res.status(500).json({ success: false, error: error?.message || error?.toString() || 'Failed to create vault' })
+        console.error('[HTTP-VAULT] Error in create:', error?.code ?? '', error?.message)
+        res.status(500).json({ success: false, error: error?.message || error?.toString() || 'Failed to create vault', code: error?.code })
       }
     })
 
@@ -8856,8 +8925,79 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
           try { win?.webContents.send('handshake-list-refresh') } catch { /* no window */ }
         })
       } catch (error: any) {
-        console.error('[HTTP-VAULT] Error in unlock:', error)
-        res.status(500).json({ success: false, error: error.message || 'Failed to unlock vault' })
+        console.error('[HTTP-VAULT] Error in unlock:', error?.code ?? '', error?.message)
+        res.status(500).json({ success: false, error: error.message || 'Failed to unlock vault', code: error?.code })
+      }
+    })
+
+    /** Follow-up work after any vault opened over HTTP (same as /unlock). */
+    const afterHttpVaultOpened = (label: string) => {
+      const db = getLedgerDb() ?? vaultService.getHsProfileDb?.() ?? null
+      setupEmbeddingServiceRef(vaultService, db)
+      void import('./main/validator-process/orchestrator')
+        .then(({ validatorOrchestrator }) => validatorOrchestrator.start(vaultService))
+        .catch((err) => console.warn('[HTTP-VAULT] Validator start failed:', err?.message ?? err))
+      setImmediate(() => {
+        completePendingContextSyncs(db, getCurrentSession())
+        if (db) processOutboundQueue(db, getOidcToken).catch((err) => logProcessOutboundQueueFailure(label, err))
+        try { win?.webContents.send('handshake-list-refresh') } catch { /* no window */ }
+      })
+    }
+
+    // POST /api/vault/open-standard - Open a standard vault with this account's device key (no password)
+    httpApp.post('/api/vault/open-standard', async (req, res) => {
+      try {
+        console.log('[HTTP-VAULT] POST /api/vault/open-standard', { vaultId: req.body?.vaultId })
+        await vaultService.openStandard(typeof req.body?.vaultId === 'string' ? req.body.vaultId : undefined)
+        afterHttpVaultOpened('http:vault_open_standard')
+        res.json({ success: true, sessionToken: vaultService.getSessionToken() })
+      } catch (error: any) {
+        console.error('[HTTP-VAULT] Error in open-standard:', error?.code ?? '', error?.message)
+        res.status(500).json({ success: false, error: error?.message || 'Failed to open vault', code: error?.code })
+      }
+    })
+
+    // POST /api/vault/unlock-recovery - Open a standard vault with its recovery key (never logged)
+    httpApp.post('/api/vault/unlock-recovery', async (req, res) => {
+      try {
+        console.log('[HTTP-VAULT] POST /api/vault/unlock-recovery', { vaultId: req.body?.vaultId })
+        await vaultService.unlockWithRecoveryKey(String(req.body?.recoveryKey ?? ''), String(req.body?.vaultId ?? ''))
+        afterHttpVaultOpened('http:vault_unlock_recovery')
+        res.json({ success: true, sessionToken: vaultService.getSessionToken() })
+      } catch (error: any) {
+        console.error('[HTTP-VAULT] Error in unlock-recovery:', error?.code ?? '', error?.message)
+        res.status(500).json({ success: false, error: error?.message || 'Failed to open vault', code: error?.code })
+      }
+    })
+
+    // POST /api/vault/recovery/create - Create the recovery key of the open standard vault (shown once)
+    httpApp.post('/api/vault/recovery/create', async (_req, res) => {
+      try {
+        const recoveryKey = await vaultService.createRecoveryKey()
+        res.json({ success: true, data: { recoveryKey } })
+      } catch (error: any) {
+        console.error('[HTTP-VAULT] Error in recovery/create:', error?.code ?? '', error?.message)
+        res.status(500).json({ success: false, error: error?.message || 'Failed to create recovery key', code: error?.code })
+      }
+    })
+
+    // POST /api/vault/kind - Switch the open vault between standard and extra protected
+    httpApp.post('/api/vault/kind', async (req, res) => {
+      try {
+        const target = req.body?.kind
+        if (target !== 'standard' && target !== 'extra_protected') {
+          res.status(400).json({ success: false, error: 'Unknown vault kind' })
+          return
+        }
+        const kind = await vaultService.changeVaultKind(target, {
+          currentPassword: typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined,
+          newPassword: typeof req.body?.newPassword === 'string' ? req.body.newPassword : undefined,
+        })
+        console.log('[HTTP-VAULT] POST /api/vault/kind ->', kind)
+        res.json({ success: true, data: { kind } })
+      } catch (error: any) {
+        console.error('[HTTP-VAULT] Error in kind:', error?.code ?? '', error?.message)
+        res.status(500).json({ success: false, error: error?.message || 'Failed to change vault kind', code: error?.code })
       }
     })
 

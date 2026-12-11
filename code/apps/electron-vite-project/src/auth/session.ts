@@ -294,9 +294,11 @@ export async function ensureSession(forceRefresh = false): Promise<{ accessToken
   const refreshToken = await loadRefreshToken();
 
   if (!refreshToken) {
+    const hadSession = !!accessToken || !!getCachedUserInfo();
     accessToken = null;
     expiresAt = null;
     setCachedUserInfo(null);
+    if (hadSession) notifySessionLost('no_refresh_token');
     // [CHECKPOINT F] Log unlock decision: no refresh token
     console.log('[SESSION][F] ensureSession: LOCKED (reason=no_refresh_token)');
     return { accessToken: null };
@@ -335,13 +337,39 @@ export async function ensureSession(forceRefresh = false): Promise<{ accessToken
     return { accessToken, userInfo: getCachedUserInfo() || undefined };
   } catch (err) {
     // Refresh failed - clear stored token
+    const hadSession = !!accessToken || !!getCachedUserInfo();
     await clearRefreshToken();
     accessToken = null;
     expiresAt = null;
     setCachedUserInfo(null);
+    if (hadSession) notifySessionLost('refresh_failed');
     // [CHECKPOINT F] Log unlock decision: refresh failed
     console.log('[SESSION][F] ensureSession: LOCKED (reason=refresh_failed)');
     return { accessToken: null };
+  }
+}
+
+// ── Session lost (expiry / failed refresh) ────────────────────────────────────
+
+type SessionLostListener = (reason: 'no_refresh_token' | 'refresh_failed') => void
+const sessionLostListeners = new Set<SessionLostListener>();
+
+/**
+ * Called when a session that existed ends without an explicit sign-out (refresh failed or the
+ * refresh token is gone). The main process tears down every account key there.
+ */
+export function onSessionLost(listener: SessionLostListener): () => void {
+  sessionLostListeners.add(listener);
+  return () => sessionLostListeners.delete(listener);
+}
+
+function notifySessionLost(reason: 'no_refresh_token' | 'refresh_failed'): void {
+  for (const l of sessionLostListeners) {
+    try {
+      l(reason);
+    } catch (e) {
+      console.error('[SESSION] session-lost listener failed:', (e as Error)?.message ?? e);
+    }
   }
 }
 

@@ -29,6 +29,9 @@ onValidationServiceUnavailable((reason) => {
 import {
   CreateVaultRequestSchema,
   UnlockVaultRequestSchema,
+  OpenStandardVaultRequestSchema,
+  RecoveryUnlockRequestSchema,
+  ChangeVaultKindRequestSchema,
   CreateContainerSchema,
   UpdateContainerSchema,
   DeleteContainerRequestSchema,
@@ -169,7 +172,7 @@ export async function handleVaultRPC(method: string, params: any, tier: VaultTie
 
       case 'vault.create': {
         const parsed = CreateVaultRequestSchema.parse(params)
-        const vaultId = await vaultService.createVault(parsed.masterPassword, parsed.vaultName || 'My Vault', parsed.vaultId)
+        const vaultId = await vaultService.createVault(parsed.masterPassword, parsed.vaultName || 'My Vault', parsed.vaultId, 'passphrase', parsed.kind)
         // Phase B: start validator subprocess after vault creation (vault is unlocked).
         validatorOrchestrator.start(vaultService).catch((err) => {
           console.error('[VAULT_RPC] Failed to start validator subprocess after create:', err?.message ?? err)
@@ -188,6 +191,41 @@ export async function handleVaultRPC(method: string, params: any, tier: VaultTie
           console.error('[VAULT_RPC] Failed to start validator subprocess:', err?.message ?? err)
         })
         return { success: true, token, sessionToken: vaultService.getSessionToken() }
+      }
+
+      case 'vault.openStandard': {
+        const parsed = OpenStandardVaultRequestSchema.parse(params ?? {})
+        await vaultService.openStandard(parsed.vaultId)
+        setupEmbeddingServiceRef(vaultService)
+        validatorOrchestrator.start(vaultService).catch((err) => {
+          console.error('[VAULT_RPC] Failed to start validator subprocess:', err?.message ?? err)
+        })
+        return { success: true, sessionToken: vaultService.getSessionToken() }
+      }
+
+      case 'vault.unlockWithRecoveryKey': {
+        const parsed = RecoveryUnlockRequestSchema.parse(params)
+        await vaultService.unlockWithRecoveryKey(parsed.recoveryKey, parsed.vaultId)
+        setupEmbeddingServiceRef(vaultService)
+        validatorOrchestrator.start(vaultService).catch((err) => {
+          console.error('[VAULT_RPC] Failed to start validator subprocess:', err?.message ?? err)
+        })
+        return { success: true, sessionToken: vaultService.getSessionToken() }
+      }
+
+      case 'vault.createRecoveryKey': {
+        // The key is returned once for display and is never logged.
+        const recoveryKey = await vaultService.createRecoveryKey()
+        return { success: true, recoveryKey }
+      }
+
+      case 'vault.changeKind': {
+        const parsed = ChangeVaultKindRequestSchema.parse(params)
+        const kind = await vaultService.changeVaultKind(parsed.kind, {
+          currentPassword: parsed.currentPassword,
+          newPassword: parsed.newPassword,
+        })
+        return { success: true, kind }
       }
 
       case 'vault.lock': {
@@ -560,6 +598,7 @@ export async function handleVaultRPC(method: string, params: any, tier: VaultTie
     return {
       success: false,
       error: error?.message || error?.toString() || 'Unknown error occurred',
+      ...(typeof error?.code === 'string' ? { code: error.code } : {}),
     }
   }
 }

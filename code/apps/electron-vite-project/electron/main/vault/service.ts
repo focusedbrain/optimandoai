@@ -19,8 +19,8 @@ import {
   zeroize,
   deriveFieldKey,
   decryptField,
-  DEFAULT_KDF_PARAMS,
   buildAAD,
+  deriveKEK,
   type KDFParams,
 } from './crypto'
 import type { UnlockProvider, ProviderState, UnlockProviderType } from './unlockProvider'
@@ -56,7 +56,33 @@ import {
   readVaultOwnerFromMetaFile,
   registerVault,
   unregisterVault,
+  VaultPlainFileError,
+  isPlainVaultFile,
+  getLastActiveVault,
+  setLastActiveVault,
 } from './db'
+import {
+  VAULT_KEY_FORMAT,
+  VAULT_KEY_ERROR,
+  NO_PROTECTED_STORAGE_MESSAGE,
+  accountTag,
+  deviceProtectionAvailable,
+  generateRecoveryKey,
+  hasDeviceCopy,
+  makePasswordCopy,
+  makeRecoveryCopy,
+  openPasswordCopy,
+  openRecoveryCopy,
+  readDeviceCopy,
+  removeDeviceCopies,
+  unwrapDataKey,
+  vaultKeyError,
+  wrapDataKey,
+  writeDeviceCopy,
+  type PasswordCopy,
+  type RecoveryCopy,
+  type VaultKind,
+} from './vaultKeys'
 import { getCachedUserInfo } from '../../../src/auth/session'
 import {
   getCurrentAccountIdentity,
@@ -106,10 +132,34 @@ import {
   requestLinkOpenApproval as _requestLinkOpenApproval,
 } from './hsContextAccessService'
 
+/** Why the vault status changed (sent to every window and extension). */
+export interface VaultStatusEvent {
+  reason: 'created' | 'unlocked' | 'locked' | 'recovery-key' | 'kind-changed'
+  vaultId: string
+  isUnlocked: boolean
+}
+
+const OWNER_FIELDS = [
+  'owner_wrdesk_user_id',
+  'owner_sub',
+  'owner_iss',
+  'owner_email',
+  'owner_email_verified',
+  'owner_claimed_at',
+  'vault_schema_version',
+] as const
+
+/** Vaults without a kind (key format 1, before standard vaults existed) are extra protected. */
+function vaultKindOf(meta: Record<string, any>): VaultKind {
+  return meta?.vault_kind === 'standard' ? 'standard' : 'extra_protected'
+}
+
 export class VaultService {
   private db: any | null = null
   private session: VaultSession | null = null
   private currentVaultId: string = 'default' // Currently active vault
+  /** Kind of the open vault ('extra_protected' while locked). */
+  private currentVaultKind: VaultKind = 'extra_protected'
   /** Set after successful unlock; cleared on lock. */
   private currentVaultOwner: VaultOwnerRecord | null = null
   /** Fingerprint of SSO session at unlock time: sub|iss|wrdesk */
@@ -150,22 +200,33 @@ export class VaultService {
   // ==========================================================================
 
   /**
-   * Create a new vault with master password.
+   * Create a new vault.
    *
-   * @param masterPassword  Passphrase for the default provider
-   * @param vaultName       Display name
-   * @param vaultId         Optional explicit ID
-   * @param providerType    Provider type to enroll (default: 'passphrase')
+   * kind "standard": a random vault key kept only in a device copy (OS protected storage, per
+   * account). Opens when the user signs in on this device. Refused when the OS offers no real
+   * protected storage (fail closed).
+   * kind "extra_protected": the vault key is wrapped by a key derived from `masterPassword`.
+   *
+   * When `kind` is omitted: extra protected if a password is given, otherwise standard.
    */
   async createVault(
-    masterPassword: string,
+    masterPassword: string | null | undefined,
     vaultName: string,
     vaultId?: string,
     providerType: UnlockProviderType = 'passphrase',
+    kind?: VaultKind,
   ): Promise<string> {
     const accountOwner = getCurrentAccountIdentity(getCachedUserInfo())
     if (!accountOwner) {
       throw new Error('Authentication required — log in to create a vault')
+    }
+    const vaultKind: VaultKind = kind ?? (masterPassword ? 'extra_protected' : 'standard')
+
+    if (vaultKind === 'standard' && !deviceProtectionAvailable()) {
+      throw vaultKeyError(VAULT_KEY_ERROR.NO_PROTECTED_STORAGE, NO_PROTECTED_STORAGE_MESSAGE)
+    }
+    if (vaultKind === 'extra_protected' && (typeof masterPassword !== 'string' || masterPassword.length === 0)) {
+      throw vaultKeyError(VAULT_KEY_ERROR.NEEDS_PASSWORD, 'A password is required for an extra protected vault.')
     }
 
     // Generate unique vault ID if not provided
@@ -178,55 +239,54 @@ export class VaultService {
       throw new Error(`Vault with ID "${vaultId}" already exists`)
     }
 
-    console.log('[VAULT] Creating new vault:', vaultId, vaultName, 'provider:', providerType)
+    console.log('[VAULT] Creating new vault:', vaultId, vaultName, 'kind:', vaultKind)
 
-    // Generate DEK (the provider will generate its own salt and wrap the DEK)
+    // One vault is open at a time: close the current one first.
+    if (this.session) this.lock()
+
     const dek = generateRandomKey()
-
-    // Resolve and enroll the provider
-    const provider = resolveProvider(providerType)
-    const enrollment = await provider.enroll(masterPassword, dek, DEFAULT_KDF_PARAMS)
-
-    const { salt, wrappedDEK, kek, providerState } = enrollment
-
-    // Store provider references
-    this.provider = provider
-    this.providerStates = [providerState]
-    this.activeProviderType = providerType
-
-    // Create database
-    this.db = await createVaultDB(dek, vaultId)
-    this.dbValid = true
-    this.currentVaultId = vaultId
-
-    // Store vault metadata (now includes provider info)
-    this.saveVaultMeta(salt, wrappedDEK, DEFAULT_KDF_PARAMS, vaultId, accountOwner)
-
-    // Register vault in registry
-    registerVault(vaultId, vaultName, accountOwner)
-
-    // Store settings
-    this.saveSettings()
-
-    // Create session (KEK + DEK both in memory while unlocked)
-    this.session = {
-      vmk: dek,
-      kek,
-      extensionToken: this.generateToken(),
-      lastActivity: Date.now(),
-      providerType,
+    const vaultKey = generateRandomKey()
+    const meta: Record<string, any> = {
+      key_format: VAULT_KEY_FORMAT,
+      vault_kind: vaultKind,
+      wrappedDEK: await wrapDataKey(dek, vaultKey, vaultId),
+    }
+    if (vaultKind === 'extra_protected') {
+      meta.password = await makePasswordCopy(vaultKey, masterPassword as string, vaultId)
+      meta.unlockProviders = [{ type: providerType, name: 'Master Password', enrolled_at: Date.now(), data: {} }]
+      meta.activeProviderType = providerType
+    } else {
+      writeDeviceCopy(vaultId, accountOwner, vaultKey)
     }
 
-    this.startAutoLockTimer()
+    try {
+      this.db = await createVaultDB(dek, vaultId)
+    } catch (e) {
+      if (vaultKind === 'standard') removeDeviceCopies(vaultId)
+      zeroize(dek)
+      zeroize(vaultKey)
+      throw e
+    }
+    this.dbValid = true
+    this.writeVaultMeta(vaultId, meta, accountOwner)
+    registerVault(vaultId, vaultName, accountOwner)
 
-    this.currentVaultOwner = accountOwner
-    this.sessionFingerprintAtUnlock = this.fingerprintSessionFromInfo(getCachedUserInfo())
-    console.log('[VAULT] ✅ Vault created successfully:', vaultId, 'via', providerType)
+    this.settings = { ...VaultService.DEFAULT_SETTINGS, autofillSections: { ...VaultService.DEFAULT_SETTINGS.autofillSections } }
+    this.saveSettings()
+
+    this.provider = null
+    this.providerStates = meta.unlockProviders ?? []
+    this.activeProviderType = providerType
+    this.activateSession(dek, vaultKey, vaultId, vaultKind, accountOwner, vaultKind === 'standard' ? 'device' : providerType)
+    console.log('[VAULT] ✅ Vault created successfully:', vaultId, 'kind:', vaultKind)
+    this.emitStatus('created')
     return vaultId
   }
 
   /**
-   * Unlock existing vault with master password.
+   * Unlock an extra protected vault with its password. A standard vault is opened with
+   * openStandard() (no password). Selecting another vault while one is open switches to it once
+   * the new vault's key is verified.
    *
    * @param masterPassword  Passphrase credential (for the passphrase provider)
    * @param vaultId         Which vault to unlock
@@ -237,10 +297,294 @@ export class VaultService {
     vaultId: string = 'default',
     providerType?: UnlockProviderType,
   ): Promise<string> {
+    const owner = this.assertVaultUsableByAccount(vaultId, 'unlock')
+
+    if (this.session && this.currentVaultId === vaultId) {
+      throw new Error('Vault is already unlocked')
+    }
+
+    // Rate limiting: max 5 attempts per minute
+    this.cleanupUnlockAttempts()
+    if (this.unlockAttempts.length >= 5) {
+      throw new Error('Too many unlock attempts. Please wait a minute.')
+    }
+    this.unlockAttempts.push(Date.now())
+
+    console.log('[VAULT] Unlocking vault...')
+
+    const meta = this.readVaultMetaFile(vaultId)
+    if (vaultKindOf(meta) === 'standard') {
+      throw vaultKeyError(VAULT_KEY_ERROR.STANDARD_NEEDS_NO_PASSWORD, 'This vault opens when you sign in and has no password.')
+    }
+
+    let dek: Buffer
+    let vaultKey: Buffer
+    let provider: UnlockProvider | null = null
+    const effectiveProviderType = providerType || (meta.activeProviderType as UnlockProviderType) || 'passphrase'
+    if (meta.key_format === VAULT_KEY_FORMAT) {
+      if (!meta.password) throw vaultKeyError(VAULT_KEY_ERROR.NEEDS_PASSWORD, 'This vault has no password.')
+      vaultKey = await openPasswordCopy(meta.password as PasswordCopy, masterPassword, vaultId)
+      try {
+        dek = await unwrapDataKey(meta.wrappedDEK, vaultKey, vaultId)
+      } catch (e) {
+        zeroize(vaultKey)
+        throw e
+      }
+    } else {
+      // Key format 1: the password-derived key is the vault key.
+      const rawMeta = this.loadVaultMetaRaw(vaultId)
+      provider = resolveProvider(effectiveProviderType)
+      const providerState = rawMeta.providerStates?.find((ps) => ps.type === effectiveProviderType)
+      const r = await provider.unlock(masterPassword, {
+        salt: rawMeta.salt,
+        wrappedDEK: rawMeta.wrappedDEK,
+        kdfParams: rawMeta.kdfParams,
+        providerState,
+      })
+      dek = r.dek
+      vaultKey = r.kek
+    }
+
+    await this.openWithKeys(dek, vaultKey, vaultId, 'extra_protected', owner, effectiveProviderType, provider)
+    this.providerStates = (meta.unlockProviders as ProviderState[]) || []
+    this.activeProviderType = effectiveProviderType
+    console.log('[VAULT] ✅ Vault unlocked successfully via', effectiveProviderType)
+    this.emitStatus('unlocked')
+    // Convert token to hex only at the transport boundary
+    return this.session!.extensionToken.toString('hex')
+  }
+
+  /**
+   * Open a standard vault with this account's device copy of its vault key (no password).
+   * Without `vaultId` the account's last active vault is used.
+   */
+  async openStandard(vaultId?: string): Promise<string> {
+    const account = getCurrentAccountIdentity(getCachedUserInfo())
+    if (!account) throw vaultKeyError(VAULT_KEY_ERROR.NOT_SIGNED_IN, 'Sign in to open this vault.')
+    const targetId = vaultId || getLastActiveVault(accountTag(account))
+    if (!targetId) throw new Error('No vault selected')
+    const owner = this.assertVaultUsableByAccount(targetId, 'unlock')
+
+    const meta = this.readVaultMetaFile(targetId)
+    if (vaultKindOf(meta) !== 'standard') {
+      throw vaultKeyError(VAULT_KEY_ERROR.NEEDS_PASSWORD, 'This vault is extra protected and needs its password.')
+    }
+    if (this.session && this.currentVaultId === targetId) {
+      return this.session.extensionToken.toString('hex')
+    }
+
+    const vaultKey = readDeviceCopy(targetId, owner)
+    if (!vaultKey) {
+      throw vaultKeyError(
+        VAULT_KEY_ERROR.DEVICE_COPY_MISSING,
+        'This vault has no key on this device for this account; open it with its recovery key.',
+      )
+    }
+    let dek: Buffer
+    try {
+      dek = await unwrapDataKey(meta.wrappedDEK, vaultKey, targetId)
+    } catch {
+      zeroize(vaultKey)
+      throw vaultKeyError(VAULT_KEY_ERROR.DEVICE_COPY_MISSING, 'The key on this device does not open this vault; open it with its recovery key.')
+    }
+    await this.openWithKeys(dek, vaultKey, targetId, 'standard', owner, 'device', null)
+    this.providerStates = []
+    console.log('[VAULT] ✅ Standard vault opened with the device key')
+    this.emitStatus('unlocked')
+    return this.session!.extensionToken.toString('hex')
+  }
+
+  /**
+   * Called when a session becomes valid: opens the account's standard vault without a password.
+   * Opens the last active vault if it is standard, otherwise nothing when the last active vault is
+   * extra protected, otherwise the newest standard vault with a device copy. Never throws.
+   */
+  async openStandardAtSignIn(reason: string): Promise<string | null> {
+    try {
+      const info = getCachedUserInfo()
+      const account = getCurrentAccountIdentity(info)
+      if (!account) return null
+      if (this.session) {
+        if (this.isActiveVaultAccountAlignedWithSession()) return this.currentVaultId
+        this.lock()
+      }
+      const owned = listVaultsForAccount(info ?? null).vaults
+      const last = getLastActiveVault(accountTag(account))
+      const lastRow = last ? owned.find((v) => v.id === last) : undefined
+      let target: string | null = null
+      if (lastRow) {
+        if (this.getVaultKind(lastRow.id) !== 'standard') return null
+        target = lastRow.id
+      } else {
+        const standard = owned
+          .filter((v) => this.getVaultKind(v.id) === 'standard' && hasDeviceCopy(v.id, account) && !isPlainVaultFile(v.id))
+          .sort((a, b) => (b.created || 0) - (a.created || 0))
+        target = standard[0]?.id ?? null
+      }
+      if (!target || !hasDeviceCopy(target, account)) return null
+      await this.openStandard(target)
+      console.log('[VAULT] Standard vault opened at sign-in:', target, `(${reason})`)
+      return target
+    } catch (e: any) {
+      console.warn('[VAULT] Standard vault not opened at sign-in:', e?.code ?? '', e?.message ?? e)
+      return null
+    }
+  }
+
+  /**
+   * Open a standard vault with its recovery key (e.g. on another device or after an OS profile
+   * reset). Writes a new device copy for this account when protected storage is available.
+   */
+  async unlockWithRecoveryKey(recoveryKey: string, vaultId: string): Promise<string> {
+    const owner = this.assertVaultUsableByAccount(vaultId, 'unlock')
+    this.cleanupUnlockAttempts()
+    if (this.unlockAttempts.length >= 5) {
+      throw new Error('Too many unlock attempts. Please wait a minute.')
+    }
+    this.unlockAttempts.push(Date.now())
+
+    const meta = this.readVaultMetaFile(vaultId)
+    if (!meta.recovery) {
+      throw vaultKeyError(VAULT_KEY_ERROR.NO_RECOVERY_COPY, 'This vault has no recovery key.')
+    }
+    const vaultKey = await openRecoveryCopy(meta.recovery as RecoveryCopy, recoveryKey, vaultId)
+    let dek: Buffer
+    try {
+      dek = await unwrapDataKey(meta.wrappedDEK, vaultKey, vaultId)
+    } catch (e) {
+      zeroize(vaultKey)
+      throw e
+    }
+    const kind = vaultKindOf(meta)
+    if (kind === 'standard' && deviceProtectionAvailable()) {
+      writeDeviceCopy(vaultId, owner, vaultKey)
+      console.log('[VAULT] Device key restored from the recovery key')
+    }
+    await this.openWithKeys(dek, vaultKey, vaultId, kind, owner, 'recovery', null)
+    this.emitStatus('unlocked')
+    return this.session!.extensionToken.toString('hex')
+  }
+
+  /**
+   * Create (or replace) the recovery key of the open standard vault. Returns the key for display,
+   * once. It is never stored or logged; only a copy of the vault key wrapped by it is stored.
+   */
+  async createRecoveryKey(): Promise<string> {
+    this.ensureUnlocked()
+    if (this.currentVaultKind !== 'standard') {
+      throw new Error('A recovery key is available for standard vaults only.')
+    }
+    const { raw, display } = generateRecoveryKey()
+    try {
+      const meta = this.readVaultMetaFile(this.currentVaultId)
+      meta.recovery = await makeRecoveryCopy(this.session!.kek, raw, this.currentVaultId)
+      this.writeVaultMeta(this.currentVaultId, meta)
+    } finally {
+      zeroize(raw)
+    }
+    console.log('[VAULT] Recovery key created for vault', this.currentVaultId)
+    this.emitStatus('recovery-key')
+    return display
+  }
+
+  /**
+   * Switch the kind of the open vault without re-encrypting any record (only the wrapping of the
+   * vault key changes).
+   *   to "standard":        `currentPassword` is checked once, a device copy is added and the
+   *                          password copy removed.
+   *   to "extra_protected":  a password copy under `newPassword` is added; the device copies and
+   *                          the recovery copy are removed.
+   */
+  async changeVaultKind(target: VaultKind, opts: { currentPassword?: string; newPassword?: string }): Promise<VaultKind> {
+    this.ensureUnlocked()
+    const vaultId = this.currentVaultId
+    const owner = this.currentVaultOwner!
+    const meta = this.readVaultMetaFile(vaultId)
+    const kind = vaultKindOf(meta)
+    if (kind === target) return kind
+    const vaultKey = this.session!.kek
+    const dek = this.session!.vmk
+
+    if (target === 'standard') {
+      if (!deviceProtectionAvailable()) {
+        throw vaultKeyError(VAULT_KEY_ERROR.NO_PROTECTED_STORAGE, NO_PROTECTED_STORAGE_MESSAGE)
+      }
+      await this.verifyPassword(meta, opts.currentPassword ?? '', vaultId, vaultKey)
+      writeDeviceCopy(vaultId, owner, vaultKey)
+      const next: Record<string, any> = {
+        key_format: VAULT_KEY_FORMAT,
+        vault_kind: 'standard',
+        wrappedDEK: await wrapDataKey(dek, vaultKey, vaultId),
+      }
+      this.writeVaultMeta(vaultId, next, undefined, true)
+      this.removeLegacyKeyRows()
+      this.providerStates = []
+      this.currentVaultKind = 'standard'
+      if (this.autoLockTimer) {
+        clearTimeout(this.autoLockTimer)
+        this.autoLockTimer = null
+      }
+    } else {
+      if (typeof opts.newPassword !== 'string' || opts.newPassword.length === 0) {
+        throw vaultKeyError(VAULT_KEY_ERROR.NEEDS_PASSWORD, 'A password is required for an extra protected vault.')
+      }
+      const providerStates = [{ type: 'passphrase' as UnlockProviderType, name: 'Master Password', enrolled_at: Date.now(), data: {} }]
+      const next: Record<string, any> = {
+        key_format: VAULT_KEY_FORMAT,
+        vault_kind: 'extra_protected',
+        wrappedDEK: await wrapDataKey(dek, vaultKey, vaultId),
+        password: await makePasswordCopy(vaultKey, opts.newPassword, vaultId),
+        unlockProviders: providerStates,
+        activeProviderType: 'passphrase',
+      }
+      this.writeVaultMeta(vaultId, next, undefined, true)
+      removeDeviceCopies(vaultId)
+      this.providerStates = providerStates
+      this.activeProviderType = 'passphrase'
+      this.currentVaultKind = 'extra_protected'
+      this.startAutoLockTimer()
+    }
+    console.log('[VAULT] Vault kind changed:', vaultId, kind, '->', target)
+    this.emitStatus('kind-changed')
+    return target
+  }
+
+  /** Throws WRONG_PASSWORD unless `password` opens the password copy (or format-1 wrapping) of the open vault. */
+  private async verifyPassword(meta: Record<string, any>, password: string, vaultId: string, vaultKey: Buffer): Promise<void> {
+    if (!password) throw vaultKeyError(VAULT_KEY_ERROR.NEEDS_PASSWORD, 'Enter the current password of this vault.')
+    let candidate: Buffer
+    if (meta.key_format === VAULT_KEY_FORMAT) {
+      candidate = await openPasswordCopy(meta.password as PasswordCopy, password, vaultId)
+    } else {
+      const raw = this.loadVaultMetaRaw(vaultId)
+      candidate = await deriveKEK(password, raw.salt, raw.kdfParams)
+    }
+    const ok = candidate.length === vaultKey.length && timingSafeEqual(candidate, vaultKey)
+    zeroize(candidate)
+    if (!ok) throw vaultKeyError(VAULT_KEY_ERROR.WRONG_PASSWORD, 'Incorrect password')
+  }
+
+  /** Key-format-1 copies of salt / wrapped DEK / KDF params inside the DB are obsolete after a kind change. */
+  private removeLegacyKeyRows(): void {
+    try {
+      this.db?.prepare("DELETE FROM vault_meta WHERE key IN ('salt', 'wrapped_dek', 'kdf_params')").run()
+    } catch {
+      /* table missing: nothing to remove */
+    }
+  }
+
+  /**
+   * Account checks shared by every way of opening a vault: the vault exists, is not a plain file
+   * from an earlier test build, has an owner, and the owner is the signed-in account.
+   * This is an owner check in code (see vaultKeys.ts), not cryptographic account binding.
+   */
+  private assertVaultUsableByAccount(vaultId: string, operation: string): VaultOwnerRecord {
     if (!vaultExists(vaultId)) {
       throw new Error(`Vault does not exist: ${vaultId}`)
     }
-
+    if (isPlainVaultFile(vaultId)) {
+      throw new VaultPlainFileError(vaultId)
+    }
     const ownerMeta = readVaultOwnerFromMetaFile(vaultId)
     if (!hasVaultOwnerMetadata(ownerMeta)) {
       const e = new Error(
@@ -255,8 +599,8 @@ export class VaultService {
         '[VAULT_ACCOUNT_MISMATCH]',
         JSON.stringify({
           vaultId,
-          operation: 'unlock',
-          vaultOwner_wrdesk_user_id: String(ownerMeta.owner_wrdesk_user_id || '').slice(0, 64),
+          operation,
+          vaultOwner_wrdesk_user_id: String(ownerMeta!.owner_wrdesk_user_id || '').slice(0, 64),
           current_wrdesk_user_id: String(session?.wrdesk_user_id || session?.sub || '').slice(0, 64),
         }),
       )
@@ -264,84 +608,142 @@ export class VaultService {
       ;(e as any).code = VAULT_ACCOUNT_ERROR.MISMATCH_UNLOCK
       throw e
     }
+    return ownerMeta as VaultOwnerRecord
+  }
 
-    this.currentVaultId = vaultId
-
-    if (this.session) {
-      throw new Error('Vault is already unlocked')
-    }
-
-    // Rate limiting: max 5 attempts per minute
-    this.cleanupUnlockAttempts()
-    if (this.unlockAttempts.length >= 5) {
-      throw new Error('Too many unlock attempts. Please wait a minute.')
-    }
-
-    this.unlockAttempts.push(Date.now())
-
-    console.log('[VAULT] Unlocking vault...')
-
-    // Load metadata (without opening DB)
-    const rawMeta = this.loadVaultMetaRaw(vaultId)
-
-    // Determine which provider to use
-    const effectiveProviderType = providerType || rawMeta.activeProviderType || 'passphrase'
-    const provider = resolveProvider(effectiveProviderType)
-
-    // Find the provider-specific state (if any)
-    const providerState = rawMeta.providerStates?.find(
-      ps => ps.type === effectiveProviderType,
-    )
-
-    // Delegate unlock to the provider
-    const { kek, dek } = await provider.unlock(masterPassword, {
-      salt: rawMeta.salt,
-      wrappedDEK: rawMeta.wrappedDEK,
-      kdfParams: rawMeta.kdfParams,
-      providerState,
-    })
-
-    // Store provider references
-    this.provider = provider
-    this.providerStates = rawMeta.providerStates || []
-    this.activeProviderType = effectiveProviderType
-
-    // Open database
+  /**
+   * Open the vault DB with verified keys and make it the active vault. On failure both keys are
+   * zeroized and the previous state is kept. A vault that is open is closed only after the new one
+   * opened.
+   */
+  private async openWithKeys(
+    dek: Buffer,
+    vaultKey: Buffer,
+    vaultId: string,
+    kind: VaultKind,
+    owner: VaultOwnerRecord,
+    providerType: string,
+    provider: UnlockProvider | null,
+  ): Promise<void> {
+    let db: any
     try {
-      this.db = await openVaultDB(dek, vaultId)
-      this.dbValid = true
+      db = await openVaultDB(dek, vaultId)
     } catch (error) {
       zeroize(dek)
-      zeroize(kek)
-      provider.lock()
-      this.dbValid = false
+      zeroize(vaultKey)
+      provider?.lock()
+      if (error instanceof VaultPlainFileError) throw error
       throw new Error('Failed to open vault database')
     }
-
-    // Load settings
+    if (this.session) this.lock()
+    this.db = db
+    this.dbValid = true
+    this.provider = provider
     this.loadSettings()
+    this.activateSession(dek, vaultKey, vaultId, kind, owner, providerType)
+  }
 
-    // Create session (KEK + DEK both in memory while unlocked)
+  /** Session state after a vault opened (create or unlock). */
+  private activateSession(
+    dek: Buffer,
+    vaultKey: Buffer,
+    vaultId: string,
+    kind: VaultKind,
+    owner: VaultOwnerRecord,
+    providerType: string,
+  ): void {
+    // Set only after the vault is really open (a refused unlock leaves the current vault as it was).
+    this.currentVaultId = vaultId
+    this.currentVaultKind = kind
     this.session = {
       vmk: dek,
-      kek,
+      kek: vaultKey,
       extensionToken: this.generateToken(),
       lastActivity: Date.now(),
-      providerType: effectiveProviderType,
+      providerType,
     }
-
     this.startAutoLockTimer()
-
-    const fullOwner = readVaultOwnerFromMetaFile(vaultId)
-    this.currentVaultOwner =
-      fullOwner && hasVaultOwnerMetadata(fullOwner)
-        ? (fullOwner as VaultOwnerRecord)
-        : getCurrentAccountIdentity(getCachedUserInfo())!
+    this.currentVaultOwner = owner
     this.sessionFingerprintAtUnlock = this.fingerprintSessionFromInfo(getCachedUserInfo())
+    try {
+      setLastActiveVault(accountTag(owner), vaultId)
+    } catch (e: any) {
+      console.warn('[VAULT] Could not remember the last active vault:', e?.message ?? e)
+    }
+  }
 
-    console.log('[VAULT] ✅ Vault unlocked successfully via', effectiveProviderType)
-    // Convert token to hex only at the transport boundary
-    return this.session.extensionToken.toString('hex')
+  // ==========================================================================
+  // Status events (every create, unlock and lock path goes through here)
+  // ==========================================================================
+
+  private statusListeners = new Set<(event: VaultStatusEvent) => void>()
+
+  /** Subscribe to vault status changes. Returns the unsubscribe function. */
+  onStatusChanged(listener: (event: VaultStatusEvent) => void): () => void {
+    this.statusListeners.add(listener)
+    return () => this.statusListeners.delete(listener)
+  }
+
+  private emitStatus(reason: VaultStatusEvent['reason']): void {
+    const event: VaultStatusEvent = { reason, vaultId: this.currentVaultId, isUnlocked: !!this.session }
+    for (const l of this.statusListeners) {
+      try {
+        l(event)
+      } catch (e: any) {
+        console.warn('[VAULT] status listener failed:', e?.message ?? e)
+      }
+    }
+  }
+
+  /** Kind of a vault from its meta file; vaults without a kind are extra protected (password). */
+  getVaultKind(vaultId: string): VaultKind {
+    try {
+      return vaultKindOf(this.readVaultMetaFile(vaultId))
+    } catch {
+      return 'extra_protected'
+    }
+  }
+
+  private readVaultMetaFile(vaultId: string): Record<string, any> {
+    const metaPath = getVaultMetaPath(vaultId)
+    if (!fsExistsSync(metaPath)) {
+      throw new Error('Vault metadata file is missing. Location: ' + metaPath)
+    }
+    return JSON.parse(readFileSync(metaPath, 'utf-8'))
+  }
+
+  /**
+   * Write the meta file. Owner fields come from `owner` or are carried over from the existing file.
+   * With `replaceKeys` the key fields of the previous file are dropped (kind change), otherwise
+   * other existing fields are kept.
+   */
+  private writeVaultMeta(vaultId: string, keyMeta: Record<string, any>, owner?: VaultOwnerRecord, replaceKeys = false): void {
+    const metaPath = getVaultMetaPath(vaultId)
+    let prev: Record<string, any> = {}
+    if (fsExistsSync(metaPath)) {
+      try {
+        prev = JSON.parse(readFileSync(metaPath, 'utf-8'))
+      } catch {
+        prev = {}
+      }
+    }
+    const out: Record<string, any> = {}
+    for (const k of OWNER_FIELDS) {
+      if (owner && (owner as any)[k] !== undefined) out[k] = (owner as any)[k]
+      else if (prev[k] !== undefined) out[k] = prev[k]
+    }
+    if (!replaceKeys) {
+      for (const [k, v] of Object.entries(prev)) {
+        if (!(k in out)) out[k] = v
+      }
+    }
+    Object.assign(out, keyMeta)
+    try {
+      mkdirSync(dirname(metaPath), { recursive: true })
+    } catch {
+      /* exists */
+    }
+    atomicWriteFileSync(metaPath, JSON.stringify(out, null, 2))
   }
 
   /**
@@ -377,6 +779,9 @@ export class VaultService {
         unlinkSync(metaPath)
         console.log('[VAULT] Deleted vault metadata:', metaPath)
       }
+
+      // Device copies of the vault key (all accounts)
+      removeDeviceCopies(targetVaultId)
 
       // Unregister from registry
       unregisterVault(targetVaultId)
@@ -458,6 +863,8 @@ export class VaultService {
     this.sessionFingerprintAtUnlock = null
     this.currentVaultId = 'default'
 
+    this.currentVaultKind = 'extra_protected'
+
     // Stop autolock timer
     if (this.autoLockTimer) {
       clearTimeout(this.autoLockTimer)
@@ -465,6 +872,7 @@ export class VaultService {
     }
 
     console.log('[VAULT] ✅ Vault locked')
+    this.emitStatus('locked')
   }
 
   // ==========================================================================
@@ -507,39 +915,57 @@ export class VaultService {
     // Determine available providers for this vault
     let unlockProviders: Array<{ id: string; name: string }> = []
     let activeProviderType: string = 'passphrase'
+    let meta: Record<string, any> | null = null
 
     if (exists) {
       try {
-        const rawMeta = this.loadVaultMetaRaw(targetVaultId)
-        activeProviderType = rawMeta.activeProviderType || 'passphrase'
-        // List providers that have enrolled state
-        if (rawMeta.providerStates && rawMeta.providerStates.length > 0) {
-          unlockProviders = rawMeta.providerStates.map(ps => ({
-            id: ps.type,
-            name: ps.name,
-          }))
-        } else {
-          // Legacy vault — only passphrase
-          unlockProviders = [{ id: 'passphrase', name: 'Master Password' }]
-        }
+        meta = this.readVaultMetaFile(targetVaultId)
       } catch {
-        // Meta read failed; fall back to passphrase-only
+        meta = null
+      }
+      if (meta && vaultKindOf(meta) === 'standard') {
+        activeProviderType = 'device'
+        unlockProviders = []
+      } else if (meta && Array.isArray(meta.unlockProviders) && meta.unlockProviders.length > 0) {
+        activeProviderType = meta.activeProviderType || 'passphrase'
+        unlockProviders = meta.unlockProviders.map((ps: ProviderState) => ({ id: ps.type, name: ps.name }))
+      } else {
+        // Legacy vault — only passphrase
         unlockProviders = [{ id: 'passphrase', name: 'Master Password' }]
       }
     }
 
+    const info = getCachedUserInfo() ?? null
+    const account = getCurrentAccountIdentity(info)
     const listDetail = this.getVaultListAccountDetail()
+    const describe = <T extends { id: string }>(v: T) => {
+      const kind = this.getVaultKind(v.id)
+      const plain_file = isPlainVaultFile(v.id)
+      return {
+        ...v,
+        kind,
+        plain_file,
+        // A standard vault without a device copy for this account opens only with its recovery key.
+        needs_recovery_key: kind === 'standard' && !!account && !hasDeviceCopy(v.id, account),
+      }
+    }
+    const lastActive = account ? getLastActiveVault(accountTag(account)) : null
+    const isUnlocked = isCurrentVault && !!this.session
     return {
       exists,
-      locked: !isCurrentVault || !this.session,
-      isUnlocked: isCurrentVault && !!this.session,
+      locked: !isUnlocked,
+      isUnlocked,
       autoLockMinutes: this.settings.autoLockMinutes,
       currentVaultId: this.currentVaultId,
-      availableVaults: listDetail.vaults,
+      availableVaults: listDetail.vaults.map(describe),
       legacyUnclaimedVaults: listDetail.legacyUnclaimed,
       hiddenForeignVaultCount: listDetail.hiddenForeignCount,
       unlockProviders,
       activeProviderType,
+      vaultKind: meta ? vaultKindOf(meta) : undefined,
+      hasRecoveryKey: !!meta?.recovery,
+      deviceProtectionAvailable: deviceProtectionAvailable(),
+      lastActiveVaultId: lastActive && listDetail.vaults.some((v) => v.id === lastActive) ? lastActive : null,
     }
   }
 
@@ -1895,8 +2321,15 @@ export class VaultService {
       clearTimeout(this.autoLockTimer)
     }
 
+    // A standard vault has no timer: it stays open while the account is signed in (V4).
+    if (this.currentVaultKind === 'standard' || !this.session) {
+      this.autoLockTimer = null
+      return
+    }
+
     if (this.settings.autoLockMinutes === 0) {
-      // Never lock
+      // Never lock (until sign-out or app exit)
+      this.autoLockTimer = null
       return
     }
 
@@ -2010,86 +2443,6 @@ export class VaultService {
     console.error('[VAULT] The vault database exists but cannot be unlocked without metadata.')
     
     throw new Error('Vault metadata file is missing. The vault was created but the metadata file was not saved properly. Please delete the vault database and create a new vault. Location: ' + metaPath)
-  }
-
-  /**
-   * Save vault metadata
-   */
-  private saveVaultMeta(
-    salt: Buffer,
-    wrappedDEK: Buffer,
-    kdfParams: KDFParams,
-    vaultId: string = 'default',
-    owner?: VaultOwnerRecord,
-  ): void {
-    const metaPath = getVaultMetaPath(vaultId)
-
-    const metaData: Record<string, any> = {
-      salt: salt.toString('base64'),
-      wrappedDEK: wrappedDEK.toString('base64'),
-      kdfParams,
-      // Provider metadata (additive — old code simply ignores these fields)
-      unlockProviders: this.providerStates,
-      activeProviderType: this.activeProviderType,
-    }
-    if (owner) {
-      metaData.owner_wrdesk_user_id = owner.owner_wrdesk_user_id
-      metaData.owner_sub = owner.owner_sub
-      metaData.owner_iss = owner.owner_iss
-      metaData.owner_email = owner.owner_email
-      if (owner.owner_email_verified !== undefined) {
-        metaData.owner_email_verified = owner.owner_email_verified
-      }
-      metaData.owner_claimed_at = owner.owner_claimed_at
-      metaData.vault_schema_version = owner.vault_schema_version
-    } else if (fsExistsSync(metaPath)) {
-      try {
-        const prev = JSON.parse(readFileSync(metaPath, 'utf-8')) as Record<string, unknown>
-        for (const k of [
-          'owner_wrdesk_user_id',
-          'owner_sub',
-          'owner_iss',
-          'owner_email',
-          'owner_email_verified',
-          'owner_claimed_at',
-          'vault_schema_version',
-        ] as const) {
-          if (prev[k] !== undefined) metaData[k] = prev[k]
-        }
-      } catch {
-        /* keep crypto-only */
-      }
-    }
-
-    // Ensure directory exists
-    try {
-      mkdirSync(dirname(metaPath), { recursive: true })
-    } catch (error) {
-      // Directory might already exist, ignore
-    }
-
-    try {
-      atomicWriteFileSync(metaPath, JSON.stringify(metaData, null, 2))
-      console.log('[VAULT] Saved vault metadata to:', metaPath)
-    } catch (error) {
-      console.error('[VAULT] Failed to save metadata file:', error)
-      // Continue - metadata is also in database
-    }
-
-    // Also store in database for redundancy
-    const now = Date.now()
-
-    this.db!.prepare(
-      'INSERT OR REPLACE INTO vault_meta (key, value, updated_at) VALUES (?, ?, ?)'
-    ).run('salt', salt, now)
-
-    this.db!.prepare(
-      'INSERT OR REPLACE INTO vault_meta (key, value, updated_at) VALUES (?, ?, ?)'
-    ).run('wrapped_dek', wrappedDEK, now)
-
-    this.db!.prepare(
-      'INSERT OR REPLACE INTO vault_meta (key, value, updated_at) VALUES (?, ?, ?)'
-    ).run('kdf_params', Buffer.from(JSON.stringify(kdfParams)), now)
   }
 
   /** Default settings (source of truth for missing-field migration). */
