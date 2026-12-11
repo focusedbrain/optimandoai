@@ -142,12 +142,12 @@ function hostOllamaDirectSyntheticProbeMeta(
 
 /**
  * `/api/tags` classification allows skipping BEAP/WebRTC policy work for model listing — LAN ODL is not gated by the BEAP transport selector.
+ * A failed direct request (`transport_unavailable`) never bypasses the BEAP / sealed transport checks.
  */
 function sandboxOllamaDirectTagsAllowListTransportBypass(tags: SandboxOllamaDirectTagsFetchResult): boolean {
   return (
     tags.classification === 'available' ||
     tags.classification === 'no_models' ||
-    tags.classification === 'transport_unavailable' ||
     tags.classification === 'unavailable_invalid_advertisement'
   )
 }
@@ -3153,6 +3153,18 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
         candidate: odCand,
       })
     }
+    /**
+     * The transports are independent: a direct LAN request that could not reach the Host disables
+     * only the direct (`ollama_direct`) lane. The BEAP / sealed capability probe above already
+     * succeeded, so the row continues on that path instead of being replaced by a direct-only failure.
+     */
+    const odDirectTransportFailed = odTags?.classification === 'transport_unavailable'
+    if (odDirectTransportFailed) {
+      console.log(
+        `${L} ollama_direct_available=false reason=ollama_direct_transport_unavailable handshake=${hid} action=direct_lane_dropped_beap_continues`,
+      )
+      odTags = null
+    }
 
     const explicitPolicyForbidden =
       probe.inferenceErrorCode === InternalInferenceErrorCode.POLICY_FORBIDDEN
@@ -3292,46 +3304,6 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
         `${L} list_guard_fail_closed handshake=${hid} selector_phase=${listDec.selectorPhase} preferred=${listDec.preferredTransport} dc_up=${isP2pDataChannelUpForHandshake(hid)}`,
       )
       targets.push(finalizeItem(tProto))
-      continue
-    }
-
-    if (odCand && odTags?.classification === 'transport_unavailable') {
-      const psub = secondaryLabelFromMeta(hm.hostName, hm.roleLabel, hm.pairingDisplay)
-      const lab = 'Host Ollama is not reachable from this device.'
-      const tOd: HostTargetDraft = {
-        kind: 'host_internal',
-        id: buildHostTargetId(hid, 'unavailable'),
-        label: lab,
-        display_label: lab,
-        displayTitle: lab,
-        displaySubtitle: psub,
-        model: null,
-        model_id: null,
-        provider: 'host_internal',
-        handshake_id: hid,
-        host_device_id: hostDevice,
-        host_computer_name: hm.hostName,
-        host_pairing_code: hm.digits6,
-        host_orchestrator_role: 'host',
-        host_orchestrator_role_label: hm.roleLabel,
-        internal_identifier_6: hm.digits6,
-        secondary_label: psub,
-        direct_reachable: true,
-        policy_enabled: true,
-        available: false,
-        availability: 'host_offline',
-        unavailable_reason: 'CAPABILITY_PROBE_FAILED',
-        hostAiStructuredUnavailableReason: 'ollama_direct_tags_unreachable',
-        host_role: 'Host',
-        inference_error_code: InternalInferenceErrorCode.PROBE_HOST_UNREACHABLE,
-        ...baseMetaFromDec(listDec, leK),
-        p2pUiPhase: 'host_transport_unavailable',
-        failureCode: InternalInferenceErrorCode.PROBE_HOST_UNREACHABLE,
-      }
-      console.log(
-        `${L} beap_target_available=false ollama_direct_available=false reason=ollama_direct_transport_unavailable handshake=${hid}`,
-      )
-      targets.push(finalizeItem(tOd))
       continue
     }
 
@@ -3653,6 +3625,7 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
       displayLabelFromHost?: string
     }
     const ollamaWireHostReachable =
+      !odDirectTransportFailed &&
       pProbe.providerFromHost === 'ollama' &&
       pProbe.inferenceErrorCode !== InternalInferenceErrorCode.PROBE_OLLAMA_UNAVAILABLE &&
       String(pProbe.inferenceErrorCode ?? '') !== 'OLLAMA_UNAVAILABLE'
