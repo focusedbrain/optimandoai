@@ -13,6 +13,8 @@ type PersistedMeta = {
   v: 1
   selectionSource: WrChatExtensionSelectionSource
   ts: number
+  /** Host AI selections: the Host's coordination device id, to re-bind after a re-pairing. */
+  hostDeviceId?: string
 }
 
 function dispatchModelChanged(): void {
@@ -38,6 +40,7 @@ function parseMeta(raw: string | null): PersistedMeta | null {
 export function persistWrChatExtensionModelId(
   modelId: string,
   selectionSource: WrChatExtensionSelectionSource,
+  hostDeviceId?: string,
 ): void {
   const id = String(modelId ?? '').trim()
   try {
@@ -48,7 +51,8 @@ export function persistWrChatExtensionModelId(
       return
     }
     localStorage.setItem(WRCHAT_EXT_ACTIVE_MODEL_KEY, id)
-    const meta: PersistedMeta = { v: 1, selectionSource, ts: Date.now() }
+    const device = String(hostDeviceId ?? '').trim()
+    const meta: PersistedMeta = { v: 1, selectionSource, ts: Date.now(), ...(device ? { hostDeviceId: device } : {}) }
     localStorage.setItem(WRCHAT_EXT_META_KEY, JSON.stringify(meta))
     dispatchModelChanged()
   } catch {
@@ -59,12 +63,14 @@ export function persistWrChatExtensionModelId(
 export function loadPersistedWrChatExtensionModel(): {
   modelId: string
   selectionSource: WrChatExtensionSelectionSource
+  hostDeviceId?: string
 } | null {
   try {
     const id = localStorage.getItem(WRCHAT_EXT_ACTIVE_MODEL_KEY)?.trim()
     if (!id) return null
     const meta = parseMeta(localStorage.getItem(WRCHAT_EXT_META_KEY))
-    return { modelId: id, selectionSource: meta?.selectionSource ?? 'auto' }
+    const device = typeof meta?.hostDeviceId === 'string' ? meta.hostDeviceId.trim() : ''
+    return { modelId: id, selectionSource: meta?.selectionSource ?? 'auto', ...(device ? { hostDeviceId: device } : {}) }
   } catch {
     return null
   }

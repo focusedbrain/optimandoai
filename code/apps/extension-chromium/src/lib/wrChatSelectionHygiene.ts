@@ -155,7 +155,7 @@ function finishMigration(
     // Only rewrite storage when it actually holds the stale id (idempotent; keeps the user's
     // explicit selection semantics on the migrated row).
     if (persisted?.modelId === stored) {
-      persistWrChatExtensionModelId(replacedWith, persisted.selectionSource)
+      persistWrChatExtensionModelId(replacedWith, persisted.selectionSource, persisted.hostDeviceId)
     }
   } catch {
     /* storage unavailable (test / non-DOM context) — routing still healed for this send */

@@ -427,7 +427,7 @@ function PopupChatApp() {
   const onWrChatModelSelectPopup = useCallback((name: string) => {
     setActiveLlmModel(name)
     activeLlmModelRef.current = name
-    persistWrChatExtensionModelId(name, 'user')
+    persistWrChatExtensionModelId(name, 'user', availableModels.find((m) => m.name === name)?.hostDeviceId)
     if (!isHostInferenceRouteId(name)) {
       void electronRpc('llm.activateModel', { modelId: name }, 12_000)
     }

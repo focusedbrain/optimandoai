@@ -41,6 +41,8 @@ export type HandshakeUiModelRow =
       execution_transport?: 'ollama_direct'
       hostActiveModel?: string | null
       isHostActiveModel?: boolean
+      /** Coordination device id of the Host this row reaches (lets a client re-bind a stale selection). */
+      hostDeviceId?: string
     }
   | {
       id: string
@@ -58,6 +60,8 @@ export type WrChatAvailableModelRow = {
   execution_transport?: 'ollama_direct'
   hostActiveModel?: string | null
   isHostActiveModel?: boolean
+  /** host_internal only: the Host's coordination device id. */
+  hostDeviceId?: string
 }
 
 export type ComputeHandshakeAvailableModelsOpts = {
@@ -91,6 +95,7 @@ export function handshakeModelsToWrChatRows(models: HandshakeUiModelRow[]): WrCh
         execution_transport: m.execution_transport,
         hostActiveModel: m.hostActiveModel ?? null,
         isHostActiveModel: m.isHostActiveModel === true,
+        ...(m.hostDeviceId ? { hostDeviceId: m.hostDeviceId } : {}),
       }
     }
     if (m.type === 'cloud') {
@@ -181,6 +186,7 @@ export async function computeHandshakeAvailableModels(
             execution_transport: t.execution_transport,
             hostActiveModel,
             isHostActiveModel,
+            ...(String(t.host_device_id ?? '').trim() ? { hostDeviceId: String(t.host_device_id).trim() } : {}),
             ...(p2pUiPhase ? { p2pUiPhase } : {}),
           })
         }

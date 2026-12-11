@@ -10,6 +10,7 @@ import {
   customModeDefinitionToRuntime,
   type CustomModeRuntimeConfig,
 } from '../shared/ui/customModeRuntime'
+import { validateStoredHostSelection } from '../lib/wrChatStoredHostSelection'
 
 export type { CustomModeRuntimeConfig } from '../shared/ui/customModeRuntime'
 
@@ -36,6 +37,9 @@ export function useActiveCustomModeRuntime(): CustomModeRuntimeConfig | null {
  * Resolves the LLM model id for the active custom automation.
  * If the automation has a non-empty `modelName`, that overrides WR Chat’s picker.
  * If `modelName` is empty, returns the current WR Chat selection (`fallbackRef` / `fallbackState`).
+ * A Host AI override whose handshake is no longer active is not used: it is re-bound to the active
+ * handshake of the same Host when one is listed, otherwise WR Chat's own selection applies and the
+ * reason is kept (`peekStaleHostSelectionReason`).
  */
 export function getEffectiveLlmModelNameForActiveMode(
   fallbackRef: string,
@@ -43,6 +47,9 @@ export function getEffectiveLlmModelNameForActiveMode(
 ): string {
   const rt = getActiveCustomModeRuntime()
   const override = rt?.modelName?.trim()
-  if (override) return override
+  if (override) {
+    const checked = validateStoredHostSelection('active_mode_override', override)
+    if (checked) return checked.modelId
+  }
   return (fallbackRef || fallbackState || '').trim()
 }

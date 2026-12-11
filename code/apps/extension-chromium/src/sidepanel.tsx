@@ -100,6 +100,12 @@ import {
   subscribeWrChatExtensionModel,
   clearPersistedWrChatExtensionModel,
 } from './lib/wrChatExtensionModelPersistence'
+import {
+  noteStaleHostSelectionReason,
+  noteWrChatSelectorRowsForSelectionCheck,
+  peekStaleHostSelectionReason,
+  validateStoredHostSelection,
+} from './lib/wrChatStoredHostSelection'
 import { runWrChatExtensionPreSend, wrChatExtensionDebugLog } from './lib/wrChatExtensionPreSend'
 import { isHostInferenceRouteId } from './lib/hostInferenceRouteIds'
 import { isHostInternalChatModelId } from './lib/inferenceSubmitRouting'
@@ -1293,6 +1299,35 @@ function SidepanelOrchestrator() {
   const [isLlmLoading, setIsLlmLoading] = useState(false)
   const [llmError, setLlmError] = useState<string | null>(null)
   const [llmRefreshTrigger, setLlmRefreshTrigger] = useState(0)
+
+  /**
+   * Check the stored WR Chat selection against the handshakes that are active now (the rows of the
+   * list just loaded). A Host AI id whose handshake is gone is switched to the active handshake of
+   * the same Host, or cleared — with the real reason shown instead of "No Host is paired".
+   */
+  const reconcileStoredWrChatSelection = (rows: WrChatSelectorRow[]) => {
+    noteWrChatSelectorRowsForSelectionCheck(rows)
+    const persisted = loadPersistedWrChatExtensionModel()
+    const current = (activeLlmModelRef.current || persisted?.modelId || '').trim()
+    if (!current) return
+    const device = persisted?.modelId === current ? persisted.hostDeviceId : undefined
+    const checked = validateStoredHostSelection('sidebar_wrchat', current, device)
+    if (checked && checked.modelId === current) return
+    if (checked) {
+      activeLlmModelRef.current = checked.modelId
+      setActiveLlmModel(checked.modelId)
+      persistWrChatExtensionModelId(checked.modelId, persisted?.selectionSource ?? 'auto', checked.hostDeviceId)
+      return
+    }
+    activeLlmModelRef.current = ''
+    setActiveLlmModel('')
+    if (persisted?.modelId === current) clearPersistedWrChatExtensionModel()
+    const reason = peekStaleHostSelectionReason()
+    if (reason) {
+      setNotification({ message: reason, type: 'error' })
+      setTimeout(() => setNotification(null), 8000)
+    }
+  }
   
   // Function to refresh available models (uses electronRpc for auth — direct fetch gets 401)
   const refreshAvailableModels = async () => {
@@ -1308,6 +1343,8 @@ function SidepanelOrchestrator() {
       if (!statusResult.ok || !statusResult.data) return false
 
       const models = buildWrChatSelectorModelsFromLlmStatus(statusResult.data)
+      // Before the empty-list exit: an empty list is exactly when a stale Host id must not survive.
+      reconcileStoredWrChatSelection(models)
       if (models.length === 0) return false
 
       setAvailableModels(models)
@@ -1374,6 +1411,7 @@ function SidepanelOrchestrator() {
         
         const status = statusResult.data
         const rows = buildWrChatSelectorModelsFromLlmStatus(status)
+        reconcileStoredWrChatSelection(rows)
         if (rows.length > 0) {
           setAvailableModels(rows)
 
@@ -1425,8 +1463,23 @@ function SidepanelOrchestrator() {
     return subscribeWrChatExtensionModel(() => {
       const persisted = loadPersistedWrChatExtensionModel()
       if (!persisted?.modelId) return
-      activeLlmModelRef.current = persisted.modelId
-      setActiveLlmModel(persisted.modelId)
+      const checked = validateStoredHostSelection('sidebar_wrchat_sync', persisted.modelId, persisted.hostDeviceId)
+      if (!checked) {
+        activeLlmModelRef.current = ''
+        setActiveLlmModel('')
+        clearPersistedWrChatExtensionModel()
+        const reason = peekStaleHostSelectionReason()
+        if (reason) {
+          setNotification({ message: reason, type: 'error' })
+          setTimeout(() => setNotification(null), 8000)
+        }
+        return
+      }
+      if (checked.modelId !== persisted.modelId) {
+        persistWrChatExtensionModelId(checked.modelId, persisted.selectionSource, checked.hostDeviceId)
+      }
+      activeLlmModelRef.current = checked.modelId
+      setActiveLlmModel(checked.modelId)
     })
   }, [])
   
@@ -1509,7 +1562,9 @@ function SidepanelOrchestrator() {
       console.warn('[Sidepanel] No LLM model available for trigger processing')
       setChatMessages(prev => [...prev, {
         role: 'assistant' as const,
-        text: `⚠️ No LLM model available. Please install a model in LLM Settings.`
+        text: peekStaleHostSelectionReason()
+          ? `⚠️ ${peekStaleHostSelectionReason()}`
+          : `⚠️ No LLM model available. Please install a model in LLM Settings.`
       }])
       return
     }
@@ -3515,7 +3570,9 @@ I'm now focused on optimizing this project. Share context, blockers, or referenc
     if (!currentModel) {
       setChatMessages(prev => [...prev, {
         role: 'assistant' as const,
-        text: `⚠️ No LLM model available. Please install a model in LLM Settings.`
+        text: peekStaleHostSelectionReason()
+          ? `⚠️ ${peekStaleHostSelectionReason()}`
+          : `⚠️ No LLM model available. Please install a model in LLM Settings.`
       }])
       return
     }
@@ -4107,7 +4164,7 @@ I'm now focused on optimizing this project. Share context, blockers, or referenc
     if (!effectiveLlmModel) {
       setChatMessages([...chatMessages, {
         role: 'assistant' as const,
-        text: `⚠️ No LLM model available. Please:\n\n1. Go to Admin panel (toggle at top)\n2. Open LLM Settings\n3. Install a trusted ultra-lightweight model:\n   • TinyLlama 1.1B (0.6GB) - Recommended\n   • Gemma 2B Q2_K (0.9GB) - Google\n   • StableLM 1.6B (1.0GB) - Stability AI\n4. Come back and try again!`
+        text: peekStaleHostSelectionReason() ? `⚠️ ${peekStaleHostSelectionReason()}` : `⚠️ No LLM model available. Please:\n\n1. Go to Admin panel (toggle at top)\n2. Open LLM Settings\n3. Install a trusted ultra-lightweight model:\n   • TinyLlama 1.1B (0.6GB) - Recommended\n   • Gemma 2B Q2_K (0.9GB) - Google\n   • StableLM 1.6B (1.0GB) - Stability AI\n4. Come back and try again!`
       }])
       setTimeout(() => {
         if (chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight
@@ -4555,7 +4612,8 @@ I'm now focused on optimizing this project. Share context, blockers, or referenc
     e.stopPropagation()
     setActiveLlmModel(modelName)
     activeLlmModelRef.current = modelName
-    persistWrChatExtensionModelId(modelName, 'user')
+    noteStaleHostSelectionReason(null)
+    persistWrChatExtensionModelId(modelName, 'user', availableModels.find((m) => m.name === modelName)?.hostDeviceId)
     if (!isHostInferenceRouteId(modelName)) {
       void electronRpc('llm.activateModel', { modelId: modelName }, 12_000)
     }

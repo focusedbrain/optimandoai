@@ -15,6 +15,8 @@ export type WrChatSelectorRow = {
   execution_transport?: 'ollama_direct'
   hostActiveModel?: string | null
   isHostActiveModel?: boolean
+  /** Host rows: the Host's coordination device id (re-binds a stale stored selection). */
+  hostDeviceId?: string
 }
 
 export function buildWrChatSelectorModelsFromLlmStatus(data: {
@@ -26,6 +28,7 @@ export function buildWrChatSelectorModelsFromLlmStatus(data: {
     execution_transport?: 'ollama_direct'
     hostActiveModel?: string | null
     isHostActiveModel?: boolean
+    hostDeviceId?: string
   }>
 }): WrChatSelectorRow[] {
   const merged = data.wrChatAvailableModels
@@ -39,6 +42,7 @@ export function buildWrChatSelectorModelsFromLlmStatus(data: {
       execution_transport: r.execution_transport,
       hostActiveModel: r.hostActiveModel ?? null,
       isHostActiveModel: r.isHostActiveModel === true,
+      ...(r.kind === 'host_internal' && r.hostDeviceId ? { hostDeviceId: r.hostDeviceId } : {}),
     }))
   }
   const locals = data.modelsInstalled ?? []
