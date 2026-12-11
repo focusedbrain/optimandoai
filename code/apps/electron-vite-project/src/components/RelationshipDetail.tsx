@@ -38,6 +38,8 @@ interface HandshakeRecord {
   acceptor_context_commitment: string | null
   p2p_endpoint?: string | null
   context_sync_pending?: boolean
+  /** A background step failed and nothing else reports it (main: handshakeStepIssues). */
+  step_issue?: { step: string; message: string; at: string } | null
   policy_selections?: PolicySelection | { cloud_ai?: boolean; internal_ai?: boolean }
   same_principal?: boolean | null
   initiator_device_name?: string | null
@@ -356,6 +358,19 @@ export default function RelationshipDetail({ record, contextBlockCount, vaultSta
           isUnlocked={vaultStatus?.isUnlocked ?? false}
           warningEscalated={vaultWarningEscalated ?? false}
         />
+      )}
+
+      {record.step_issue?.message && (
+        <div
+          data-testid="handshake-step-issue"
+          style={{
+            marginBottom: '14px', padding: '12px 14px',
+            background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: '8px',
+          }}
+        >
+          <div style={{ fontSize: '12px', fontWeight: 700, color: '#ef4444', marginBottom: '4px' }}>Handshake step failed</div>
+          <div style={{ fontSize: '11px', color: 'var(--color-text-muted, #94a3b8)', lineHeight: 1.45 }}>{record.step_issue.message}</div>
+        </div>
       )}
 
       {record.context_sync_pending && (record.state === 'ACCEPTED' || record.state === 'ACTIVE') && (

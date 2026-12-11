@@ -6,6 +6,7 @@
  */
 
 import { toHandshakeView, toHandshakeViews } from './handshakeView'
+import { recordHandshakeStepIssue, clearHandshakeStepIssue } from './handshakeStepIssues'
 import type { HandshakeState, SSOSession, HandshakeRecord } from './types'
 import type { ContextBlockProof } from './canonicalRebuild'
 import { ReasonCode, HandshakeState as HS, buildDefaultReceiverPolicy } from './types'
@@ -1676,9 +1677,22 @@ export async function handleHandshakeRPC(
       // We still do this async (non-blocking) because relay registration failure is
       // not fatal for the export — the relay will reject the accept capsule, but the
       // user can retry via email or direct delivery.
+      // The download itself never depends on the relay (explicit user choice); the
+      // registration outcome is returned so the panel can say whether the other
+      // device's acceptance can come back over the relay.
+      let dlRelayRegistration: { ok: true } | { ok: false; error: string } | null = null
       if (dlP2PAuthToken || getP2PConfig(db).use_coordination) {
         const p2pConfig = getP2PConfig(db)
         const localRelayDeviceId = getLocalDeviceIdForRelay()
+        // A same-principal registration needs the acceptor's device id (the relay rejects it
+        // otherwise). The renderer only knows the pairing code: resolve it here, best effort.
+        let dlAcceptorDeviceId = dlSamePrincipal ? dlCounterpartyDeviceId?.trim() || '' : ''
+        let dlResolveError: string | null = null
+        if (dlSamePrincipal && !dlAcceptorDeviceId && dlReceiverPairingCode && p2pConfig.use_coordination) {
+          const resolvedDl = await resolvePairingCodeViaCoordination(db, dlReceiverPairingCode, _getOidcToken)
+          if (resolvedDl.ok) dlAcceptorDeviceId = resolvedDl.peer.instance_id
+          else dlResolveError = pairingCodeResolveFailureMessage(formatPairingCodeForDisplay(dlReceiverPairingCode), resolvedDl)
+        }
         // Use session.sub (JWT sub) — relay always authorizes by sub, not wrdesk_user_id.
         const registerPromise = p2pConfig.use_coordination
           ? registerHandshakeWithRelay(db, capsule.handshake_id, dlP2PAuthToken ?? '', dlReceiverEmail, _getOidcToken, {
@@ -1690,16 +1704,16 @@ export async function handleHandshakeRPC(
               acceptor_email: dlReceiverEmail,
               same_principal: dlSamePrincipal,
               ...(localRelayDeviceId ? { initiator_device_id: localRelayDeviceId } : {}),
-              ...(dlSamePrincipal && dlCounterpartyDeviceId?.trim()
-                ? { acceptor_device_id: dlCounterpartyDeviceId.trim() }
-                : {}),
+              ...(dlSamePrincipal && dlAcceptorDeviceId ? { acceptor_device_id: dlAcceptorDeviceId } : {}),
             })
           : registerHandshakeWithRelay(db, capsule.handshake_id, dlP2PAuthToken ?? '', dlReceiverEmail)
 
         await registerPromise.then((result) => {
           if (!result.success) {
             console.error('[HANDSHAKE] Relay registration failed on buildForDownload:', result.error, '— handshake_id:', capsule.handshake_id)
+            dlRelayRegistration = { ok: false, error: dlResolveError ?? `the relay refused to register the handshake (${result.error ?? 'unknown error'})` }
           } else {
+            dlRelayRegistration = { ok: true }
             console.log('[HANDSHAKE] Relay registration succeeded on buildForDownload:', capsule.handshake_id)
             /* Same trigger as initiate relay reg — single-handshake retry for deferred context_sync. */
             retryDeferredInitialContextSyncForInternalHandshake(db, capsule.handshake_id, session, _getOidcToken)
@@ -1707,6 +1721,7 @@ export async function handleHandshakeRPC(
           // Initiate capsule is NOT sent via relay — only file/email/USB. Relay used after accept.
         }).catch((err: any) => {
           console.error('[HANDSHAKE] Relay registration threw on buildForDownload:', err?.message)
+          dlRelayRegistration = { ok: false, error: `relay registration failed (${err?.message ?? String(err)})` }
         })
       }
 
@@ -1716,6 +1731,7 @@ export async function handleHandshakeRPC(
         handshake_id: capsule.handshake_id,
         capsule_json: JSON.stringify(v4Download.wire),
         suggested_filename: `handshake_${localpart}_${shortHash}.beap`,
+        relay_registration: dlRelayRegistration,
       }
     }
 
@@ -2268,6 +2284,7 @@ export async function handleHandshakeRPC(
 
       if (localResult.success && (p2pAuthToken || getP2PConfig(db).use_coordination) && initiatorEmail) {
         setImmediate(async () => {
+         try {
           console.log('[ACCEPT-4] setImmediate RUNNING for:', handshake_id)
           console.log('[HANDSHAKE-DEBUG] setImmediate(post-accept relay) started for', handshake_id)
           const p2pConfig = getP2PConfig(db)
@@ -2300,33 +2317,34 @@ export async function handleHandshakeRPC(
               })
             : await registerHandshakeWithRelay(db, handshake_id, p2pAuthToken ?? '', initiatorEmail)
           console.log('[ACCEPT-6] Relay registration result:', JSON.stringify(regResult))
-          if (!regResult.success) {
+          const acceptRegistered = regResult.success === true
+          if (!acceptRegistered) {
             console.error('[HANDSHAKE] Relay registration failed on accept:', regResult.error, '— handshake_id:', handshake_id)
-            if (record.same_principal === true) {
-              const reason = regResult.error ?? 'RELAY_REGISTRATION_FAILED'
-              try {
-                updateHandshakeContextSyncPending(db, handshake_id, true)
-              } catch (e: any) {
-                console.warn('[HANDSHAKE] Failed to set context_sync_pending after relay reg failure:', e?.message ?? e)
-              }
-              console.log(
-                '[HANDSHAKE][INTERNAL_CONTEXT_SYNC_DEFERRED]',
-                JSON.stringify({ handshake_id, reason }),
-              )
-              setImmediate(() => {
-                retryDeferredInitialContextSyncForInternalHandshake(db, handshake_id, session, _getOidcToken)
-              })
-            } else {
-              console.log(
-                '[HANDSHAKE-DEBUG] Relay registration failed — skipping accept enqueue and context_sync for',
-                handshake_id,
-              )
+            // Visible on the row: the relay refused the registration. The accept capsule is still
+            // queued below (the outbound queue re-registers on a stale-registry 403 and retries), so
+            // the acceptance is not dropped; context_sync waits (context_sync_pending) until then.
+            recordHandshakeStepIssue(
+              handshake_id,
+              'accept_relay_registration',
+              `The relay did not register this handshake (${regResult.error ?? 'unknown error'}). ` +
+                'Your acceptance is queued and is sent when the relay accepts it. ' +
+                'Check that both devices are signed in to the same account and online.',
+            )
+            try {
+              updateHandshakeContextSyncPending(db, handshake_id, true)
+            } catch (e: any) {
+              console.warn('[HANDSHAKE] Failed to set context_sync_pending after relay reg failure:', e?.message ?? e)
             }
-            return
+            console.log(
+              '[HANDSHAKE][CONTEXT_SYNC_DEFERRED_RELAY_REG]',
+              JSON.stringify({ handshake_id, reason: regResult.error ?? 'RELAY_REGISTRATION_FAILED' }),
+            )
+          } else {
+            console.log('[HANDSHAKE] Relay registration succeeded on accept:', handshake_id)
+            clearHandshakeStepIssue(handshake_id, 'accept_relay_registration')
+            /* Trigger: post-accept relay register-handshake 200 — may unblock a prior deferred initial context_sync for this id. */
+            retryDeferredInitialContextSyncForInternalHandshake(db, handshake_id, session, _getOidcToken)
           }
-          console.log('[HANDSHAKE] Relay registration succeeded on accept:', handshake_id)
-          /* Trigger: post-accept relay register-handshake 200 — may unblock a prior deferred initial context_sync for this id. */
-          retryDeferredInitialContextSyncForInternalHandshake(db, handshake_id, session, _getOidcToken)
           // Enqueue accept capsule for relay delivery to initiator.
           //
           // The wire `p2p_endpoint` from the initiate is a routing hint, not a
@@ -2363,18 +2381,47 @@ export async function handleHandshakeRPC(
                   '[HANDSHAKE] Accept capsule enqueue blocked by internal relay guard:',
                   enqAccept.message,
                 )
+                recordHandshakeStepIssue(
+                  handshake_id,
+                  'accept_delivery',
+                  `Your acceptance could not be queued for delivery: ${enqAccept.message ?? 'the internal relay guard refused it'}. ` +
+                    'The other side does not know you accepted. Check that both devices show their pairing code as registered ' +
+                    '(Settings → Orchestrator mode), then revoke this handshake and start a new one.',
+                )
               } else {
                 console.log('[HANDSHAKE-DEBUG] Accept capsule enqueued, calling processOutboundQueue', handshake_id)
+                clearHandshakeStepIssue(handshake_id, 'accept_delivery')
               }
             } catch (err: any) {
               console.warn('[P2P] Enqueue accept capsule failed:', err?.message)
-              console.log('[HANDSHAKE-DEBUG] Accept capsule enqueue threw:', err?.message)
+              recordHandshakeStepIssue(
+                handshake_id,
+                'accept_delivery',
+                `Your acceptance could not be queued for delivery (${err?.message ?? String(err)}). ` +
+                  'The other side does not know you accepted. Revoke this handshake and start a new one.',
+              )
             }
           } else {
             console.warn(
               '[HANDSHAKE-DEBUG] Skipping accept capsule enqueue — no record.p2p_endpoint AND no coordination_url configured. Initiator will NOT receive the accept; the handshake will stall.',
               handshake_id,
             )
+            recordHandshakeStepIssue(
+              handshake_id,
+              'accept_delivery',
+              'Your acceptance was not sent: this device has no delivery route (no P2P endpoint and no coordination service URL). ' +
+                'Turn on coordination in Settings, then revoke this handshake and start a new one.',
+            )
+          }
+          if (!acceptRegistered) {
+            // Registration failed: context_sync stays deferred (context_sync_pending) and is retried
+            // with the relay; an internal handshake retries it once its relay identity is complete.
+            if (record.same_principal === true) {
+              setImmediate(() => {
+                retryDeferredInitialContextSyncForInternalHandshake(db, handshake_id, session, _getOidcToken)
+              })
+            }
+            return
           }
           // Enqueue context_sync AFTER the accept so the initiator always receives
           // the accept capsule first. The accept updates counterparty_public_key on the
@@ -2387,6 +2434,7 @@ export async function handleHandshakeRPC(
           console.log('[ACCEPT-9] Context sync result:', JSON.stringify(contextResult))
           console.log('[HANDSHAKE-DEBUG] tryEnqueueContextSync result:', handshake_id, contextResult)
           if (contextResult.success) {
+            clearHandshakeStepIssue(handshake_id, 'context_sync')
             console.log('[ACCEPT-10] Processing outbound queue')
             console.log('[HANDSHAKE-DEBUG] processOutboundQueue starting (coordination path)', handshake_id)
             processOutboundQueue(db, _getOidcToken)
@@ -2407,7 +2455,23 @@ export async function handleHandshakeRPC(
             console.log('[HANDSHAKE-DEBUG] context_sync deferred — internal relay endpoints incomplete', handshake_id)
           } else {
             console.warn('[P2P] context_sync enqueue skipped after accept:', contextResult.reason)
+            recordHandshakeStepIssue(
+              handshake_id,
+              'context_sync',
+              `The context exchange for this handshake could not be queued (${contextResult.message ?? contextResult.reason ?? 'unknown reason'}). ` +
+                'Use "Retry delivery" in the handshake detail; if it stays here, revoke the handshake and start a new one.',
+            )
           }
+         } catch (err: any) {
+          // Nothing in the post-accept relay flow may end silently (it runs after the RPC returned).
+          console.error('[HANDSHAKE] Post-accept relay flow failed:', handshake_id, err?.message ?? err)
+          recordHandshakeStepIssue(
+            handshake_id,
+            'post_accept',
+            `Sending your acceptance failed (${err?.message ?? String(err)}). ` +
+              'Check that this device is signed in and online, then use "Retry delivery" in the handshake detail.',
+          )
+         }
         })
       } else {
         console.log('[ACCEPT-SKIP] Post-accept flow NOT scheduled. Reason:', {
@@ -2423,6 +2487,14 @@ export async function handleHandshakeRPC(
             use_coordination: getP2PConfig(db).use_coordination,
             initiatorEmail: initiatorEmail || '(missing)',
           })
+          recordHandshakeStepIssue(
+            handshake_id,
+            'post_accept',
+            !initiatorEmail
+              ? 'Your acceptance was saved on this device but not sent: the sender\'s address is missing from the request. Ask the sender to create a new handshake.'
+              : 'Your acceptance was saved on this device but not sent: this device has no relay sign-in and coordination is turned off. ' +
+                  'Sign in and turn on coordination in Settings, then revoke this handshake and start a new one.',
+          )
         }
       }
 

@@ -8,6 +8,7 @@
  * keys and P2P bearer tokens stay in main; the hybrid seeds never leave hybridKeyStore.ts.
  */
 import type { HandshakeRecord } from './types'
+import { getHandshakeStepIssue, type HandshakeStepIssue } from './handshakeStepIssues'
 
 /** Members of HandshakeRecord that must never cross the main-process boundary. */
 export const HANDSHAKE_SECRET_FIELDS = [
@@ -21,7 +22,10 @@ export const HANDSHAKE_SECRET_FIELDS = [
 type SecretField = (typeof HANDSHAKE_SECRET_FIELDS)[number]
 
 /** A HandshakeRecord without its secret members; the secret keys are typed `never`. */
-export type HandshakeView = Omit<HandshakeRecord, SecretField> & { readonly [K in SecretField]?: never }
+export type HandshakeView = Omit<HandshakeRecord, SecretField> & { readonly [K in SecretField]?: never } & {
+  /** A background step of this handshake failed and nothing else reports it (see handshakeStepIssues). */
+  step_issue?: HandshakeStepIssue | null
+}
 
 export function toHandshakeView(record: HandshakeRecord): HandshakeView
 export function toHandshakeView(record: HandshakeRecord | null | undefined): HandshakeView | null
@@ -29,7 +33,9 @@ export function toHandshakeView(record: HandshakeRecord | null | undefined): Han
   if (!record) return null
   const view: Record<string, unknown> = { ...record }
   for (const field of HANDSHAKE_SECRET_FIELDS) delete view[field]
-  return view as HandshakeView
+  const issue = getHandshakeStepIssue(record.handshake_id)
+  if (issue) view.step_issue = issue
+  return view as unknown as HandshakeView
 }
 
 export function toHandshakeViews(records: ReadonlyArray<HandshakeRecord>): HandshakeView[] {

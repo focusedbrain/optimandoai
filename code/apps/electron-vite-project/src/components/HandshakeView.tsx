@@ -36,6 +36,8 @@ interface HandshakeRecord {
   p2p_endpoint?: string | null
   receiver_email?: string | null
   context_sync_pending?: boolean
+  /** A background step failed and nothing else reports it (main: handshakeStepIssues). */
+  step_issue?: { step: string; message: string; at: string } | null
   policy_selections?: { cloud_ai?: boolean; internal_ai?: boolean }
   same_principal?: boolean | null
   initiator_device_name?: string | null
@@ -304,6 +306,11 @@ export default function HandshakeView({
                     <StateBadge state={r.state} />
                   </span>
                 </div>
+                {r.step_issue?.message && (
+                  <div data-testid="handshake-row-step-issue" style={{ marginTop: '6px', fontSize: '11px', lineHeight: 1.4, color: '#ef4444' }}>
+                    ⚠ {r.step_issue.message}
+                  </div>
+                )}
                 {isHandshakeWaitingForVaultUnlock(r, vaultStatus.isUnlocked) && (
                   <div data-testid="handshake-row-vault-wait" style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <span style={{ fontSize: '11px', fontWeight: 600, color: '#f59e0b' }}>Waiting for vault unlock</span>

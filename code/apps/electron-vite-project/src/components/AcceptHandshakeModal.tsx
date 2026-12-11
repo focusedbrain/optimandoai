@@ -239,7 +239,10 @@ export default function AcceptHandshakeModal({
         contextOpts,
       )
 
-      if (result?.success !== false) {
+      if (!result) {
+        // No answer from the main process is not an acceptance.
+        setError('The desktop app did not answer the accept request. Check that it is running and signed in, then try again.')
+      } else if (result.success !== false) {
         try {
           localStorage.removeItem(`handshake-accept-draft-${record.handshake_id}`)
         } catch {

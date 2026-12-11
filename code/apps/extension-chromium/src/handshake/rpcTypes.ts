@@ -296,4 +296,9 @@ export interface HandshakeBuildForDownloadResponse {
   /** handshake_<recipient>_<first 8 hex of the core hash>.beap (handshake v4: the wire has no capsule_hash). */
   suggested_filename?: string | null
   error?: string
+  /**
+   * Relay registration done for the downloaded handshake. ok:false means the other
+   * device's acceptance cannot come back over the relay; null when no relay is used.
+   */
+  relay_registration?: { ok: true } | { ok: false; error: string } | null
 }

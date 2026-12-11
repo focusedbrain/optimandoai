@@ -315,6 +315,8 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
   const [actionDone, setActionDone] = useState<'sent' | 'downloaded' | null>(null)
   // Internal relay send: what the relay reported (shown on the success screen).
   const [relaySent, setRelaySent] = useState<{ title: string; message: string } | null>(null)
+  // Download: the relay could not register the handshake, so the acceptance cannot come back by relay.
+  const [downloadRelayWarning, setDownloadRelayWarning] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   // Pairing code typed by the user — stored as a digits-only string (≤6 chars).
@@ -524,6 +526,14 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
       anchor.click()
       document.body.removeChild(anchor)
       URL.revokeObjectURL(url)
+      const reg = result.relay_registration
+      setDownloadRelayWarning(
+        reg && reg.ok === false
+          ? `The relay could not register this handshake: ${reg.error}. When the other device accepts, ` +
+              'its acceptance cannot reach this device over the relay. Check that both devices are signed in and online, ' +
+              'then create a new handshake.'
+          : null,
+      )
       setActionDone('downloaded')
       onSuccess?.()
     } catch (err: any) {
@@ -613,10 +623,19 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
               ? 'Open the .beap file on your other device and accept it there.'
               : `Attach the .beap file to an email addressed to ${recipientEmail} and send it manually.`}
         </div>
+        {actionDone === 'downloaded' && downloadRelayWarning && (
+          <div
+            data-testid="handshake-download-relay-warning"
+            style={{ fontSize: '12px', color: t.errorText, lineHeight: 1.5, maxWidth: '300px' }}
+          >
+            ⚠️ {downloadRelayWarning}
+          </div>
+        )}
         <button
           onClick={() => {
             setActionDone(null)
             setRelaySent(null)
+            setDownloadRelayWarning(null)
             setTouched(false)
             setCounterpartyPairingCode('')
             setRecipientEmail('')

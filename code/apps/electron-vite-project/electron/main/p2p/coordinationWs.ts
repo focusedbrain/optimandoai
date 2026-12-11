@@ -1010,8 +1010,9 @@ export function createCoordinationWsClient(
             const db = getDb()
             const ssoSession = getSsoSession()
             if (!ssoSession) {
-              console.warn('[Coordination] No SSO session — ACKing without processing')
-              sendAck([msg.id])
+              // Not acknowledged: the relay keeps the capsule and delivers it again once this
+              // device is signed in (same as relayPull). ACKing here dropped it for good.
+              console.warn('[Coordination] No SSO session — capsule not processed and not acknowledged; the relay delivers it again after sign-in', msg.id)
               return
             }
             const capsuleMsg: CoordinationCapsuleMessage = {
