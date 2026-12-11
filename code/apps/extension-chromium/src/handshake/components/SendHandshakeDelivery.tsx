@@ -20,6 +20,7 @@ import { parsePolicyToMode } from '@shared/handshake/policyUtils'
 import type { ProfileContextItem } from '@shared/handshake/types'
 import { getVaultStatus } from '../../vault/api'
 import { internalRelayDeliveryOutcome } from '../internalRelayDelivery'
+import { resolveDeliveryMode, type DeliveryChoice, type DeliveryMode } from '../deliveryMode'
 import { OpenPrivacySettingsButton, PrivacyAttachSwitch, PrivacyOfferingEditor, usePrivacySettings } from './PrivacyOfferingEditor'
 import { pairingCodeRegistrationView, type PairingCodeRegistrationStatus } from '@shared/handshake/pairingCodeRegistration'
 import { SendOverview, sendContextSummary, sendPolicyLabel, type SendOverviewEditTarget } from './SendOverview'
@@ -28,8 +29,6 @@ export { sendContextSummary, sendPolicyLabel } from './SendOverview'
 // =============================================================================
 // Types
 // =============================================================================
-
-type DeliveryMode = 'api' | 'relay' | 'attachment'
 
 type Theme = 'standard' | 'pro' | 'dark'
 
@@ -306,12 +305,16 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
     onRequiresVaultChange?.(includeVaultProfiles && selectedProfileItems.length > 0)
   }, [includeVaultProfiles, selectedProfileItems.length, onRequiresVaultChange])
 
-  // Delivery mode — internal handshakes default to the relay push to the other device.
-  const [mode, setMode] = useState<DeliveryMode>(isInternalHandshake ? 'relay' : 'attachment')
+  // Delivery mode: derived from the internal flag (deliveryMode.ts). An internal handshake is
+  // "Send to my device" (relay push via handshake.initiate) unless the user explicitly picks the
+  // .beap download for it; a choice made before the form became internal does not carry over.
+  const [deliveryChoice, setDeliveryChoice] = useState<DeliveryChoice | null>(null)
+  const mode = resolveDeliveryMode(isInternalHandshake, deliveryChoice)
+  const setMode = (m: DeliveryMode) => setDeliveryChoice({ internal: isInternalHandshake, mode: m })
   useEffect(() => {
-    if (isInternalHandshake && mode === 'api') setMode('relay')
-    if (!isInternalHandshake && mode === 'relay') setMode('attachment')
-  }, [isInternalHandshake, mode])
+    // Becoming internal (or not) drops the earlier explicit choice.
+    setDeliveryChoice(null)
+  }, [isInternalHandshake])
 
   // Shared fields
   const [recipientEmail, setRecipientEmail] = useState(() => (lockedRecipientEmail?.trim() ? lockedRecipientEmail.trim() : ''))
@@ -666,14 +669,14 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
         }}
       >
         <span style={{ fontSize: '48px' }}>{actionDone === 'sent' ? '✅' : '📥'}</span>
-        <div style={{ fontSize: '16px', fontWeight: 700, color: t.text }}>
-          {actionDone === 'sent' ? (relaySent?.title ?? 'Handshake sent!') : 'Capsule downloaded!'}
+        <div data-testid="handshake-delivery-title" style={{ fontSize: '16px', fontWeight: 700, color: t.text }}>
+          {actionDone === 'sent' ? (relaySent?.title ?? 'Handshake sent!') : 'Capsule file created'}
         </div>
         <div data-testid="handshake-delivery-result" style={{ fontSize: '12px', color: t.muted, lineHeight: 1.5, maxWidth: '280px' }}>
           {actionDone === 'sent'
             ? (relaySent?.message ?? `Handshake email delivered to ${recipientEmail}. It will be active once they accept.`)
             : isInternalHandshake
-              ? 'Open the .beap file on your other device and accept it there.'
+              ? 'Nothing was sent to your other device. Save the .beap file, open it on your other device and accept it there.'
               : `Attach the .beap file to an email addressed to ${recipientEmail} and send it manually.`}
         </div>
         {actionDone === 'downloaded' && downloadRelayWarning && (
