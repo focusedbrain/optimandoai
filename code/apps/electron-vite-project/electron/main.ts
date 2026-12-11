@@ -38,6 +38,7 @@ import { registerOrchestratorIPC } from './main/orchestrator/ipc'
 import { broadcastOrchestratorModeChanged } from './main/orchestrator/broadcastModeChange'
 import {
   ensurePairingCodeRegistered,
+  getPairingCodeRegistrationStatus,
   getInstanceId,
   getOrchestratorMode,
   isSandboxMode,
@@ -9489,7 +9490,10 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
     // GET /api/orchestrator/mode — persisted host/sandbox role (extension RPC; X-Launch-Secret)
     httpApp.get('/api/orchestrator/mode', (_req, res) => {
       try {
-        res.json({ ok: true as const, config: getOrchestratorMode() })
+        res.json({
+          ok: true as const,
+          config: { ...getOrchestratorMode(), pairingCodeRegistration: getPairingCodeRegistrationStatus() },
+        })
       } catch (error: any) {
         console.error('[HTTP-ORCHESTRATOR] Error in mode GET:', error)
         res.status(500).json({ ok: false as const, error: error.message || 'Failed to read mode config' })
@@ -9530,7 +9534,7 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
     httpApp.post('/api/orchestrator/regenerate-pairing-code', async (_req, res) => {
       try {
         const pairingCode = await regeneratePairingCode()
-        res.json({ ok: true as const, pairingCode })
+        res.json({ ok: true as const, pairingCode, pairingCodeRegistration: getPairingCodeRegistrationStatus() })
       } catch (error: any) {
         console.error('[HTTP-ORCHESTRATOR] Error in regenerate-pairing-code:', error)
         res.status(500).json({ ok: false as const, error: error?.message || 'Failed to regenerate pairing code' })
@@ -9547,7 +9551,10 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
     // GET /api/orchestrator/mode-config — legacy alias (same payload as /api/orchestrator/mode)
     httpApp.get('/api/orchestrator/mode-config', (_req, res) => {
       try {
-        res.json({ ok: true as const, config: getOrchestratorMode() })
+        res.json({
+          ok: true as const,
+          config: { ...getOrchestratorMode(), pairingCodeRegistration: getPairingCodeRegistrationStatus() },
+        })
       } catch (error: any) {
         console.error('[HTTP-ORCHESTRATOR] Error in mode-config GET:', error)
         res.status(500).json({ ok: false as const, error: error.message || 'Failed to read mode config' })
@@ -11852,26 +11859,25 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
      * Returns:
      *   - 'inserted' / 'idempotent' on 201 / 200
      *   - 'collision' on 409 (caller picks a new code and retries)
-     *   - 'unavailable' for any other failure (no token, no URL, network, 5xx)
-     *
-     * The 'unavailable' bucket is intentionally broad: pairing codes are
-     * a best-effort registration and a missing server-side row never blocks
-     * local handshake handling. Background retries pick up where this
-     * leaves off.
+     *   - { result: 'unavailable', reason, retryable } for any other outcome;
+     *     the store records it as 'pending' (retryable: no token, network, 5xx)
+     *     or 'failed' (a definite refusal) and the reason is shown next to the
+     *     code in Settings. Background retries pick up where this leaves off.
      */
     const orchestratorPairingCodeRegistrar: PairingCodeRegistrar = async (pairingCode) => {
+      const unavailable = (reason: string, retryable = true) => ({ result: 'unavailable' as const, reason, retryable })
       try {
         const handshakeDb = getHandshakeDb()
-        if (!handshakeDb) return 'unavailable'
+        if (!handshakeDb) return unavailable('this device is not signed in yet (the handshake database is not open)')
         const token = await getOidcToken()
-        if (!token?.trim()) return 'unavailable'
+        if (!token?.trim()) return unavailable('this device is not signed in to the coordination service')
         const coordUrl = getP2PConfig(handshakeDb).coordination_url?.trim()
-        if (!coordUrl) return 'unavailable'
+        if (!coordUrl) return unavailable('no coordination service URL is set on this device', false)
 
         // user_id must match token.sub (the coordination service enforces this).
         const session = await ensureSession().catch(() => null)
         const userId = session?.userInfo?.sub?.trim()
-        if (!userId) return 'unavailable'
+        if (!userId) return unavailable('the signed-in account could not be read')
 
         const deviceConfig = getOrchestratorMode()
         const url = `${coordUrl.replace(/\/$/, '')}/api/coordination/register-pairing-code`
@@ -11894,9 +11900,11 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
           return res.status === 201 ? 'inserted' : 'idempotent'
         }
         if (res.status === 409) return 'collision'
-        return 'unavailable'
-      } catch {
-        return 'unavailable'
+        if (res.status === 401) return unavailable('the coordination service did not accept the sign-in (HTTP 401); sign in again')
+        if (res.status >= 500) return unavailable(`the coordination service is not available (HTTP ${res.status})`)
+        return unavailable(`the coordination service refused the code (HTTP ${res.status})`, false)
+      } catch (err: any) {
+        return unavailable(`the coordination service could not be reached (${err?.message ?? String(err)})`)
       }
     }
     setPairingCodeRegistrar(orchestratorPairingCodeRegistrar)

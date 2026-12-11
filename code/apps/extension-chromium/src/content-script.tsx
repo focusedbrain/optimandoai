@@ -16,6 +16,7 @@ import { assertBeapTabImportPayload } from './beap-messages/beapSessionBridgeGua
 import { BEAP_EDIT_SESSION_IMPORT_TYPE } from './beap-messages/beapSessionEditBridge'
 import { BEAP_RUN_AUTOMATION_TYPE } from './beap-messages/beapSessionRunBridge'
 import { electronRpc } from './rpc/electronRpc'
+import { pairingCodeRegistrationView, isPairingCodeRegistrationStatus } from '@shared/handshake/pairingCodeRegistration'
 import {
   globalSessionContextStorageKeys,
   logGlobalContextSessionKey,
@@ -31454,6 +31455,9 @@ ${pageText}
                         data-testid="this-device-pairing-code-status"
                         style="font-size:11px;line-height:1.2;color:var(--cs-muted);"></span>
                 </div>
+                <div id="this-device-pairing-code-registration"
+                     data-testid="this-device-pairing-code-registration"
+                     style="font-size:11px;margin-top:6px;line-height:1.4;color:var(--cs-muted);"></div>
                 <div style="font-size:10px;color:var(--cs-muted);margin-top:6px;line-height:1.4;">
                   Read this code aloud or write it down to pair your other device for internal handshakes.
                 </div>
@@ -31917,7 +31921,9 @@ ${pageText}
       const pairingCodeEl = document.getElementById('this-device-pairing-code')
       const regenerateBtn = document.getElementById('this-device-regenerate-button') as HTMLButtonElement | null
       const pairingCodeStatusEl = document.getElementById('this-device-pairing-code-status')
+      const pairingCodeRegistrationEl = document.getElementById('this-device-pairing-code-registration')
       let currentPairingCode = ''
+      let pairingRegistrationPoll: ReturnType<typeof setInterval> | null = null
       let pairingStatusTimer: ReturnType<typeof setTimeout> | null = null
 
       let userTier = 'free'
@@ -32219,6 +32225,18 @@ ${pageText}
         }
       }
 
+      /** Show whether the coordination service has the code on record (else it cannot be used yet). */
+      function setPairingCodeRegistration(raw: unknown) {
+        if (!pairingCodeRegistrationEl) return
+        const status = isPairingCodeRegistrationStatus(raw) ? raw : null
+        const view = pairingCodeRegistrationView(currentPairingCode, status)
+        const th = csTheme()
+        pairingCodeRegistrationEl.textContent = view.text
+        pairingCodeRegistrationEl.style.color =
+          view.kind === 'success' ? th.successText : view.kind === 'error' ? th.errorText : th.muted
+        pairingCodeRegistrationEl.dataset.usable = view.usable ? 'true' : 'false'
+      }
+
       function cachePairingCode(code: string) {
         if (!/^[0-9]{6}$/.test(code)) return
         try {
@@ -32235,16 +32253,27 @@ ${pageText}
       async function refreshPairingCodeFromRpc() {
         try {
           const res = await electronRpc('orchestrator.getMode', undefined, 8_000)
-          const data = res?.data as { ok?: boolean; config?: { pairingCode?: unknown } } | undefined
+          const data = res?.data as { ok?: boolean; config?: { pairingCode?: unknown; pairingCodeRegistration?: unknown } } | undefined
           if (!res?.success || !data || data.ok !== true || !data.config) {
+            if (pairingCodeRegistrationEl) {
+              pairingCodeRegistrationEl.textContent =
+                'The registration state of this code could not be read from the desktop app. Check that the desktop app is running.'
+              pairingCodeRegistrationEl.style.color = csTheme().errorText
+            }
             return
           }
           const fetched = typeof data.config.pairingCode === 'string' ? data.config.pairingCode.trim() : ''
           if (!/^[0-9]{6}$/.test(fetched)) return
           setPairingCodeDisplay(fetched)
           cachePairingCode(fetched)
+          setPairingCodeRegistration(data.config.pairingCodeRegistration)
         } catch (err) {
           console.debug('[OrchestratorMode] getMode RPC failed (display-only):', err)
+          if (pairingCodeRegistrationEl) {
+            pairingCodeRegistrationEl.textContent =
+              'The registration state of this code could not be read from the desktop app. Check that the desktop app is running.'
+            pairingCodeRegistrationEl.style.color = csTheme().errorText
+          }
         }
       }
 
@@ -32258,7 +32287,7 @@ ${pageText}
         setPairingCodeStatus('', 'muted', null)
         try {
           const res = await electronRpc('orchestrator.regeneratePairingCode', undefined, 12_000)
-          const data = res?.data as { ok?: boolean; pairingCode?: unknown; error?: unknown } | undefined
+          const data = res?.data as { ok?: boolean; pairingCode?: unknown; pairingCodeRegistration?: unknown; error?: unknown } | undefined
           if (!res?.success || !data || data.ok !== true) {
             const errMsg =
               (data && typeof data.error === 'string' && data.error) ||
@@ -32272,6 +32301,7 @@ ${pageText}
           }
           setPairingCodeDisplay(next)
           cachePairingCode(next)
+          setPairingCodeRegistration(data.pairingCodeRegistration)
           setPairingCodeStatus('New code generated', 'success', 2000)
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
@@ -32292,7 +32322,19 @@ ${pageText}
         loadFromStorage()
         const cached = readLsBlob().pairingCode
         setPairingCodeDisplay(cached || '')
+        setPairingCodeRegistration(null)
         void refreshPairingCodeFromRpc()
+        // Keep the registration state current while the card is open (it changes as
+        // sign-in completes or the service becomes reachable).
+        if (pairingRegistrationPoll) clearInterval(pairingRegistrationPoll)
+        pairingRegistrationPoll = setInterval(() => {
+          if (!pairingCodeRegistrationEl || !pairingCodeRegistrationEl.isConnected) {
+            if (pairingRegistrationPoll) clearInterval(pairingRegistrationPoll)
+            pairingRegistrationPoll = null
+            return
+          }
+          void refreshPairingCodeFromRpc()
+        }, 15_000)
         void applyInternalHandshakeLockAsync()
       }
 

@@ -990,7 +990,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
             ) : (
               <div style={{ marginTop: '5px', fontSize: '11px', color: t.muted, lineHeight: 1.4 }}>
                 Type the 6-digit code shown on the other device's Settings → Orchestrator mode.
-                The receiver will type their own code on their device to confirm acceptance.
+                The other device checks the code itself when you accept there.
               </div>
             )}
           </div>

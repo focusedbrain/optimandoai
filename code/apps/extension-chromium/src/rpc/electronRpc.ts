@@ -18,6 +18,7 @@
 // ============================================================================
 
 import { z } from 'zod'
+import type { PairingCodeRegistrationStatus } from '@shared/handshake/pairingCodeRegistration'
 
 /** Keep in sync with `electron/main/llm/types.ts` (`LocalLlmRuntimeInfo`). */
 export interface LlmLocalRuntimeInfo {
@@ -292,6 +293,8 @@ export interface OrchestratorMode {
   /** 6-digit decimal pairing code, stored without a dash (e.g. "482917"). */
   pairingCode: string
   connectedPeers: unknown[]
+  /** Whether the coordination service has the code on record; absent from older desktop builds. */
+  pairingCodeRegistration?: PairingCodeRegistrationStatus
 }
 
 /** Full response envelope of `orchestrator.getMode`. */
@@ -328,7 +331,7 @@ const OrchestratorSetMode = {
  * is unreachable the new code takes effect locally.
  */
 export type OrchestratorRegeneratePairingCodeResponse =
-  | { ok: true; pairingCode: string }
+  | { ok: true; pairingCode: string; pairingCodeRegistration?: PairingCodeRegistrationStatus }
   | { ok: false; error?: string }
 
 const OrchestratorRegeneratePairingCode = {

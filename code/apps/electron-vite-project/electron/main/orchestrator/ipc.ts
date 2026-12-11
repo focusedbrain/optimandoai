@@ -6,6 +6,7 @@ import { ipcMain } from 'electron'
 import {
   getOrchestratorMode,
   regeneratePairingCode,
+  getPairingCodeRegistrationStatus,
   removeConnectedPeer,
   setDeviceName,
   setOrchestratorMode,
@@ -45,7 +46,7 @@ export function registerOrchestratorIPC(): void {
     } catch (e) {
       console.warn('[Orchestrator IPC] sandboxTopologyKind failed:', e)
     }
-    return { ...base, ledgerProvesInternalSandboxToHost, ledgerProvesLocalHostPeerSandbox, sandboxTopologyKind }
+    return { ...base, pairingCodeRegistration: getPairingCodeRegistrationStatus(), ledgerProvesInternalSandboxToHost, ledgerProvesLocalHostPeerSandbox, sandboxTopologyKind }
   })
 
   ipcMain.handle('orchestrator:setMode', async (_event, config: OrchestratorModeConfig) => {
@@ -82,13 +83,14 @@ export function registerOrchestratorIPC(): void {
       deviceName: c.deviceName,
       mode: c.mode,
       pairingCode: c.pairingCode,
+      pairingCodeRegistration: getPairingCodeRegistrationStatus(),
     }
   })
 
   ipcMain.handle('orchestrator:regeneratePairingCode', async () => {
     try {
       const pairingCode = await regeneratePairingCode()
-      return { ok: true as const, pairingCode }
+      return { ok: true as const, pairingCode, pairingCodeRegistration: getPairingCodeRegistrationStatus() }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err)
       console.warn('[Orchestrator IPC] regeneratePairingCode failed:', message)

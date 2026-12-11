@@ -13,6 +13,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { app } from 'electron'
+import type { PairingCodeRegistrationStatus } from '../../../../../packages/shared/src/handshake/pairingCodeRegistration'
 
 const FILE_NAME = 'orchestrator-mode.json'
 
@@ -67,14 +68,54 @@ export interface OrchestratorModeConfig {
  * Returning `'inserted' | 'idempotent'` means the code is now owned by this
  * device. `'collision'` means the code is already held by another device on
  * the same account and the caller should retry with a new code.
- * `'unavailable'` means the registrar is not configured / network down — the
- * caller may still persist locally and retry registration later.
+ * `{ result: 'unavailable', reason, retryable }` means the code could not be
+ * registered now; `reason` is shown to the user next to the code. `retryable`
+ * (default true) marks a cause that clears by itself (sign-in pending, network,
+ * 5xx); false marks a definite refusal by the service.
  */
-export type PairingCodeRegistrar = (
-  pairingCode: string,
-) => Promise<'inserted' | 'idempotent' | 'collision' | 'unavailable'>
+export type PairingCodeRegistrarResult =
+  | 'inserted'
+  | 'idempotent'
+  | 'collision'
+  | { result: 'unavailable'; reason: string; retryable?: boolean }
+
+export type PairingCodeRegistrar = (pairingCode: string) => Promise<PairingCodeRegistrarResult>
 
 let pairingCodeRegistrar: PairingCodeRegistrar | null = null
+
+let pairingCodeRegistrationStatus: PairingCodeRegistrationStatus | null = null
+
+function setRegistrationStatus(next: Omit<PairingCodeRegistrationStatus, 'updatedAt'>): void {
+  const prev = pairingCodeRegistrationStatus
+  pairingCodeRegistrationStatus = { ...next, updatedAt: Date.now() }
+  if (!prev || prev.state !== next.state || prev.code !== next.code || prev.reason !== next.reason) {
+    console.log('[OrchestratorMode] pairing-code registration:', next.state, next.reason ?? '')
+  }
+}
+
+/**
+ * Registration state of the current pairing code (exposed through getDeviceInfo /
+ * getMode). A status recorded for an older code reads as pending for the new one.
+ */
+export function getPairingCodeRegistrationStatus(): PairingCodeRegistrationStatus {
+  const code = getPairingCode()
+  const s = pairingCodeRegistrationStatus
+  if (s && s.code === code) return s
+  return {
+    state: 'pending',
+    code,
+    reason: pairingCodeRegistrar
+      ? 'registration with the coordination service has not finished yet'
+      : 'this device has not connected to the coordination service yet (sign in to start it)',
+    updatedAt: s?.updatedAt ?? Date.now(),
+  }
+}
+
+/** Test-only: forget the remembered registration. */
+export function _resetPairingCodeRegistrationForTests(): void {
+  pairingCodeRegistrationStatus = null
+  lastRegisteredPairingCode = null
+}
 
 export function setPairingCodeRegistrar(fn: PairingCodeRegistrar | null): void {
   pairingCodeRegistrar = fn
@@ -337,8 +378,12 @@ let lastRegisteredPairingCode: string | null = null
  *   - If the registrar reports a collision, generate a new code and retry up
  *     to MAX_REGISTRATION_ATTEMPTS times. Each successful insert replaces the
  *     prior `(user, *) → instance` row server-side.
- *   - If the registrar is unavailable (no token / network), persist whatever
- *     we have and return; a later call will retry.
+ *   - If the registrar is unavailable (no token / network), keep the code and
+ *     record status 'pending' (or 'failed' for a definite refusal) with the
+ *     reason; a later call retries.
+ *
+ * Every outcome is recorded in the registration status shown next to the code
+ * (getPairingCodeRegistrationStatus); none ends only in a console line.
  *
  * Returns the code that ended up being registered (or attempted last).
  */
@@ -350,19 +395,24 @@ export async function ensurePairingCodeRegistered(): Promise<string> {
   if (current === lastRegisteredPairingCode) return current
 
   for (let attempt = 0; attempt < MAX_REGISTRATION_ATTEMPTS; attempt += 1) {
-    let result: 'inserted' | 'idempotent' | 'collision' | 'unavailable'
+    let result: PairingCodeRegistrarResult
     try {
       result = await pairingCodeRegistrar(current)
     } catch (err) {
-      console.warn('[OrchestratorMode] pairing-code registrar threw:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      setRegistrationStatus({ state: 'failed', code: current, reason: `registration failed with an error (${msg})` })
       return current
     }
     if (result === 'inserted' || result === 'idempotent') {
       lastRegisteredPairingCode = current  // remember success; skip on next tick
+      setRegistrationStatus({ state: 'registered', code: current })
       return current
     }
-    if (result === 'unavailable') {
-      // Network / auth not ready yet — keep the local code, retry later.
+    if (result !== 'collision') {
+      // Not registered now — keep the local code and say why; a later call retries.
+      const reason = typeof result === 'object' && result.reason ? result.reason : 'the coordination service is not reachable'
+      const retryable = typeof result === 'object' ? result.retryable !== false : true
+      setRegistrationStatus({ state: retryable ? 'pending' : 'failed', code: current, reason })
       return current
     }
     // collision — pick a new code and try again; reset cache so the new code
@@ -373,9 +423,11 @@ export async function ensurePairingCodeRegistered(): Promise<string> {
     current = next
   }
 
-  console.warn(
-    '[OrchestratorMode] pairing-code registration: all retries collided; persisting locally anyway',
-  )
+  setRegistrationStatus({
+    state: 'failed',
+    code: current,
+    reason: `every new code was already in use on this account (${MAX_REGISTRATION_ATTEMPTS} attempts); press Regenerate to try again`,
+  })
   return current
 }
 

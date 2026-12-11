@@ -8,6 +8,11 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  pairingCodeRegistrationView,
+  isPairingCodeRegistrationStatus,
+  type PairingCodeRegistrationStatus,
+} from '@shared/handshake/pairingCodeRegistration'
 
 export interface ThisDeviceCardProps {
   /** Local device name (from orchestratorMode.getDeviceInfo). */
@@ -16,6 +21,8 @@ export interface ThisDeviceCardProps {
   mode: 'host' | 'sandbox'
   /** Local 6-digit pairing code (decimal digits, no dash; "" if not yet generated). */
   pairingCode: string
+  /** Registration of the code with the coordination service (from getDeviceInfo). */
+  registration?: PairingCodeRegistrationStatus | null
 }
 
 /** Insert a dash after the third digit purely for display. Falls back to "—" when empty. */
@@ -26,8 +33,9 @@ function formatPairingCode(code: string): string {
   return `${digits.slice(0, 3)}-${digits.slice(3)}`
 }
 
-export default function ThisDeviceCard({ deviceName, mode, pairingCode }: ThisDeviceCardProps) {
+export default function ThisDeviceCard({ deviceName, mode, pairingCode, registration }: ThisDeviceCardProps) {
   const [displayedCode, setDisplayedCode] = useState(pairingCode)
+  const [registrationState, setRegistrationState] = useState<PairingCodeRegistrationStatus | null>(registration ?? null)
   const [regenerating, setRegenerating] = useState(false)
   const [confirmation, setConfirmation] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -37,6 +45,38 @@ export default function ThisDeviceCard({ deviceName, mode, pairingCode }: ThisDe
   useEffect(() => {
     setDisplayedCode(pairingCode)
   }, [pairingCode])
+
+  useEffect(() => {
+    setRegistrationState(registration ?? null)
+  }, [registration])
+
+  // Keep the registration state current while the card is shown.
+  useEffect(() => {
+    const bridge = (window as unknown as {
+      orchestratorMode?: { getDeviceInfo?: () => Promise<{ pairingCode?: string; pairingCodeRegistration?: unknown } | null> }
+    }).orchestratorMode
+    if (!bridge?.getDeviceInfo) return
+    let cancelled = false
+    const poll = () => {
+      void bridge.getDeviceInfo!()
+        .then((info) => {
+          if (cancelled || !info) return
+          if (typeof info.pairingCode === 'string' && info.pairingCode) setDisplayedCode(info.pairingCode)
+          if (isPairingCodeRegistrationStatus(info.pairingCodeRegistration)) setRegistrationState(info.pairingCodeRegistration)
+        })
+        .catch(() => {
+          /* the status line keeps saying the code is not usable yet */
+        })
+    }
+    poll()
+    const id = setInterval(poll, 15_000)
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
+  }, [])
+
+  const registrationView = pairingCodeRegistrationView(displayedCode, registrationState)
 
   useEffect(() => {
     return () => {
@@ -55,7 +95,7 @@ export default function ThisDeviceCard({ deviceName, mode, pairingCode }: ThisDe
     try {
       const bridge = (window as unknown as {
         orchestratorMode?: {
-          regeneratePairingCode?: () => Promise<{ ok: boolean; pairingCode?: string; error?: string }>
+          regeneratePairingCode?: () => Promise<{ ok: boolean; pairingCode?: string; pairingCodeRegistration?: unknown; error?: string }>
         }
       }).orchestratorMode
       if (!bridge?.regeneratePairingCode) {
@@ -66,6 +106,7 @@ export default function ThisDeviceCard({ deviceName, mode, pairingCode }: ThisDe
         throw new Error(res?.error || 'Failed to regenerate pairing code')
       }
       setDisplayedCode(res.pairingCode)
+      setRegistrationState(isPairingCodeRegistrationStatus(res.pairingCodeRegistration) ? res.pairingCodeRegistration : null)
       setConfirmation('New code generated')
       if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current)
       fadeTimerRef.current = setTimeout(() => setConfirmation(null), 2000)
@@ -155,6 +196,23 @@ export default function ThisDeviceCard({ deviceName, mode, pairingCode }: ThisDe
         }}
       >
         {formatPairingCode(displayedCode)}
+      </div>
+      <div
+        data-testid="this-device-pairing-code-registration"
+        data-usable={registrationView.usable ? 'true' : 'false'}
+        style={{
+          marginTop: '8px',
+          fontSize: '12px',
+          lineHeight: 1.5,
+          color:
+            registrationView.kind === 'success'
+              ? 'var(--success-dark, #10b981)'
+              : registrationView.kind === 'error'
+                ? 'var(--color-danger, #f87171)'
+                : 'var(--color-text-muted)',
+        }}
+      >
+        {registrationView.text}
       </div>
 
       <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>

@@ -58,7 +58,14 @@ declare global {
       getMode: () => Promise<OrchestratorModeConfig>
       setMode: (config: OrchestratorModeConfig) => Promise<{ ok: boolean; error?: string }>
       setDeviceName: (name: string) => Promise<void>
-      getDeviceInfo: () => Promise<{ instanceId: string; deviceName: string; mode: string; pairingCode: string }>
+      getDeviceInfo: () => Promise<{
+        instanceId: string
+        deviceName: string
+        mode: string
+        pairingCode: string
+        /** Whether the coordination service has this code on record (else it cannot be used yet). */
+        pairingCodeRegistration: { state: 'registered' | 'pending' | 'failed'; code: string; reason?: string; updatedAt: number }
+      }>
       getConnectedPeers: () => Promise<ConnectedPeer[]>
       removePeer: (instanceId: string) => Promise<void>
       regeneratePairingCode: () => Promise<{ ok: boolean; pairingCode?: string; error?: string }>

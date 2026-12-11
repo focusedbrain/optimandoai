@@ -71,6 +71,48 @@ describe('ThisDeviceCard', () => {
     expect(html).toMatch(/data-testid="this-device-regenerate-button"/)
   })
 
+  it('shows the registration state next to the code: registered, pending with reason, failed with reason', () => {
+    const now = Date.now()
+    const registered = renderToStaticMarkup(
+      <ThisDeviceCard deviceName="A" mode="host" pairingCode="482917" registration={{ state: 'registered', code: '482917', updatedAt: now }} />,
+    )
+    expect(registered).toContain('data-testid="this-device-pairing-code-registration"')
+    expect(registered).toContain('data-usable="true"')
+    expect(registered).toContain('Registered. Your other device can use this code now.')
+
+    const pending = renderToStaticMarkup(
+      <ThisDeviceCard
+        deviceName="A"
+        mode="host"
+        pairingCode="482917"
+        registration={{ state: 'pending', code: '482917', reason: 'this device is not signed in to the coordination service', updatedAt: now }}
+      />,
+    )
+    expect(pending).toContain('data-usable="false"')
+    expect(pending).toContain('This code cannot be used yet: this device is not signed in to the coordination service.')
+
+    const failed = renderToStaticMarkup(
+      <ThisDeviceCard
+        deviceName="A"
+        mode="host"
+        pairingCode="482917"
+        registration={{ state: 'failed', code: '482917', reason: 'every new code was already in use on this account (5 attempts); press Regenerate to try again', updatedAt: now }}
+      />,
+    )
+    expect(failed).toContain('data-usable="false"')
+    expect(failed).toContain('This code cannot be used: every new code was already in use')
+  })
+
+  it('without a status (or a status for another code) says the code cannot be used yet', () => {
+    const none = renderToStaticMarkup(<ThisDeviceCard deviceName="A" mode="host" pairingCode="482917" />)
+    expect(none).toContain('data-usable="false"')
+    expect(none).toContain('It cannot be used on your other device yet.')
+    const stale = renderToStaticMarkup(
+      <ThisDeviceCard deviceName="A" mode="host" pairingCode="482917" registration={{ state: 'registered', code: '111111', updatedAt: Date.now() }} />,
+    )
+    expect(stale).toContain('data-usable="false"')
+  })
+
   it('exposes the correct preload bridge on the window contract (smoke check)', () => {
     // Surface-level guarantee that the production component reaches for the
     // `orchestratorMode.regeneratePairingCode` bridge on click. We don't drive a
