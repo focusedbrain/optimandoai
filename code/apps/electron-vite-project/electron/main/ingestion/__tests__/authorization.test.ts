@@ -147,16 +147,18 @@ describe('Execution Authorization Gate (per-tap consent)', () => {
     if (!result.authorized) expect(result.reason).toBe('PARAMETER_CONSTRAINT_VIOLATION')
   })
 
-  test('expired handshake → HANDSHAKE_INACTIVE (defense-in-depth)', () => {
+  test('G1: an ACTIVE handshake past expires_at is still active (an established handshake never lapses by time)', () => {
     db.prepare(`UPDATE handshakes SET expires_at = ? WHERE handshake_id = ?`).run(
       new Date(Date.now() - 86400000).toISOString(),
       HS,
     )
+    const state = db.prepare(`SELECT state, expires_at FROM handshakes WHERE handshake_id = ?`).get(HS) as any
+    expect(state.state).toBe('ACTIVE')
+    expect(Date.parse(state.expires_at)).toBeLessThan(Date.now())
     const req = makeRequest()
     const consentId = consentFor(req)
     const result = authorizeToolInvocation(db, { ...req, consent_ref: consentId })
-    expect(result.authorized).toBe(false)
-    if (!result.authorized) expect(result.reason).toBe('HANDSHAKE_INACTIVE')
+    expect(result.authorized).toBe(true)
   })
 
   test('pending handshake → HANDSHAKE_INACTIVE', () => {

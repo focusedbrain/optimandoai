@@ -103,6 +103,9 @@ function snapshotFiles() {
   }
 }
 
+/** Fresh module loads (vi.resetModules) take seconds under the full parallel run. */
+const MODULE_LOAD_TIMEOUT_MS = 30_000
+
 describe('EXTERNAL_MAIL_PARKED — main process', () => {
   let logs: string[]
   let timers: ReturnType<typeof captureTimers>
@@ -126,6 +129,9 @@ describe('EXTERNAL_MAIL_PARKED — main process', () => {
     timers.clear()
     vi.restoreAllMocks()
     setExternalMailParkedForTests(false)
+    // Also here, not only in the test's finally: a test that ran out of time must not leave
+    // the remote-changes switch on for the next one.
+    delete process.env.WRDESK_ALLOW_REMOTE_MAIL_CHANGES
   })
 
   it('the switch file sets EXTERNAL_MAIL_PARKED = true', () => {
@@ -165,7 +171,7 @@ describe('EXTERNAL_MAIL_PARKED — main process', () => {
     // account file (no "Loaded N accounts" line), and both files are byte-for-byte unchanged.
     expect(logs.some((l) => l.startsWith('[EmailGateway] Loaded'))).toBe(false)
     expect(snapshotFiles()).toEqual(before)
-  })
+  }, MODULE_LOAD_TIMEOUT_MS)
 
   it('while parked: sync, providers, tokens, OAuth, deletions and remote changes all fail closed', async () => {
     setExternalMailParkedForTests(true)
@@ -214,7 +220,7 @@ describe('EXTERNAL_MAIL_PARKED — main process', () => {
     } finally {
       delete process.env.WRDESK_ALLOW_REMOTE_MAIL_CHANGES
     }
-  })
+  }, MODULE_LOAD_TIMEOUT_MS)
 
   it('switch off: the old start-up behaviour is unchanged (mail timers, real handlers, account load, auto-sync loop)', async () => {
     setExternalMailParkedForTests(false)
@@ -247,5 +253,5 @@ describe('EXTERNAL_MAIL_PARKED — main process', () => {
 
     const { remoteMailChangesReadyToSend } = await import('../mailSafetySwitch')
     expect(remoteMailChangesReadyToSend(makeDb())).toBe(false) // mail safety switch itself still OFF by default
-  })
+  }, MODULE_LOAD_TIMEOUT_MS)
 })
