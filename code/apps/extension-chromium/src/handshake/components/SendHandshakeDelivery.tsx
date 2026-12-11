@@ -5,6 +5,9 @@
  *
  * Delivery modes:
  *  - "Email via API"        → Send directly using a connected mailbox (API send).
+ *  - "Send to my device"    → Internal handshakes only: push through the coordination
+ *                             relay to the device with the typed pairing code. Needs no
+ *                             email account; offered even while external mail is parked.
  *  - "Email as attachment"  → Download .beap capsule; recipient copies the email template.
  */
 
@@ -16,12 +19,13 @@ import { buildInitiateContextOptions } from '../buildInitiateContextOptions'
 import { parsePolicyToMode } from '@shared/handshake/policyUtils'
 import type { ProfileContextItem } from '@shared/handshake/types'
 import { getVaultStatus } from '../../vault/api'
+import { internalRelayDeliveryOutcome } from '../internalRelayDelivery'
 
 // =============================================================================
 // Types
 // =============================================================================
 
-type DeliveryMode = 'api' | 'attachment'
+type DeliveryMode = 'api' | 'relay' | 'attachment'
 
 type Theme = 'standard' | 'pro' | 'dark'
 
@@ -290,8 +294,12 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
     onRequiresVaultChange?.(includeVaultProfiles && selectedProfileItems.length > 0)
   }, [includeVaultProfiles, selectedProfileItems.length, onRequiresVaultChange])
 
-  // Delivery mode
-  const [mode, setMode] = useState<DeliveryMode>('attachment')
+  // Delivery mode — internal handshakes default to the relay push to the other device.
+  const [mode, setMode] = useState<DeliveryMode>(isInternalHandshake ? 'relay' : 'attachment')
+  useEffect(() => {
+    if (isInternalHandshake && mode === 'api') setMode('relay')
+    if (!isInternalHandshake && mode === 'relay') setMode('attachment')
+  }, [isInternalHandshake, mode])
 
   // Shared fields
   const [recipientEmail, setRecipientEmail] = useState(() => (lockedRecipientEmail?.trim() ? lockedRecipientEmail.trim() : ''))
@@ -305,6 +313,8 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
   const [sending, setSending] = useState(false)
   const [copySuccess, setCopySuccess] = useState(false)
   const [actionDone, setActionDone] = useState<'sent' | 'downloaded' | null>(null)
+  // Internal relay send: what the relay reported (shown on the success screen).
+  const [relaySent, setRelaySent] = useState<{ title: string; message: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   // Pairing code typed by the user — stored as a digits-only string (≤6 chars).
@@ -450,8 +460,10 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
     setError(null)
     if (!isValid) return
     if (isInternalHandshake && !validatePairingCodeBeforeSend()) return
-    if (!fromAccountId) {
-      setError('No email account selected.')
+    // An internal handshake goes over the coordination relay, not a mailbox:
+    // it needs no email account.
+    if (!isInternalHandshake && !fromAccountId) {
+      setError('No email account selected. Connect an email account in Settings, or choose "Email as attachment".')
       return
     }
     setSending(true)
@@ -460,12 +472,20 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
       const result = await initiateHandshake(
         recipientEmail.trim().toLowerCase(),
         recipientEmail.trim(),
-        fromAccountId,
+        isInternalHandshake ? '' : fromAccountId,
         { ...opts, ...internalRpcExtras() },
       )
       if (!result.handshake_id || result.success === false) {
         setError(result.error || 'Failed to send handshake.')
         return
+      }
+      if (isInternalHandshake) {
+        const outcome = internalRelayDeliveryOutcome(result)
+        if (!outcome.sent) {
+          setError(outcome.message)
+          return
+        }
+        setRelaySent({ title: outcome.title, message: outcome.message })
       }
       setActionDone('sent')
       onSuccess?.({ handshake_id: result.handshake_id })
@@ -584,16 +604,19 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
       >
         <span style={{ fontSize: '48px' }}>{actionDone === 'sent' ? '✅' : '📥'}</span>
         <div style={{ fontSize: '16px', fontWeight: 700, color: t.text }}>
-          {actionDone === 'sent' ? 'Handshake sent!' : 'Capsule downloaded!'}
+          {actionDone === 'sent' ? (relaySent?.title ?? 'Handshake sent!') : 'Capsule downloaded!'}
         </div>
-        <div style={{ fontSize: '12px', color: t.muted, lineHeight: 1.5, maxWidth: '280px' }}>
+        <div data-testid="handshake-delivery-result" style={{ fontSize: '12px', color: t.muted, lineHeight: 1.5, maxWidth: '280px' }}>
           {actionDone === 'sent'
-            ? `Handshake email delivered to ${recipientEmail}. It will be active once they accept.`
-            : `Attach the .beap file to an email addressed to ${recipientEmail} and send it manually.`}
+            ? (relaySent?.message ?? `Handshake email delivered to ${recipientEmail}. It will be active once they accept.`)
+            : isInternalHandshake
+              ? 'Open the .beap file on your other device and accept it there.'
+              : `Attach the .beap file to an email addressed to ${recipientEmail} and send it manually.`}
         </div>
         <button
           onClick={() => {
             setActionDone(null)
+            setRelaySent(null)
             setTouched(false)
             setCounterpartyPairingCode('')
             setRecipientEmail('')
@@ -726,8 +749,20 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
         <div>
           <label style={labelStyle}>Delivery method</label>
           <div style={{ display: 'flex', gap: '8px' }}>
+            {/* Internal handshakes go over the coordination relay — no mailbox needed,
+                so this option stays available while external mail is parked. */}
+            {isInternalHandshake && (
+            <DeliveryOption
+              mode="relay"
+              selected={mode === 'relay'}
+              label="Send to my device"
+              description="Send through the relay to the device with this pairing code. No email account needed."
+              onClick={() => setMode('relay')}
+              t={t}
+            />
+            )}
             {/* EXTERNAL_MAIL_PARKED: no API send from a mailbox while external mail is parked */}
-            {!isExternalMailParked() && (
+            {!isInternalHandshake && !isExternalMailParked() && (
             <DeliveryOption
               mode="api"
               selected={mode === 'api'}
@@ -1252,7 +1287,34 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
             paddingTop: '2px',
           }}
         >
-          {mode === 'api' ? (
+          {mode === 'relay' ? (
+            <button
+              data-testid="internal-relay-send-button"
+              onClick={handleSendViaApi}
+              disabled={sending}
+              style={{
+                width: '100%',
+                padding: '10px 16px',
+                background: sending
+                  ? 'rgba(139,92,246,0.5)'
+                  : 'linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%)',
+                border: 'none',
+                borderRadius: '9px',
+                color: 'white',
+                fontSize: '13px',
+                fontWeight: 600,
+                cursor: sending ? 'wait' : 'pointer',
+                opacity: sending ? 0.75 : 1,
+                transition: 'opacity 0.15s',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '7px',
+              }}
+            >
+              {sending ? '⏳ Sending…' : '📡 Send to my device'}
+            </button>
+          ) : mode === 'api' ? (
             <button
               onClick={handleSendViaApi}
               disabled={sending || noEmailAccount}

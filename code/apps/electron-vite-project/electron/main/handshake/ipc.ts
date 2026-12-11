@@ -1318,11 +1318,10 @@ export async function handleHandshakeRPC(
       const effectiveAccountId = fromAccountId || session.email || ''
 
       let emailResult: any = null
-      if (effectiveAccountId) {
-        // Internal handshakes use the same Delivery Method as external (Email via API
-        // or Email as attachment). The receiver_pairing_code embedded in the capsule
-        // identifies the intended device at acceptance time; the relay email path does
-        // not need to know about it. Internal special-casing is intentionally absent.
+      // An internal handshake sent without an explicit mailbox goes over the relay
+      // only ("Send to my device"); no email copy is attempted from a guessed account.
+      const internalRelayOnly = initSamePrincipal && !fromAccountId
+      if (effectiveAccountId && !internalRelayOnly) {
         emailResult = await sendCapsuleViaEmail(effectiveAccountId, receiverEmail, v4Initiate.wire)
       }
 
@@ -1383,6 +1382,11 @@ export async function handleHandshakeRPC(
             : await registerHandshakeWithRelay(db, capsule.handshake_id, p2pAuthToken ?? '', receiverEmail)
           if (!regResult.success) {
             console.error('[HANDSHAKE] Relay registration failed on initiate:', regResult.error, '— handshake_id:', capsule.handshake_id)
+            if (initSamePrincipal && p2pConfig.use_coordination) {
+              // Visible to the sender: without registration the relay cannot route the request.
+              relayDelivery = 'coordination_unavailable'
+              relayError = `the relay refused to register the handshake (${regResult.error ?? 'unknown error'})`
+            }
           } else {
             console.log('[HANDSHAKE] Relay registration succeeded on initiate:', capsule.handshake_id)
             /* Trigger: relay registration HTTP 200 — internal same-principal row may now route; retry deferred initial context_sync for this id only. */
@@ -1446,10 +1450,16 @@ export async function handleHandshakeRPC(
                 console.warn('[HANDSHAKE] Internal initiate relay push threw:', relayError)
               }
             }
-          } else if (initSamePrincipal) {
-            // Internal handshake but coordination isn't configured — skip relay push silently.
+          } else if (initSamePrincipal && relayDelivery === null) {
+            // Internal handshake but coordination isn't configured — reported, never silent.
             relayDelivery = 'skipped'
+            relayError = 'the coordination relay is not configured on this device'
           }
+        }
+        if (initSamePrincipal && localResult.success && relayDelivery === null) {
+          // The relay branch above did not run at all (no relay endpoint and no coordination).
+          relayDelivery = 'skipped'
+          relayError = 'the coordination relay is not configured on this device'
         }
       } else if (!skipVaultContext) {
         return { success: false, error: 'Vault must be unlocked for contextual handshakes' }
