@@ -156,3 +156,16 @@ describe('notice', () => {
     }
   })
 })
+
+describe('encoding of background.ts (R9)', () => {
+  const bg = fs.readFileSync(path.resolve(__dirname, '../../background.ts'), 'utf8')
+
+  it('contains no double-encoded UTF-8 (e.g. "â€“" for "–")', () => {
+    // UTF-8 bytes of –, —, →, ✅, ═ … read as Windows-1252 start with these sequences.
+    expect(bg).not.toMatch(/â€|â†|âœ|â”|â•|ðŸ|Ã[\u0080-¿]/)
+  })
+
+  it('the connecting message renders its dash correctly', () => {
+    expect(bg).toContain("'Connecting to desktop app – please try again in a few seconds.'")
+  })
+})

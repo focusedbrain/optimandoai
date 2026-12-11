@@ -351,7 +351,7 @@ let mailGuardActiveTabId: number | null = null;
 let _cachedVsbt: string | null = null;
 
 // ---------------------------------------------------------------------------
-// VSBT TTL â€” the cached token expires after VSBT_MAX_AGE_MS.
+// VSBT TTL — the cached token expires after VSBT_MAX_AGE_MS.
 // If the Electron app is unreachable (crash, WS disconnect) the TTL ensures
 // the extension cannot keep using a stale session indefinitely.
 // The timestamp is set whenever _cacheVsbt(token) stores a non-null token.
@@ -361,7 +361,7 @@ export const VSBT_MAX_AGE_MS = 15 * 60 * 1000
 let _vsbtCachedAt = 0
 
 // ---------------------------------------------------------------------------
-// LAUNCH SECRET â€” per-launch HTTP authentication token.
+// LAUNCH SECRET — per-launch HTTP authentication token.
 // Received from the Electron main process via WebSocket handshake
 // (ELECTRON_HANDSHAKE message).  Attached as X-Launch-Secret header
 // on every HTTP request to 127.0.0.1:51248.  Rotates on every
@@ -436,13 +436,13 @@ try {
 }
 
 // ---------------------------------------------------------------------------
-// WebMCP rate-limit tracking: maps tabId â†’ last invocation timestamp (ms).
+// WebMCP rate-limit tracking: maps tabId → last invocation timestamp (ms).
 // Enforces a minimum 2s gap between WEBMCP_FILL_PREVIEW calls per tab.
 // ---------------------------------------------------------------------------
 let _webMcpRateMap: Map<number, number> | null = null;
 
 // ---------------------------------------------------------------------------
-// WebMCP global rate limiter â€” sliding window (MAX_WEBMCP_PER_MIN in 60s)
+// WebMCP global rate limiter — sliding window (MAX_WEBMCP_PER_MIN in 60s)
 // ---------------------------------------------------------------------------
 /** Max WEBMCP_FILL_PREVIEW requests accepted globally in a 60-second window. */
 export const MAX_WEBMCP_PER_MIN = 20
@@ -455,7 +455,7 @@ let lastApiKeySyncRetryAt = 0
 const API_KEY_SYNC_COOLDOWN_MS = 5000
 
 // ---------------------------------------------------------------------------
-// WebMCP circuit breaker â€” trips after repeated rejection-class errors
+// WebMCP circuit breaker — trips after repeated rejection-class errors
 // ---------------------------------------------------------------------------
 /** Rejects in the observation window that trip the circuit. */
 export const WEBMCP_CB_THRESHOLD = 10
@@ -473,18 +473,18 @@ let _webMcpCbOpenedAt = 0
  * Fail-closed numeric sanitizer for rate-limit / circuit-breaker constants.
  *
  * Returns `fallback` if `value` is not a finite positive number.
- * Security degrades to STRICTER defaults â€” never looser.
+ * Security degrades to STRICTER defaults — never looser.
  */
 function _safePositiveInt(value: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback
   return Math.floor(value)
 }
 
-/** Sanitized accessor for MAX_WEBMCP_PER_MIN (fallback: 10 â€” stricter). */
+/** Sanitized accessor for MAX_WEBMCP_PER_MIN (fallback: 10 — stricter). */
 function _effectiveMaxPerMin(): number { return _safePositiveInt(MAX_WEBMCP_PER_MIN, 10) }
 /** Sanitized accessor for WEBMCP_WINDOW_MS (fallback: 60 000). */
 function _effectiveWindowMs(): number { return _safePositiveInt(WEBMCP_WINDOW_MS, 60_000) }
-/** Sanitized accessor for WEBMCP_CB_THRESHOLD (fallback: 5 â€” stricter). */
+/** Sanitized accessor for WEBMCP_CB_THRESHOLD (fallback: 5 — stricter). */
 function _effectiveCbThreshold(): number { return _safePositiveInt(WEBMCP_CB_THRESHOLD, 5) }
 /** Sanitized accessor for WEBMCP_CB_WINDOW_MS (fallback: 30 000). */
 function _effectiveCbWindowMs(): number { return _safePositiveInt(WEBMCP_CB_WINDOW_MS, 30_000) }
@@ -510,12 +510,12 @@ function _recordWebMcpReject(now: number): void {
 
   if (_webMcpCbRejects.length >= cbThreshold) {
     _webMcpCbOpenedAt = now
-    console.warn('[BG] WEBMCP_CIRCUIT_OPEN: too many rejected requests â€” blocking for', cbCooldownMs, 'ms')
+    console.warn('[BG] WEBMCP_CIRCUIT_OPEN: too many rejected requests — blocking for', cbCooldownMs, 'ms')
   }
 }
 
 // ---------------------------------------------------------------------------
-// Audit Export â€” UI context allowlist
+// Audit Export — UI context allowlist
 //
 // EXPORT_AUDIT_LOG is privileged: only popup-chat.html and sidepanel.html may call
 // it, and only when the vault is unlocked (VSBT present).
@@ -535,7 +535,7 @@ export type AuditExportErrorCode = 'FORBIDDEN' | 'LOCKED' | 'HA_BLOCKED' | 'INTE
  * (popup or sidepanel), NOT from a content-script or external page.
  *
  * Fail-closed checks (all must pass):
- *   1. sender.tab must NOT be defined â€” content scripts always have a tab,
+ *   1. sender.tab must NOT be defined — content scripts always have a tab,
  *      whereas popup / sidepanel messages do not attach a tab object.
  *   2. sender.url must be a non-empty string starting with
  *      chrome-extension://<extensionId>/.
@@ -551,7 +551,7 @@ function _isExtensionUiContext(
 ): boolean {
   if (!sender || !sender.url || typeof sender.url !== 'string') return false
 
-  // â”€â”€ Fail-closed: content scripts always have sender.tab â”€â”€
+  // ── Fail-closed: content scripts always have sender.tab ──
   // Popup / sidepanel messages do NOT have sender.tab.
   if (sender.tab) return false
 
@@ -571,11 +571,11 @@ function _isExtensionUiContext(
  *
  * The VSBT is set on successful vault login and cleared on logout/lock/WS-close.
  * Expires after VSBT_MAX_AGE_MS (fail-closed: stale token = locked).
- * This is a synchronous, zero-overhead check â€” no Electron RPC needed.
+ * This is a synchronous, zero-overhead check — no Electron RPC needed.
  */
 function _isVaultUnlocked(): boolean {
   if (typeof _cachedVsbt !== 'string' || _cachedVsbt.length === 0) return false
-  // TTL check â€” if the token is older than VSBT_MAX_AGE_MS, treat as expired
+  // TTL check — if the token is older than VSBT_MAX_AGE_MS, treat as expired
   if (_vsbtCachedAt > 0 && (Date.now() - _vsbtCachedAt) >= VSBT_MAX_AGE_MS) {
     _cacheVsbt(null) // proactively clear expired token
     return false
@@ -587,13 +587,13 @@ function _isVaultUnlocked(): boolean {
  * Log an EXPORT_AUDIT_LOG access decision (allowed or blocked).
  *
  * Uses dynamic import of hardening to avoid top-level dependency.
- * Message is generic â€” no tabId, URL, sender.url, vault state, or secrets.
+ * Message is generic — no tabId, URL, sender.url, vault state, or secrets.
  *
  * Codes:
- *   EXPORT_AUDIT_ALLOWED          â€” successful export (info / security under HA)
- *   EXPORT_AUDIT_BLOCKED_CONTEXT  â€” sender is not an allowed UI context
- *   EXPORT_AUDIT_BLOCKED_LOCKED   â€” vault is locked / VSBT absent
- *   EXPORT_AUDIT_BLOCKED_HA       â€” blocked because HA mode is active (always security)
+ *   EXPORT_AUDIT_ALLOWED          — successful export (info / security under HA)
+ *   EXPORT_AUDIT_BLOCKED_CONTEXT  — sender is not an allowed UI context
+ *   EXPORT_AUDIT_BLOCKED_LOCKED   — vault is locked / VSBT absent
+ *   EXPORT_AUDIT_BLOCKED_HA       — blocked because HA mode is active (always security)
  *
  * @param code  Audit event code
  * @param msg   Short, safe message (no PII/secrets/URLs)
@@ -631,7 +631,7 @@ function _auditExportLog(
 async function ensureLaunchSecret(maxWaitMs = 10000): Promise<boolean> {
   if (_launchSecret) return true;
 
-  // Trigger WebSocket (re)connection â€” this is a no-op if already connected
+  // Trigger WebSocket (re)connection — this is a no-op if already connected
   try { await connectToWebSocketServer(); } catch { /* ignore */ }
 
   // Poll until the handshake delivers the secret or we time out. Stop at once when the app
@@ -692,7 +692,7 @@ if (typeof chrome !== 'undefined' && chrome.storage?.session) {
         _cachedVsbt = result._vsbt
         _vsbtCachedAt = result._vsbtAt
       } else {
-        // Expired â€” clear stale session storage
+        // Expired — clear stale session storage
         chrome.storage.session.remove(['_vsbt', '_vsbtAt']).catch(() => {})
       }
     }
@@ -741,7 +741,7 @@ async function performHealthCheck(): Promise<void> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT);
     
-    // Use /api/health instead of /api/orchestrator/status â€” the health endpoint
+    // Use /api/health instead of /api/orchestrator/status — the health endpoint
     // is always available and doesn't depend on optional services like the DB.
     // /api/orchestrator/status can return 500 if the SQLite service fails to init,
     // causing the extension to incorrectly report "Desktop app not running."
@@ -857,7 +857,7 @@ let authStatusHttpCache: { at: number; ok: boolean; payload: AuthStatusResponseP
 
 /**
  * Stable agent-box identity for merge/dedupe. Does NOT treat AB{box}{agent} `identifier`
- * as primary â€” that string changes when the user changes AI agent assignment on the grid.
+ * as primary — that string changes when the user changes AI agent assignment on the grid.
  * Grid: same display port is always `gridSessionId` + `gridLayout` + `slotId` (one key for legacy + new).
  * Sidebar: stable `id` (custom uuid). Legacy: `identifier` only.
  */
@@ -974,7 +974,7 @@ const DEFAULT_RETRY_CONFIG = {
 };
 
 // =================================================================
-// Build Integrity Check â€” defense-in-depth kill-switch trigger
+// Build Integrity Check — defense-in-depth kill-switch trigger
 // =================================================================
 //
 // On extension startup, queries the Electron app's /api/integrity
@@ -983,7 +983,7 @@ const DEFAULT_RETRY_CONFIG = {
 //
 // This is a best-effort check: if the Electron app is not running
 // or the endpoint is unreachable, writes remain enabled (fail-open
-// for availability â€” the kill-switch can still be set manually).
+// for availability — the kill-switch can still be set manually).
 //
 
 async function checkElectronIntegrity(): Promise<void> {
@@ -1006,7 +1006,7 @@ async function checkElectronIntegrity(): Promise<void> {
     const status = await response.json()
 
     if (status && status.verified === false) {
-      console.warn('[BG-INTEGRITY] âš  BUILD NOT VERIFIED â€” enabling writes kill-switch')
+      console.warn('[BG-INTEGRITY] ⚠ BUILD NOT VERIFIED — enabling writes kill-switch')
       console.warn('[BG-INTEGRITY] Reason:', status.summary)
 
       // Enable the writes kill-switch via chrome.storage.local
@@ -1020,7 +1020,7 @@ async function checkElectronIntegrity(): Promise<void> {
     } else if (status && status.verified === true) {
     }
   } catch {
-    // Electron not running or endpoint unreachable â€” fail open for availability
+    // Electron not running or endpoint unreachable — fail open for availability
     // The kill-switch can still be manually enabled if needed.
   }
 }
@@ -1143,7 +1143,7 @@ async function ensureElectronRunning(): Promise<boolean> {
  */
 function calculateBackoff(attempt: number, baseDelay: number, maxDelay: number): number {
   const delay = Math.min(baseDelay * Math.pow(2, attempt), maxDelay);
-  // Add jitter (Â±25%)
+  // Add jitter (±25%)
   const jitter = delay * 0.25 * (Math.random() * 2 - 1);
   return Math.floor(delay + jitter);
 }
@@ -1297,7 +1297,7 @@ async function electronRequest(
       }
 
       const data = await response.json();
-      /** Optirando APIs use `{ ok: boolean, data?, error? }` with HTTP 200 â€” honor body.ok for truthful success. */
+      /** Optirando APIs use `{ ok: boolean, data?, error? }` with HTTP 200 — honor body.ok for truthful success. */
       if (data && typeof data === 'object' && 'ok' in data && data.ok === false) {
         const body = data as {
           ok?: boolean
@@ -1405,7 +1405,7 @@ async function setApiKeySyncPending(pending: boolean): Promise<void> {
 /**
  * Push extension-saved API keys to Electron ocrRouter + orchestrator (POST /api/ocr/config).
  * Pass `keys` from the save handler; omit or pass null to load the latest from
- * `chrome.storage.local` (`optimando-cloud-api-keys`) â€” used for post-handshake retries.
+ * `chrome.storage.local` (`optimando-cloud-api-keys`) — used for post-handshake retries.
  */
 async function syncApiKeysToElectron(keysArg?: Record<string, string> | null): Promise<{ ok: boolean; error?: string }> {
   let keys: Record<string, string> = {}
@@ -1431,9 +1431,9 @@ async function syncApiKeysToElectron(keysArg?: Record<string, string> | null): P
     return approvalBlock
   }
   if (!ready) {
-    console.warn('[BG] syncApiKeysToElectron: launch secret not ready â€” skipping')
+    console.warn('[BG] syncApiKeysToElectron: launch secret not ready — skipping')
     await setApiKeySyncPending(true)
-    return { ok: false, error: 'Launch secret not ready â€” open Optirando desktop app' }
+    return { ok: false, error: 'Launch secret not ready — open Optirando desktop app' }
   }
   const apiKeys: Partial<Record<'OpenAI' | 'Claude' | 'Gemini' | 'Grok', string>> = {}
   for (const k of ['OpenAI', 'Claude', 'Gemini', 'Grok'] as const) {
@@ -1469,7 +1469,7 @@ async function syncApiKeysToElectron(keysArg?: Record<string, string> | null): P
 async function retrySyncIfPending(): Promise<void> {
   const now = Date.now()
   if (now - lastApiKeySyncRetryAt < API_KEY_SYNC_COOLDOWN_MS) {
-    console.log('[BG] Sync retry skipped â€” cooldown')
+    console.log('[BG] Sync retry skipped — cooldown')
     return
   }
   lastApiKeySyncRetryAt = now
@@ -1638,7 +1638,7 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
                   chrome.tabs.sendMessage(tabId, { type: 'ELECTRON_SELECTION_RESULT', kind, dataUrl, promptContext })
                 } catch {}
               })
-              // Do not COMMAND_POPUP_APPEND on capture â€” chat image+command is Save-only (avoids duplicate thread lines).
+              // Do not COMMAND_POPUP_APPEND on capture — chat image+command is Save-only (avoids duplicate thread lines).
               try {
                 chrome.runtime.sendMessage({ type: 'ELECTRON_SELECTION_RESULT', kind, dataUrl, promptContext })
               } catch {}
@@ -1730,11 +1730,11 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
             } else if (data.type === 'TRIGGERS_UPDATED') {
               try { chrome.runtime.sendMessage({ type: 'TRIGGERS_UPDATED' }) } catch {}
             } else if (data.type === 'UPDATE_AGENT_BOX_OUTPUT') {
-              // Relay from Electron main (dashboard WR Chat persisted via HTTP shim â€” same payload as MV3 background after UPDATE_BOX_OUTPUT_SQLITE).
+              // Relay from Electron main (dashboard WR Chat persisted via HTTP shim — same payload as MV3 background after UPDATE_BOX_OUTPUT_SQLITE).
               const inner = data.data
               if (inner && typeof inner === 'object') {
                 const d = inner as { agentBoxId?: string; agentBoxUuid?: string; output?: string; allBoxes?: unknown[] }
-                console.log('[AgentBoxFix] bg:ws UPDATE_AGENT_BOX_OUTPUT â†’ runtime.sendMessage', {
+                console.log('[AgentBoxFix] bg:ws UPDATE_AGENT_BOX_OUTPUT → runtime.sendMessage', {
                   agentBoxId: d.agentBoxId,
                   agentBoxUuid: d.agentBoxUuid,
                   outputLen: typeof d.output === 'string' ? d.output.length : -1,
@@ -1760,7 +1760,7 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
               try {
                 chrome.runtime.sendMessage({ type: 'P2P_BEAP_RECEIVED', handshakeId })
               } catch {
-                /* no receiver (e.g. inbox not open) â€” 5s poll will catch pending rows */
+                /* no receiver (e.g. inbox not open) — 5s poll will catch pending rows */
               }
             } else if (data.type === 'BEAP_DESKTOP_RUN_AUTOMATION') {
               // Legacy backward-compat path: old Electron builds (pre-orchestrator-pipeline) used to
@@ -2119,7 +2119,7 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
         
         // Fail-closed: clear VSBT on WS disconnect.  If Electron crashed or
         // was killed, the vault session is no longer valid.  The user must
-        // re-unlock after reconnection.  This closes the "Electron crash â†’
+        // re-unlock after reconnection.  This closes the "Electron crash →
         // stale VSBT" staleness window.
         _cacheVsbt(null)
         
@@ -2239,7 +2239,7 @@ function toggleSidebars() {
         visible: newStatus 
       });
     } catch (err) {
-      console.warn('âš ï¸ Failed to send message to tab, it may have closed:', err)
+      console.warn('⚠️ Failed to send message to tab, it may have closed:', err)
     }
 
     // Update badge to show status for current tab
@@ -2579,7 +2579,7 @@ async function launchElectronAppDirect(): Promise<boolean> {
     // ============================================================================
     // Protocol launch (wrcode://, wrdesk://) DISABLED on all platforms.
     // - Windows: Caused "Open Electron?" prompts and "Cannot find module" errors.
-    // - Linux: Triggers "xdg-open Ã¶ffnen?" when protocol handler not registered
+    // - Linux: Triggers "xdg-open öffnen?" when protocol handler not registered
     //   (common in dev mode or when .desktop file doesn't register the handler).
     // Users must start Optirando manually from application menu or desktop shortcut.
     // ============================================================================
@@ -2596,7 +2596,7 @@ async function launchElectronAppDirect(): Promise<boolean> {
     electronLaunchInProgress = false
     return false
   } catch (err) {
-    console.error('[BG] âŒ Error checking app status:', err)
+    console.error('[BG] ❌ Error checking app status:', err)
     electronLaunchInProgress = false
     return false
   }
@@ -2660,8 +2660,8 @@ async function launchElectronApp(sendResponse: (response: any) => void): Promise
 
 // Handle messages from content script
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-  // UNIVERSAL SENDER GATE â€” reject messages from foreign extensions.
+  // ════════════════════════════════════════════════════════════════════════
+  // UNIVERSAL SENDER GATE — reject messages from foreign extensions.
   //
   // Every message that triggers a side-effect (auth, vault, Electron IPC,
   // WebMCP, etc.) MUST originate from our own extension contexts (content
@@ -2669,7 +2669,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // are rejected immediately.
   //
   // This gate runs BEFORE any handler dispatch.
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+  // ════════════════════════════════════════════════════════════════════════
   if (!msg || !msg.type) {
     try {
       sendResponse({ success: false, error: 'Invalid message: missing type' })
@@ -2700,7 +2700,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true
   }
 
-  // BEAP PQ auth headers â€” used by beapCrypto for qBEAP ML-KEM calls to Electron
+  // BEAP PQ auth headers — used by beapCrypto for qBEAP ML-KEM calls to Electron
   if (msg.type === 'BEAP_GET_PQ_HEADERS') {
     sendResponse({
       headers: _launchSecret ? { 'X-Launch-Secret': _launchSecret } : {}
@@ -2935,13 +2935,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true
   }
 
-  /** Extension Stage-5 â†’ Electron inbox: merge decrypted depackaged_json / attachments into local DB. */
+  /** Extension Stage-5 → Electron inbox: merge decrypted depackaged_json / attachments into local DB. */
   if (msg.type === 'ELECTRON_INBOX_MERGE_DEPACKAGED') {
     ;(async () => {
       try {
         const secretOk = await ensureLaunchSecret(20000)
         if (!secretOk) {
-          console.warn('[MERGE] X-Launch-Secret not ready after 20s â€” merge may return 401')
+          console.warn('[MERGE] X-Launch-Secret not ready after 20s — merge may return 401')
         }
         const payload = msg.payload ?? {}
         const bodyStr = JSON.stringify(payload)
@@ -2974,8 +2974,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true
   }
 
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-  // WEBMCP FILL PREVIEW â€” route to content script for overlay preview
+  // ════════════════════════════════════════════════════════════════════════
+  // WEBMCP FILL PREVIEW — route to content script for overlay preview
   //
   // Defense-in-depth layers (order matters):
   //   1. Sender gate (already checked above)
@@ -2985,7 +2985,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   //   5. Global sliding-window rate limiter (MAX_WEBMCP_PER_MIN / 60 s)
   //   6. Restricted URL check
   //   7. Forward to content script
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+  // ════════════════════════════════════════════════════════════════════════
   if (msg.type === 'WEBMCP_FILL_PREVIEW') {
     const now = Date.now()
 
@@ -2998,7 +2998,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       ...(extra ? { retryAfterMs: extra.retryAfterMs } : {}),
     })
 
-    // â”€â”€ Layer 2: Circuit breaker (fail-closed via sanitized accessors) â”€â”€
+    // ── Layer 2: Circuit breaker (fail-closed via sanitized accessors) ──
     // If the circuit is open, reject immediately until cooldown expires.
     if (_webMcpCbOpenedAt > 0) {
       const cbCooldownMs = _effectiveCbCooldownMs()
@@ -3008,12 +3008,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(_bgErr('TEMP_BLOCKED', 'Temporarily blocked', { retryAfterMs }))
         return true
       }
-      // Cooldown expired â€” close circuit, reset reject history
+      // Cooldown expired — close circuit, reset reject history
       _webMcpCbOpenedAt = 0
       _webMcpCbRejects = []
     }
 
-    // â”€â”€ Layer 3: Schema validation â”€â”€
+    // ── Layer 3: Schema validation ──
     const params = msg.params
     if (!params || typeof params !== 'object' || !params.itemId || !params.tabId) {
       _recordWebMcpReject(now)
@@ -3028,7 +3028,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true
     }
 
-    // â”€â”€ Layer 4: Per-tab rate limiter (2 s per tab) â”€â”€
+    // ── Layer 4: Per-tab rate limiter (2 s per tab) ──
     if (!_webMcpRateMap) _webMcpRateMap = new Map()
     const lastInvoke = _webMcpRateMap.get(tabId) ?? 0
     if (now - lastInvoke < 2000) {
@@ -3039,7 +3039,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     _webMcpRateMap.set(tabId, now)
 
-    // â”€â”€ Layer 5: Global sliding-window rate limiter (fail-closed via sanitized accessors) â”€â”€
+    // ── Layer 5: Global sliding-window rate limiter (fail-closed via sanitized accessors) ──
     // Prune timestamps older than the window, then check count.
     const effectiveWindowMs = _effectiveWindowMs()
     const effectiveMaxPerMin = _effectiveMaxPerMin()
@@ -3054,7 +3054,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     _webMcpGlobalTimestamps.push(now)
 
-    // â”€â”€ Layer 6: Restricted URL check (async) â”€â”€
+    // ── Layer 6: Restricted URL check (async) ──
     ;(async () => {
       try {
         const tab = await chrome.tabs.get(tabId)
@@ -3093,12 +3093,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true // async
   }
 
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-  // VAULT_SET_WRITES_DISABLED â€” Global writes kill-switch toggle
+  // ════════════════════════════════════════════════════════════════════════
+  // VAULT_SET_WRITES_DISABLED — Global writes kill-switch toggle
   //
   // Operator/admin control: enable/disable ALL DOM write operations.
   // Gated by sender.id (already validated above) and strict schema.
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+  // ════════════════════════════════════════════════════════════════════════
   if (msg.type === 'VAULT_SET_WRITES_DISABLED') {
     const { disabled } = msg
     if (typeof disabled !== 'boolean') {
@@ -3118,41 +3118,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true // async
   }
 
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-  // EXPORT_AUDIT_LOG â€” Export sanitized audit log as JSONL
+  // ════════════════════════════════════════════════════════════════════════
+  // EXPORT_AUDIT_LOG — Export sanitized audit log as JSONL
   //
   // Privileged operation.  Defense layers (in order):
   //   1. Universal sender gate (already enforced above)
-  //   2. Context gate â€” sender must be extension UI (no sender.tab,
+  //   2. Context gate — sender must be extension UI (no sender.tab,
   //      sender.url matches chrome-extension://<id>/popup|sidepanel)
-  //   3. Vault unlocked gate â€” VSBT must be present (cleared on lock/logout)
-  //   4. HA gate â€” if HA mode active, block export entirely (fail-closed)
+  //   3. Vault unlocked gate — VSBT must be present (cleared on lock/logout)
+  //   4. HA gate — if HA mode active, block export entirely (fail-closed)
   //   5. Export logic
   //
   // On rejection: { success:false, error:{ code, message }, resultVersion }
   // On success:   { success:true, jsonl, truncated, resultVersion }
   // Hard cap: MAX_EXPORT_BYTES (512 KB); truncated=true if exceeded.
-  // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+  // ════════════════════════════════════════════════════════════════════════
   if (msg.type === 'EXPORT_AUDIT_LOG') {
-    // â”€â”€ Layer 2: Context gate (fail-closed, synchronous) â”€â”€
+    // ── Layer 2: Context gate (fail-closed, synchronous) ──
     // Reject if sender.tab exists (content-script), or sender.url is
     // missing / not from our extension's allowed UI pages.
     if (!_isExtensionUiContext(sender, chrome.runtime.id)) {
-      _auditExportLog('EXPORT_AUDIT_BLOCKED_CONTEXT', 'Audit export rejected â€” invalid context', true)
+      _auditExportLog('EXPORT_AUDIT_BLOCKED_CONTEXT', 'Audit export rejected — invalid context', true)
       sendResponse({ success: false, error: { code: 'FORBIDDEN' as AuditExportErrorCode, message: 'Forbidden' }, resultVersion: AUDIT_EXPORT_RESULT_VERSION })
       return true
     }
 
-    // â”€â”€ Layer 3: Vault unlocked gate (fail-closed, synchronous) â”€â”€
+    // ── Layer 3: Vault unlocked gate (fail-closed, synchronous) ──
     // VSBT is cleared synchronously on lock (/lock endpoint) and logout
     // (AUTH_LOGOUT). If the cache is stale, we fail-closed (empty = locked).
     if (!_isVaultUnlocked()) {
-      _auditExportLog('EXPORT_AUDIT_BLOCKED_LOCKED', 'Audit export rejected â€” vault locked', true)
+      _auditExportLog('EXPORT_AUDIT_BLOCKED_LOCKED', 'Audit export rejected — vault locked', true)
       sendResponse({ success: false, error: { code: 'LOCKED' as AuditExportErrorCode, message: 'Vault is locked' }, resultVersion: AUDIT_EXPORT_RESULT_VERSION })
       return true
     }
 
-    // â”€â”€ Layer 4 + 5: HA gate + export (async for dynamic import) â”€â”€
+    // ── Layer 4 + 5: HA gate + export (async for dynamic import) ──
     ;(async () => {
       try {
         let ha = true // fail-closed default
@@ -3160,24 +3160,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const { isHAEnforced } = await import('./vault/autofill/haGuard')
           ha = isHAEnforced()
         } catch {
-          // Cannot determine HA state â€” fail-closed: treat as HA active
+          // Cannot determine HA state — fail-closed: treat as HA active
         }
 
-        // â”€â”€ Layer 4: HA gate â€” block entirely under HA (fail-closed) â”€â”€
+        // ── Layer 4: HA gate — block entirely under HA (fail-closed) ──
         if (ha) {
-          _auditExportLog('EXPORT_AUDIT_BLOCKED_HA', 'Audit export rejected â€” HA mode active', true)
+          _auditExportLog('EXPORT_AUDIT_BLOCKED_HA', 'Audit export rejected — HA mode active', true)
           sendResponse({ success: false, error: { code: 'HA_BLOCKED' as AuditExportErrorCode, message: 'Export blocked by security policy' }, resultVersion: AUDIT_EXPORT_RESULT_VERSION })
           return
         }
 
-        // â”€â”€ Layer 4b: Double-check VSBT (guard against async race) â”€â”€
+        // ── Layer 4b: Double-check VSBT (guard against async race) ──
         if (!_isVaultUnlocked()) {
-          _auditExportLog('EXPORT_AUDIT_BLOCKED_LOCKED', 'Audit export rejected â€” vault locked (async recheck)', false)
+          _auditExportLog('EXPORT_AUDIT_BLOCKED_LOCKED', 'Audit export rejected — vault locked (async recheck)', false)
           sendResponse({ success: false, error: { code: 'LOCKED' as AuditExportErrorCode, message: 'Vault is locked' }, resultVersion: AUDIT_EXPORT_RESULT_VERSION })
           return
         }
 
-        // â”€â”€ Layer 5: Export logic â”€â”€
+        // ── Layer 5: Export logic ──
         const { exportAuditLogJsonl } = await import('./vault/autofill/hardening')
         const result = exportAuditLogJsonl()
         _auditExportLog('EXPORT_AUDIT_ALLOWED', 'Audit log exported', false)
@@ -3206,19 +3206,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true; // Keep channel open for async response
   }
 
-  // â”€â”€ Typed Electron RPC (replaces ELECTRON_API_PROXY) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Typed Electron RPC (replaces ELECTRON_API_PROXY) ──────────────────────
   //
   // SECURITY: No generic proxy.  Each RPC method maps to exactly one
   // hardcoded HTTP endpoint.  Payload is Zod-validated, sender is
   // checked (extension ID only), and the launch secret is injected
-  // server-side â€” never exposed to the caller.
+  // server-side — never exposed to the caller.
   //
   // See: src/rpc/electronRpc.ts for the full registry + schemas.
   //
-  // Waits for launch secret before dispatching â€” same as AUTH_LOGIN.
+  // Waits for launch secret before dispatching — same as AUTH_LOGIN.
   // Without this, the sidepanel/popup Command Chat can open before the
   // WebSocket handshake completes, causing 401 and "No models available".
-  // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ─────────────────────────────────────────────────────────────────────────
   if (msg && msg.type === 'ELECTRON_RPC') {
     ;(async () => {
       await ensureLaunchSecret(10000)
@@ -3242,11 +3242,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   
   // Handle SSO login request
   // New approach: Extension gets auth URL from Electron and opens it in a Chrome tab directly.
-  // This avoids all Windows "App auswÃ¤hlen" / Smart App Control issues.
+  // This avoids all Windows "App auswählen" / Smart App Control issues.
   if (msg && msg.type === 'AUTH_LOGIN') {
     (async () => {
       try {
-        // â”€â”€ Step 0: Ensure launch secret is available â”€â”€
+        // ── Step 0: Ensure launch secret is available ──
         // After a machine restart or service-worker restart the WebSocket
         // handshake may not have completed yet.  Without the secret every
         // HTTP request to Electron (except /api/health) returns 401.
@@ -3260,7 +3260,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (!hasSecret) {
-          // Secret still missing â€“ check if Electron is at least alive
+          // Secret still missing – check if Electron is at least alive
           // via the secret-exempt /api/health endpoint.
           // Retry up to 3 times (app may still be starting on Linux)
           let healthCheck: Response | null = null;
@@ -3275,14 +3275,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
           if (healthCheck && healthCheck.ok) {
             // Electron is running but the WebSocket handshake hasn't completed.
-            sendResponse({ ok: false, error: 'Connecting to desktop app â€“ please try again in a few seconds.' });
+            sendResponse({ ok: false, error: 'Connecting to desktop app – please try again in a few seconds.' });
           } else {
             sendResponse({ ok: false, electronNotRunning: true, error: 'Desktop app is not running.' });
           }
           return;
         }
 
-        // â”€â”€ Step 0b: Authenticated health check â”€â”€
+        // ── Step 0b: Authenticated health check ──
         // Use /api/health rather than /api/orchestrator/status so we don't
         // false-negative when the SQLite orchestrator service is still initializing.
         const healthCheck = await fetch(`${ELECTRON_BASE_URL}/api/health`, {
@@ -3370,7 +3370,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     }
 
-    if (DEBUG_AUTH_STATUS_LOG) console.log('[BG] AUTH_STATUS â†’ GET /api/auth/status' + (forceRefresh ? ' (force)' : ''))
+    if (DEBUG_AUTH_STATUS_LOG) console.log('[BG] AUTH_STATUS → GET /api/auth/status' + (forceRefresh ? ' (force)' : ''))
     ;(async () => {
       try {
         // Ensure launch secret is available (may need WebSocket handshake)
@@ -3600,7 +3600,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 _vsbtCachedAt = stored._vsbtAt
               }
             }
-          } catch { /* storage unavailable â€” fall through, bind will be skipped */ }
+          } catch { /* storage unavailable — fall through, bind will be skipped */ }
         }
 
         // If this RPC requires a bound session and we have a cached VSBT (from HTTP unlock),
@@ -3851,13 +3851,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { ws.send(JSON.stringify(payload)) } catch {}
           try { sendResponse({ success: true }) } catch {}
         } else {
-          console.warn('[BG] WS not OPEN â€” opening on-demand connection to ws://127.0.0.1:51247/')
+          console.warn('[BG] WS not OPEN — opening on-demand connection to ws://127.0.0.1:51247/')
           // Try to connect on-demand to 127.0.0.1:51247 and retry
           try {
             const url = 'ws://127.0.0.1:51247/'
             const temp = new WebSocket(url)
             temp.addEventListener('open', () => {
-              console.log('[BG] On-demand WS opened â€” sending START_SELECTION')
+              console.log('[BG] On-demand WS opened — sending START_SELECTION')
               try { ws = temp as any } catch {}
               try {
                 ws?.send(
@@ -3899,7 +3899,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const themePayload: Record<string, unknown> = { type: 'OPEN_ANALYSIS_DASHBOARD' }
           if (msg.theme && ['standard', 'dark', 'pro'].includes(msg.theme)) themePayload.theme = msg.theme
 
-          // 1) Prefer HTTP when we have X-Launch-Secret â€” Electron main sometimes does not
+          // 1) Prefer HTTP when we have X-Launch-Secret — Electron main sometimes does not
           //    run the WebSocket on('message') path even when the socket is OPEN; HTTP
           //    calls openDashboardWindow() directly and is reliable.
           if (_launchSecret) {
@@ -4066,7 +4066,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           : 'sidepanel'
       ;(async () => {
         try {
-          // Always use HTTP for ELECTRON_EXECUTE_TRIGGER â€” the HTTP path writes the
+          // Always use HTTP for ELECTRON_EXECUTE_TRIGGER — the HTTP path writes the
           // dataUrl to chrome.storage (storage-fallback), which is the only reliable
           // delivery to the popup/sidepanel. WS is fire-and-forget with no storage write.
           await ensureLaunchSecret(8000)
@@ -4091,21 +4091,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   const compressed = await compressDataUrlForStorage(j.dataUrl, 1280)
                   if (compressed) storageDataUrl = compressed
                 } catch {
-                  /* compression failed â€” store original, may hit quota */
+                  /* compression failed — store original, may hit quota */
                 }
                 const selectionPayload = {
                   type: 'ELECTRON_SELECTION_RESULT' as const,
                   kind: j.kind || 'image',
                   dataUrl: j.dataUrl,        // full-res for runtime sendMessage (same process, no quota)
                   promptContext: j.promptContext,
-                  ts: Date.now(),            // TTL field â€” consumers reject entries older than 30 s
+                  ts: Date.now(),            // TTL field — consumers reject entries older than 30 s
                 }
                 try {
                   chrome.runtime.sendMessage(selectionPayload)
                 } catch {
                   /* no listener */
                 }
-                // ALWAYS write to storage as fallback â€” not only when sendMessage might fail.
+                // ALWAYS write to storage as fallback — not only when sendMessage might fail.
                 // Use the compressed dataUrl to stay within chrome.storage quota limits.
                 const storagePayload = { ...selectionPayload, dataUrl: storageDataUrl }
                 try {
@@ -4113,7 +4113,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     'optimando-wrchat-selection-fallback': storagePayload,
                   })
                 } catch {
-                  /* quota exceeded even after compression â€” runtime sendMessage is the only path */
+                  /* quota exceeded even after compression — runtime sendMessage is the only path */
                   console.warn('[BG] execute-trigger: storage write failed (quota), relying on sendMessage only')
                 }
               }
@@ -4259,7 +4259,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             })) 
             try { sendResponse({ success: true }) } catch {}
           } catch (e) {
-            console.error('[BG] ðŸ›¡ï¸ Error sending MAILGUARD_ACTIVATE:', e)
+            console.error('[BG] 🛡️ Error sending MAILGUARD_ACTIVATE:', e)
             try { sendResponse({ success: false, error: 'Failed to send message' }) } catch {}
           }
         } else {
@@ -4661,7 +4661,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           to: msg.to,
-          subject: msg.subject || 'BEAPâ„¢ Secure Message',
+          subject: msg.subject || 'BEAP™ Secure Message',
           body: msg.body || '',
           attachments: msg.attachments || []
         })
@@ -4790,7 +4790,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse(data)
         })
         .catch(err => {
-          console.error('[BG] ðŸ“§ IMAP presets error:', err)
+          console.error('[BG] 📧 IMAP presets error:', err)
           sendResponse({ ok: false, error: err.message || 'Failed to fetch presets' })
         })
       
@@ -4805,7 +4805,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse(data)
         })
         .catch(err => {
-          console.error('[BG] ðŸ“§ Get message error:', err)
+          console.error('[BG] 📧 Get message error:', err)
           sendResponse({ ok: false, error: err.message || 'Failed to fetch message' })
         })
       
@@ -4826,7 +4826,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse(data)
         })
         .catch(err => {
-          console.error('[BG] ðŸ“§ List messages error:', err)
+          console.error('[BG] 📧 List messages error:', err)
           sendResponse({ ok: false, error: err.message || 'Failed to list messages' })
         })
       
@@ -4872,7 +4872,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const { sessionKey, identifier } = msg;
       
       if (!sessionKey || !identifier) {
-        console.error('âŒ BG: Missing sessionKey or identifier');
+        console.error('❌ BG: Missing sessionKey or identifier');
         try { sendResponse({ success: false, error: 'Missing sessionKey or identifier' }) } catch {}
         break;
       }
@@ -4901,7 +4901,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               body: JSON.stringify({ key: sessionKey, value: session })
             })
           } else {
-            console.warn('âš ï¸ BG: No agentBoxes array in session');
+            console.warn('⚠️ BG: No agentBoxes array in session');
             throw new Error('No agentBoxes in session')
           }
         })
@@ -4915,7 +4915,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { sendResponse({ success: true }) } catch {}
         })
         .catch(error => {
-          console.error('âŒ BG: Error deleting from SQLite:', error);
+          console.error('❌ BG: Error deleting from SQLite:', error);
           try { sendResponse({ success: false, error: String(error) }) } catch {}
         })
       
@@ -4927,13 +4927,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const { sessionKey, agentId, identifier } = msg;
       
       if (!sessionKey) {
-        console.error('âŒ BG: Missing sessionKey');
+        console.error('❌ BG: Missing sessionKey');
         try { sendResponse({ success: false, error: 'Missing sessionKey' }) } catch {}
         return true;
       }
       
       if (!agentId && !identifier) {
-        console.error('âŒ BG: Missing both agentId and identifier');
+        console.error('❌ BG: Missing both agentId and identifier');
         try { sendResponse({ success: false, error: 'Missing both agentId and identifier' }) } catch {}
         return true;
       }
@@ -4974,7 +4974,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             
             
             if (removedCount === 0) {
-              console.warn('âš ï¸ BG: No agent boxes were removed! Check if id/identifier match.');
+              console.warn('⚠️ BG: No agent boxes were removed! Check if id/identifier match.');
             }
             
             // Save back to SQLite
@@ -4984,7 +4984,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               body: JSON.stringify({ key: sessionKey, value: session })
             })
           } else {
-            console.warn('âš ï¸ BG: No agentBoxes array in session');
+            console.warn('⚠️ BG: No agentBoxes array in session');
             throw new Error('No agentBoxes in session')
           }
         })
@@ -4998,7 +4998,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { sendResponse({ success: true }) } catch {}
         })
         .catch(error => {
-          console.error('âŒ BG: Error deleting from SQLite:', error);
+          console.error('❌ BG: Error deleting from SQLite:', error);
           try { sendResponse({ success: false, error: String(error) }) } catch {}
         })
       
@@ -5176,7 +5176,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       
       
       if (!payload.sessionKey) {
-        console.error('âŒ BG: No sessionKey provided')
+        console.error('❌ BG: No sessionKey provided')
         try { sendResponse({ success: false, error: 'No session key' }) } catch {}
         break
       }
@@ -5238,9 +5238,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'GET_SESSION_FROM_SQLITE': {
       
       if (!msg.sessionKey) {
-        console.error('âŒ BG: No sessionKey provided')
+        console.error('❌ BG: No sessionKey provided')
         try { sendResponse({ success: false, error: 'No session key' }) } catch (e) {
-          console.error('âŒ BG: Failed to send error response:', e)
+          console.error('❌ BG: Failed to send error response:', e)
         }
         return true
       }
@@ -5264,11 +5264,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               session: session 
             }) 
           } catch (e) {
-            console.error('âŒ BG: Failed to send response:', e)
+            console.error('❌ BG: Failed to send response:', e)
           }
         })
         .catch((error: any) => {
-          console.error('âŒ BG: Error loading session via HTTP:', error)
+          console.error('❌ BG: Error loading session via HTTP:', error)
           // Fallback to Chrome Storage
           chrome.storage.local.get([msg.sessionKey], (result: any) => {
             const session = result[msg.sessionKey] || null
@@ -5278,7 +5278,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             try {
               sendResponse({ success: true, session: session })
             } catch (e) {
-              console.error('âŒ BG: Failed to send fallback response:', e)
+              console.error('❌ BG: Failed to send fallback response:', e)
             }
           })
         })
@@ -5291,7 +5291,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const { sessionKey, session } = msg
       
       if (!sessionKey || !session) {
-        console.error('âŒ BG: Missing sessionKey or session data')
+        console.error('❌ BG: Missing sessionKey or session data')
         try { sendResponse({ success: false, error: 'Missing data' }) } catch {}
         return true
       }
@@ -5299,7 +5299,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // GET existing session first so we can preserve agent-box-level displayGrids edits.
       // SAVE_AGENT_BOX_TO_SQLITE writes the most authoritative displayGrids (with correct
       // agentNumber). SAVE_SESSION_TO_SQLITE is called later with in-memory data that may
-      // still have the old displayGrids â€” we must not let it silently overwrite them.
+      // still have the old displayGrids — we must not let it silently overwrite them.
       fetch(`http://127.0.0.1:51248/api/orchestrator/get?key=${encodeURIComponent(sessionKey)}`, { headers: _electronHeaders() })
         .then(r => r.ok ? r.json() : Promise.resolve({ data: {} }))
         .then((existingResult: any) => {
@@ -5363,14 +5363,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // Mirror to Chrome Storage so fallback reads stay fresh
           chrome.storage.local.set({ [sessionKey]: session }, () => {
             if (chrome.runtime.lastError) {
-              console.warn('âš ï¸ BG: Chrome mirror write failed (non-fatal):', chrome.runtime.lastError.message)
+              console.warn('⚠️ BG: Chrome mirror write failed (non-fatal):', chrome.runtime.lastError.message)
             }
           })
           void maybePresentOrchestratorDisplayGridSession(sessionKey, session as Record<string, unknown>)
           try { sendResponse({ success: true }) } catch {}
         })
         .catch((error: any) => {
-          console.error('âŒ BG: Error saving session to SQLite:', error)
+          console.error('❌ BG: Error saving session to SQLite:', error)
           try { sendResponse({ success: false, error: String(error) }) } catch {}
         })
       
@@ -5390,7 +5390,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       // Use /api/orchestrator/get-all which returns ALL key-value pairs at once
-      // Then filter for session_ keys â€” no /keys endpoint exists on the server
+      // Then filter for session_ keys — no /keys endpoint exists on the server
       fetch('http://127.0.0.1:51248/api/orchestrator/get-all', { headers: _electronHeaders() })
         .then(response => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -5407,13 +5407,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (Object.keys(sessionsMap).length > 0) {
             try { sendResponse({ success: true, sessions: sessionsMap }) } catch (e) {}
           } else {
-            // SQLite returned zero sessions â€” fall back to Chrome Storage mirror
-            console.warn('âš ï¸ BG: SQLite returned 0 sessions, falling back to Chrome Storage')
+            // SQLite returned zero sessions — fall back to Chrome Storage mirror
+            console.warn('⚠️ BG: SQLite returned 0 sessions, falling back to Chrome Storage')
             chromeStorageFallback()
           }
         })
         .catch((error: any) => {
-          console.error('âŒ BG: Error loading all sessions from SQLite:', error)
+          console.error('❌ BG: Error loading all sessions from SQLite:', error)
           // On any error (including 404), fall back to Chrome Storage
           chromeStorageFallback()
         })
@@ -5443,7 +5443,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           })
         })
         .catch((error: any) => {
-          console.error('âŒ BG: Error deleting sessions from SQLite:', error)
+          console.error('❌ BG: Error deleting sessions from SQLite:', error)
           // Still try Chrome Storage cleanup
           chrome.storage.local.remove(sessionKeys, () => {
             try { sendResponse({ success: false, error: String(error) }) } catch {}
@@ -5456,9 +5456,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'SAVE_AGENT_BOX_TO_SQLITE': {
       
       if (!msg.sessionKey || !msg.agentBox) {
-        console.error('âŒ BG: Missing sessionKey or agentBox')
+        console.error('❌ BG: Missing sessionKey or agentBox')
         try { sendResponse({ success: false, error: 'Missing required data' }) } catch (e) {
-          console.error('âŒ BG: Failed to send error response:', e)
+          console.error('❌ BG: Failed to send error response:', e)
         }
         return true
       }
@@ -5479,7 +5479,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!session.agentBoxes) session.agentBoxes = []
           if (!session.displayGrids) session.displayGrids = []
           
-          // Upsert by stable location/id â€” not by identifier (AB{box}{agent} changes with AI agent)
+          // Upsert by stable location/id — not by identifier (AB{box}{agent} changes with AI agent)
           const existingIndex = findAgentBoxIndexByStableKey(session.agentBoxes, msg.agentBox)
           if (existingIndex !== -1) {
             session.agentBoxes[existingIndex] = msg.agentBox
@@ -5495,7 +5495,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // in Sessions History.  The canonical session.agents array is preserved as-is.
           if (!session.agents) session.agents = []
           
-          // ðŸ” DEBUG: Log the agentBox being saved
+          // 🔍 DEBUG: Log the agentBox being saved
           
           // Update or add grid metadata if provided
           if (msg.gridMetadata) {
@@ -5534,7 +5534,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           
           
-          // ðŸ” DEBUG: Log all agentBoxes being saved
+          // 🔍 DEBUG: Log all agentBoxes being saved
           session.agentBoxes.forEach((box: any, index: number) => {
           })
           
@@ -5549,7 +5549,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!response.ok) {
             // Get error details from response
             return response.text().then(errorText => {
-              console.error('âŒ BG: SQLite HTTP error:', response.status, 'bodyLength=', errorText.length)
+              console.error('❌ BG: SQLite HTTP error:', response.status, 'bodyLength=', errorText.length)
               throw new Error(`HTTP ${response.status}: ${errorText}`)
             })
           }
@@ -5567,7 +5567,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // Mirror to chrome.storage.local so grid-display-v2.html reads fresh data on reload
           chrome.storage.local.set({ [msg.sessionKey]: session }, () => {
             if (chrome.runtime.lastError) {
-              console.warn('âš ï¸ BG: Chrome mirror write failed (non-fatal):', chrome.runtime.lastError.message)
+              console.warn('⚠️ BG: Chrome mirror write failed (non-fatal):', chrome.runtime.lastError.message)
             }
           })
           
@@ -5577,18 +5577,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               totalBoxes: totalBoxes
             }) 
           } catch (e) {
-            console.error('âŒ BG: Failed to send response:', e)
+            console.error('❌ BG: Failed to send response:', e)
           }
         })
         .catch((error: any) => {
-          console.error('âŒ BG: Error saving to SQLite via HTTP:', error)
-          console.error('âŒ BG: Error details:', error.message)
-          console.error('âŒ BG: SQLite is the only backend - fix the Electron app!')
+          console.error('❌ BG: Error saving to SQLite via HTTP:', error)
+          console.error('❌ BG: Error details:', error.message)
+          console.error('❌ BG: SQLite is the only backend - fix the Electron app!')
           
           try {
             sendResponse({ success: false, error: 'Failed to save to SQLite: ' + String(error) })
           } catch (e) {
-            console.error('âŒ BG: Failed to send error response:', e)
+            console.error('❌ BG: Failed to send error response:', e)
           }
         })
       
@@ -5598,9 +5598,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'UPDATE_BOX_OUTPUT_SQLITE': {
       
       if (!msg.sessionKey || !msg.agentBoxId || msg.output === undefined) {
-        console.error('âŒ BG: Missing required data for UPDATE_BOX_OUTPUT_SQLITE')
+        console.error('❌ BG: Missing required data for UPDATE_BOX_OUTPUT_SQLITE')
         try { sendResponse({ success: false, error: 'Missing required data' }) } catch (e) {
-          console.error('âŒ BG: Failed to send error response:', e)
+          console.error('❌ BG: Failed to send error response:', e)
         }
         return true
       }
@@ -5622,8 +5622,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           )
           
           if (boxIndex === -1) {
-            console.warn('âš ï¸ BG: Box not found for output update:', msg.agentBoxId)
-            console.warn('âš ï¸ BG: Available boxes:', session.agentBoxes.map((b: any) => ({ id: b.id, identifier: b.identifier })))
+            console.warn('⚠️ BG: Box not found for output update:', msg.agentBoxId)
+            console.warn('⚠️ BG: Available boxes:', session.agentBoxes.map((b: any) => ({ id: b.id, identifier: b.identifier })))
             throw new Error('Box not found: ' + msg.agentBoxId)
           }
           
@@ -5670,13 +5670,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           })
           
           try { sendResponse({ success: true }) } catch (e) {
-            console.error('âŒ BG: Failed to send success response:', e)
+            console.error('❌ BG: Failed to send success response:', e)
           }
         })
         .catch((error: any) => {
-          console.error('âŒ BG: Error in UPDATE_BOX_OUTPUT_SQLITE:', error.message)
+          console.error('❌ BG: Error in UPDATE_BOX_OUTPUT_SQLITE:', error.message)
           try { sendResponse({ success: false, error: String(error) }) } catch (e) {
-            console.error('âŒ BG: Failed to send error response:', e)
+            console.error('❌ BG: Failed to send error response:', e)
           }
         })
       
