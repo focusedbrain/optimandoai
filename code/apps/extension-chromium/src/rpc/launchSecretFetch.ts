@@ -12,6 +12,11 @@ export interface LaunchSecretFetchDeps {
   /** Resolves true once the cached secret differs from `stale`; false on timeout. */
   awaitFreshSecret: (stale: string | null) => Promise<boolean>
   fetchImpl?: typeof fetch
+  /**
+   * While the desktop app has not approved this extension (pending, denied, expired) this returns
+   * the typed answer to use instead of a network request, so no caller sees a generic 401.
+   */
+  blocked?: () => Response | null
 }
 
 /** True for the app's global auth middleware rejection (electron main.ts), not for other 401s. */
@@ -38,6 +43,8 @@ export function createLaunchSecretFetch(deps: LaunchSecretFetchDeps) {
         ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
       })
     }
+    const blocked = deps.blocked?.()
+    if (blocked) return blocked
     const used = deps.getSecret()
     const res = await send(used)
     if (!(await isStaleLaunchSecretResponse(res))) return res

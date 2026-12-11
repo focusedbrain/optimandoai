@@ -6,6 +6,16 @@ import { maybePresentOrchestratorDisplayGridSession } from './services/presentOr
 import { findOpenSessionSurface } from './services/sessionSurfaceResolver'
 import { activateSessionForOptimization } from './services/sessionActivationForOptimization'
 import { createLaunchSecretFetch, isStaleLaunchSecretResponse } from './rpc/launchSecretFetch'
+import {
+  DESKTOP_APPROVAL_MSG,
+  DesktopApprovalTracker,
+  LOCAL_API_APPROVAL_FOCUS,
+  LOCAL_API_APPROVAL_REQUEST,
+  approvalBlockedHttpResponse,
+  approvalBlockedResponse,
+  isApprovalBlocking,
+  parsePairingStatusMessage,
+} from './desktopApproval/desktopApprovalState'
 
 import { RUN_MODE_ALLOCATED_SESSION_TYPE } from './services/runModeAllocatedSessionAutomation'
 import type { CustomModeRuntimeConfig } from './shared/ui/customModeRuntime'
@@ -359,6 +369,41 @@ let _vsbtCachedAt = 0
 // ---------------------------------------------------------------------------
 let _launchSecret: string | null = null;
 
+// ---------------------------------------------------------------------------
+// DESKTOP APPROVAL STATE: whether the desktop app has approved this extension.
+// While approval is pending, denied or expired, every call to the desktop app is
+// answered at once with the typed state (desktopApproval/desktopApprovalState.ts)
+// and every extension page shows it, instead of timeouts or misleading errors.
+// ---------------------------------------------------------------------------
+const desktopApproval = new DesktopApprovalTracker()
+desktopApproval.onChange((snap) => {
+  try {
+    chrome.runtime.sendMessage({ type: DESKTOP_APPROVAL_MSG.STATE, ...snap }, () => void chrome.runtime.lastError)
+  } catch {
+    /* no extension page open */
+  }
+  try {
+    if (snap.state === 'approval_pending') {
+      chrome.action.setBadgeText({ text: '!' })
+      chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' })
+    } else if (snap.state === 'approval_denied' || snap.state === 'approval_expired') {
+      chrome.action.setBadgeText({ text: '!' })
+      chrome.action.setBadgeBackgroundColor({ color: '#DC2626' })
+    } else if (snap.state === 'connected') {
+      chrome.action.setBadgeText({ text: 'ON' })
+      chrome.action.setBadgeBackgroundColor({ color: '#00FF00' })
+    }
+  } catch {
+    /* badge API unavailable */
+  }
+})
+
+/** The typed answer to return instead of calling the desktop app, or null when calls may go ahead. */
+function desktopApprovalBlock(): ReturnType<typeof approvalBlockedResponse> | null {
+  const snap = desktopApproval.get()
+  return isApprovalBlocking(snap.state) ? approvalBlockedResponse(snap) : null
+}
+
 /** Forward a vault status change to extension pages (runtime) and content scripts (tabs). */
 function broadcastVaultStatusChanged(event: { reason?: unknown; vaultId?: unknown; isUnlocked?: unknown }): void {
   if (event.isUnlocked === false) _cacheVsbt(null)
@@ -589,9 +634,11 @@ async function ensureLaunchSecret(maxWaitMs = 10000): Promise<boolean> {
   // Trigger WebSocket (re)connection â€” this is a no-op if already connected
   try { await connectToWebSocketServer(); } catch { /* ignore */ }
 
-  // Poll until the handshake delivers the secret or we time out
+  // Poll until the handshake delivers the secret or we time out. Stop at once when the app
+  // reports that approval is pending, denied or expired: the caller answers with that state.
   const start = Date.now();
   while (!_launchSecret && Date.now() - start < maxWaitMs) {
+    if (isApprovalBlocking(desktopApproval.get().state)) return false;
     await new Promise(r => setTimeout(r, 250));
   }
 
@@ -617,6 +664,10 @@ async function awaitFreshLaunchSecret(stale: string | null, maxWaitMs = 6000): P
 const electronFetch = createLaunchSecretFetch({
   getSecret: () => _launchSecret,
   awaitFreshSecret: (stale) => awaitFreshLaunchSecret(stale),
+  blocked: () => {
+    const snap = desktopApproval.get()
+    return isApprovalBlocking(snap.state) ? approvalBlockedHttpResponse(snap) : null
+  },
 })
 
 function _cacheVsbt(token: string | null) {
@@ -1373,6 +1424,12 @@ async function syncApiKeysToElectron(keysArg?: Record<string, string> | null): P
   }
 
   const ready = await ensureLaunchSecret(8000)
+  const approvalBlock = desktopApprovalBlock()
+  if (approvalBlock) {
+    // Retried automatically after approval (retrySyncIfPending on ELECTRON_HANDSHAKE).
+    await setApiKeySyncPending(true)
+    return approvalBlock
+  }
   if (!ready) {
     console.warn('[BG] syncApiKeysToElectron: launch secret not ready â€” skipping')
     await setApiKeySyncPending(true)
@@ -1498,9 +1555,11 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
         // Start heartbeat (more frequent for stability)
         startHeartbeat();
 
-        // Update badge
-        chrome.action.setBadgeText({ text: 'ON' });
-        chrome.action.setBadgeBackgroundColor({ color: '#00FF00' });
+        // Update badge (a pending / denied / expired approval keeps its "!" badge)
+        if (!isApprovalBlocking(desktopApproval.get().state)) {
+          chrome.action.setBadgeText({ text: 'ON' });
+          chrome.action.setBadgeBackgroundColor({ color: '#00FF00' });
+        }
         
         // Store connection state
         chrome.storage.local.set({ ws_connected: true, ws_last_connect: Date.now() });
@@ -1552,14 +1611,19 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
               // HTTP request.  Without it, the server returns 401.
               if (data.launchSecret && typeof data.launchSecret === 'string') {
                 _launchSecret = data.launchSecret
+                desktopApproval.set({ state: 'connected' })
                 void retrySyncIfPending()
               }
               if (data.message) {
               }
+            } else if (data.type === 'ELECTRON_PAIRING_STATUS') {
+              // Typed approval state from WR Desk (pending / denied / expired). The launch secret
+              // arrives as ELECTRON_HANDSHAKE on this same socket once the user clicks Allow.
+              const snap = parsePairingStatusMessage(data)
+              if (snap && snap.state !== 'connected') desktopApproval.set(snap)
             } else if (data.type === 'ELECTRON_PAIRING_REQUIRED') {
-              // WR Desk has not paired this extension yet: the user must click "Allow" in the
-              // desktop app. The launch secret arrives as ELECTRON_HANDSHAKE on this socket afterwards.
-              console.warn('[BG] WR Desk: approve this extension in the desktop app to connect')
+              // Older WR Desk builds send only this; newer ones also send ELECTRON_PAIRING_STATUS.
+              if (!isApprovalBlocking(desktopApproval.get().state)) desktopApproval.set({ state: 'approval_pending' })
             } else if (data.type === 'ELECTRON_LOG') {
               try { chrome.runtime.sendMessage({ type: 'ELECTRON_LOG', data }) } catch {}
             } else if (data.type === 'SELECTION_RESULT' || data.type === 'SELECTION_RESULT_IMAGE' || data.type === 'SELECTION_RESULT_VIDEO') {
@@ -2064,6 +2128,7 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
         chrome.action.setBadgeText({ text: 'OFF' });
         chrome.action.setBadgeBackgroundColor({ color: '#FF0000' });
         chrome.storage.local.set({ ws_connected: false });
+        desktopApproval.socketClosed();
         
         // Quick reconnect with exponential backoff (max 5 seconds)
         const delay = Math.min(500 * Math.pow(1.5, connectionAttempts), 5000);
@@ -2614,6 +2679,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false
   }
 
+  // Desktop approval state for extension pages (see desktopApproval/desktopApprovalState.ts).
+  if (msg.type === DESKTOP_APPROVAL_MSG.GET) {
+    sendResponse(desktopApproval.get())
+    return false
+  }
+  if (msg.type === DESKTOP_APPROVAL_MSG.FOCUS || msg.type === DESKTOP_APPROVAL_MSG.ASK_AGAIN) {
+    const wsType = msg.type === DESKTOP_APPROVAL_MSG.FOCUS ? LOCAL_API_APPROVAL_FOCUS : LOCAL_API_APPROVAL_REQUEST
+    ;(async () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        try { await connectToWebSocketServer() } catch { /* reported below */ }
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: wsType })) } catch { /* reported below */ }
+        sendResponse({ ok: true, ...desktopApproval.get() })
+      } else {
+        sendResponse({ ok: false, ...desktopApproval.get() })
+      }
+    })()
+    return true
+  }
+
   // BEAP PQ auth headers â€” used by beapCrypto for qBEAP ML-KEM calls to Electron
   if (msg.type === 'BEAP_GET_PQ_HEADERS') {
     sendResponse({
@@ -3136,6 +3222,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === 'ELECTRON_RPC') {
     ;(async () => {
       await ensureLaunchSecret(10000)
+      const approvalBlock = desktopApprovalBlock()
+      if (approvalBlock) {
+        sendResponse(approvalBlock)
+        return
+      }
       handleElectronRpc(
         msg as ElectronRpcRequest,
         sender,
@@ -3160,6 +3251,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // handshake may not have completed yet.  Without the secret every
         // HTTP request to Electron (except /api/health) returns 401.
         const hasSecret = await ensureLaunchSecret(10000);
+
+        // Approval pending / denied / expired: answer with that state, not a sign-in error.
+        const approvalBlock = desktopApprovalBlock();
+        if (approvalBlock) {
+          sendResponse(approvalBlock);
+          return;
+        }
 
         if (!hasSecret) {
           // Secret still missing â€“ check if Electron is at least alive
@@ -3468,6 +3566,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // Check if this is a vault RPC message (has type: 'VAULT_RPC')
   if (msg && msg.type === 'VAULT_RPC') {
+
+    // Handshake and vault RPCs: while approval applies, answer at once with the typed state
+    // (otherwise the app ignores the request and the caller hits its timeout).
+    const approvalBlock = desktopApprovalBlock()
+    if (approvalBlock) {
+      sendResponse(approvalBlock)
+      return true
+    }
 
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       console.error('[BG] WebSocket not connected for vault RPC')

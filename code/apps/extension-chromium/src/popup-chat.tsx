@@ -68,6 +68,7 @@ import {
 import { ConnectEmailLaunchSource, useConnectEmailFlow } from './shared/email/connectEmailFlow'
 import { pickDefaultEmailAccountRowId } from './shared/email/pickDefaultAccountRow'
 import { sessionDisplayLabel } from './utils/sessionDisplayLabel'
+import { DesktopApprovalNotice, useOnDesktopConnected } from './desktopApproval/DesktopApprovalNotice'
 import { EmailProvidersSection, type EmailAccount } from './wrguard/components/EmailProvidersSection'
 
 // =============================================================================
@@ -342,6 +343,10 @@ function PopupChatApp() {
     }
   }, [isLoggedIn]);
   
+  // A sign-in that met a pending / denied / expired desktop approval continues by itself
+  // once the desktop app approves this extension (no retry, no reload).
+  const resumeSignInAfterApprovalRef = useRef(false)
+
   // Handle Sign In click
   const handleSignIn = () => {
     if (isLoggingIn) return;
@@ -369,7 +374,12 @@ function PopupChatApp() {
       } else {
         const reason = response?.error || 'unknown';
         console.log('[AUTH] SSO failed. Reason:', reason);
-        if (response?.electronNotRunning) {
+        if (response?.approvalState) {
+          // Not a sign-in failure: the desktop app is waiting for (or refused) its approval.
+          resumeSignInAfterApprovalRef.current = true;
+          setElectronNotRunning(false);
+          setLoginError(reason);
+        } else if (response?.electronNotRunning) {
           setElectronNotRunning(true);
           setLoginError('Optirando Orchestrator is not running.');
           chrome.runtime.sendMessage({ type: 'OPEN_WRDESK_HOME_IF_NEEDED' });
@@ -380,6 +390,12 @@ function PopupChatApp() {
       }
     });
   };
+  useOnDesktopConnected(() => {
+    if (!resumeSignInAfterApprovalRef.current) return
+    resumeSignInAfterApprovalRef.current = false
+    setLoginError(null)
+    handleSignIn()
+  })
   
   // Handle Create Account click - opens optirando.com/register and highlights form
   const handleCreateAccount = () => {
@@ -2575,7 +2591,12 @@ function PopupChatApp() {
 const container = document.getElementById('root')
 if (container) {
   const root = createRoot(container)
-  root.render(<PopupChatApp />)
+  root.render(
+    <>
+      <DesktopApprovalNotice />
+      <PopupChatApp />
+    </>,
+  )
 }
 
 

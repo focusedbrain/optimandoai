@@ -7,6 +7,7 @@ import { useChatFocusStore } from './stores/chatFocusStore'
 import { fetchTriggerProjects } from './services/fetchTriggerProjects'
 import { createRoot } from 'react-dom/client'
 import { BackendSwitcherInline } from './components/BackendSwitcherInline'
+import { DesktopApprovalNotice, useOnDesktopConnected } from './desktopApproval/DesktopApprovalNotice'
 import { PackageBuilderPolicy } from './policy/components/PackageBuilderPolicy'
 import type { CanonicalPolicy } from './policy/schema'
 import { 
@@ -499,6 +500,10 @@ function SidepanelOrchestrator() {
     }
   }, [isLoggedIn]);
   
+  // A sign-in that met a pending / denied / expired desktop approval continues by itself
+  // once the desktop app approves this extension (no retry, no reload).
+  const resumeSignInAfterApprovalRef = useRef(false)
+
   // Handle Sign In click
   const handleAuthSignIn = () => {
     if (isLoggingIn) return;
@@ -523,7 +528,12 @@ function SidepanelOrchestrator() {
         });
       } else {
         const reason = response?.error || 'unknown';
-        if (response?.electronNotRunning) {
+        if (response?.approvalState) {
+          // Not a sign-in failure: the desktop app is waiting for (or refused) its approval.
+          resumeSignInAfterApprovalRef.current = true;
+          setElectronNotRunning(false);
+          setLoginError(reason);
+        } else if (response?.electronNotRunning) {
           setElectronNotRunning(true);
           setLoginError('Optirando Orchestrator is not running.');
           chrome.runtime.sendMessage({ type: 'OPEN_WRDESK_HOME_IF_NEEDED' });
@@ -534,6 +544,12 @@ function SidepanelOrchestrator() {
       }
     });
   };
+  useOnDesktopConnected(() => {
+    if (!resumeSignInAfterApprovalRef.current) return
+    resumeSignInAfterApprovalRef.current = false
+    setLoginError(null)
+    handleAuthSignIn()
+  })
   
   // Handle Create Account click
   const handleAuthCreateAccount = () => {
@@ -11068,5 +11084,10 @@ I'm now focused on optimizing this project. Share context, blockers, or referenc
 const container = document.getElementById('sidepanel-root')
 if (container) {
   const root = createRoot(container)
-  root.render(<SidepanelOrchestrator />)
+  root.render(
+    <>
+      <DesktopApprovalNotice />
+      <SidepanelOrchestrator />
+    </>,
+  )
 }

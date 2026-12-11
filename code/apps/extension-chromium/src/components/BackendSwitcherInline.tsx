@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { useOnDesktopConnected } from '../desktopApproval/DesktopApprovalNotice';
 
 // ============================================================================
 // SSO Entry Component - Enterprise-Grade Authentication UI
@@ -187,6 +188,10 @@ export function BackendSwitcherInline({ theme = 'standard', onLogout }: BackendS
     return parts[0]; // Just first name if no last name
   }
 
+  // A sign-in that met a pending / denied / expired desktop approval continues by itself
+  // once the desktop app approves this extension (the notice at the top shows the state).
+  const resumeSignInAfterApprovalRef = useRef(false)
+
   // Handle Sign In click - starts OIDC auth flow
   const handleSignIn = async () => {
     if (isLoggingIn) return;
@@ -216,7 +221,10 @@ export function BackendSwitcherInline({ theme = 'standard', onLogout }: BackendS
         } else {
           const reason = response?.error || 'unknown';
           console.log('[AUTH] SSO failed. Reason:', reason);
-          if (response?.electronNotRunning) {
+          if (response?.approvalState) {
+            resumeSignInAfterApprovalRef.current = true;
+            setElectronNotRunning(false);
+          } else if (response?.electronNotRunning) {
             setElectronNotRunning(true);
             chrome.runtime.sendMessage({ type: 'OPEN_WRDESK_HOME_IF_NEEDED' });
           } else {
@@ -229,6 +237,12 @@ export function BackendSwitcherInline({ theme = 'standard', onLogout }: BackendS
       console.error('[AUTH] Login error:', err);
     }
   };
+
+  useOnDesktopConnected(() => {
+    if (!resumeSignInAfterApprovalRef.current) return
+    resumeSignInAfterApprovalRef.current = false
+    void handleSignIn()
+  })
 
   const checkConnection = (): Promise<boolean> => {
     return new Promise(resolve => {
