@@ -9,10 +9,10 @@ const { appId } = require('./electron/app-id.json')
 
 /**
  * Parsed by scripts/kill-wr-desk.cjs — must contain a line matching:
- *   return 'C:\\build-output\\build015'
+ *   return 'C:\\build-output\\build016'
  */
 function windowsOutputDirMarker() {
-  return 'C:\\build-output\\build015'
+  return 'C:\\build-output\\build016'
 }
 
 /**
