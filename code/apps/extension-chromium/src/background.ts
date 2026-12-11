@@ -359,6 +359,37 @@ let _vsbtCachedAt = 0
 // ---------------------------------------------------------------------------
 let _launchSecret: string | null = null;
 
+/** Forward a vault status change to extension pages (runtime) and content scripts (tabs). */
+function broadcastVaultStatusChanged(event: { reason?: unknown; vaultId?: unknown; isUnlocked?: unknown }): void {
+  if (event.isUnlocked === false) _cacheVsbt(null)
+  const msg = { type: 'VAULT_STATUS_CHANGED', event }
+  try {
+    chrome.runtime.sendMessage(msg, () => void chrome.runtime.lastError)
+  } catch {
+    /* no extension page open */
+  }
+  try {
+    chrome.tabs.query({}, (tabs) => {
+      for (const t of tabs) {
+        if (t.id != null) chrome.tabs.sendMessage(t.id, msg, () => void chrome.runtime.lastError)
+      }
+    })
+  } catch {
+    /* tabs API unavailable */
+  }
+}
+
+// Earlier builds wrote every vault response to chrome.storage.local (decrypted items, session
+// tokens). Nothing reads those entries; remove them so no copy stays on disk.
+try {
+  chrome.storage.local.get(null, (all) => {
+    const stale = Object.keys(all || {}).filter((k) => k.startsWith('vault_response_'))
+    if (stale.length > 0) chrome.storage.local.remove(stale, () => void chrome.runtime.lastError)
+  })
+} catch {
+  /* storage unavailable */
+}
+
 // ---------------------------------------------------------------------------
 // WebMCP rate-limit tracking: maps tabId â†’ last invocation timestamp (ms).
 // Enforces a minimum 2s gap between WEBMCP_FILL_PREVIEW calls per tab.
@@ -1656,6 +1687,10 @@ function connectToWebSocketServer(forceReconnect = false): Promise<boolean> {
               } else {
                 console.log('[AgentBoxFix] bg:ws UPDATE_AGENT_BOX_OUTPUT skipped (no data object)')
               }
+            } else if (data.type === 'VAULT_STATUS_CHANGED') {
+              // Every vault create / unlock / lock on the desktop: tell extension pages and content
+              // scripts so open vault views and status-gated controls refresh without a reload.
+              broadcastVaultStatusChanged({ reason: data.reason, vaultId: data.vaultId, isUnlocked: data.isUnlocked })
             } else if (data.type === 'P2P_BEAP_RECEIVED') {
               const handshakeId = typeof data.handshakeId === 'string' ? data.handshakeId : ''
               try {
@@ -3586,8 +3621,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         fetchOptions.body = JSON.stringify(body)
       }
       
-      // Use retry logic
-      retryFetch(fullUrl, fetchOptions)
+      // Wait for the launch secret like every other path to 127.0.0.1:51248: after a service-worker
+      // restart it arrives with the WebSocket handshake, and a request without it is refused (401).
+      ensureLaunchSecret(8000)
+        .then(() => {
+          if (_launchSecret) headers['X-Launch-Secret'] = _launchSecret
+          return retryFetch(fullUrl, fetchOptions)
+        })
         .then(response => {
           clearTimeout(timeoutId) // Clear timeout on successful response
           // Fail-closed: 401 means the session is no longer valid on the
@@ -3617,8 +3657,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
           // Check if sendResponse is still valid (service worker might have suspended)
           try {
-            // Store response in chrome.storage as fallback
-            chrome.storage.local.set({ [`vault_response_${Date.now()}`]: data }).catch(() => {})
+            // Vault responses are never written to chrome.storage: they carry decrypted items,
+            // session tokens and recovery keys.
             sendResponse(data)
           } catch (e: any) {
             console.error('[BG] Error sending response (service worker may have suspended):', e)

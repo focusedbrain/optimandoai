@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import { sendToActiveTab, ACTIVE_TAB_UNAVAILABLE_MESSAGE } from './utils/sendToActiveTab'
 import { useUIStore } from './stores/useUIStore'
 import { useCustomModesStore } from './stores/useCustomModesStore'
 import { useChatFocusStore } from './stores/chatFocusStore'
@@ -2530,12 +2531,12 @@ I'm now focused on optimizing this project. Share context, blockers, or referenc
   }
 
   // Helper functions for new features
+  // Every panel button goes through here: the content script is injected on demand when the tab
+  // has none, and a page that cannot run it gets a one-sentence message instead of a silent no-op.
   const sendToContentScript = (action: string, data?: any) => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs[0]?.id) {
-        const message = data ? { type: action, data } : { type: action }
-        chrome.tabs.sendMessage(tabs[0].id, message)
-      }
+    const message = data ? { type: action, data } : { type: action }
+    void sendToActiveTab(message).then((delivered) => {
+      if (!delivered) showNotification(ACTIVE_TAB_UNAVAILABLE_MESSAGE, 'info')
     })
   }
 
