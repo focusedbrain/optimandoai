@@ -10,14 +10,28 @@
  * When a value comes from the environment it is written to the matching resources file so that
  * electron-builder's extraResources picks it up. If either value is missing or still a placeholder,
  * the build fails with exit code 1. Values are never printed; only a fingerprint of the client id is.
+ *
+ * EXTERNAL_MAIL_PARKED (packages/shared/src/externalMail/external-mail-switch.json, default true):
+ * while parked this step requires no client id or secret, writes no resources file and prints one
+ * line saying that external mail is parked. electron-builder.config.cjs and vite.config.ts then
+ * bundle no client. With the switch off the step behaves exactly as before.
  */
 
 const fs = require('fs')
 const path = require('path')
 
-const root = path.join(__dirname, '..')
-const targetId = path.join(root, 'resources', 'google-oauth-client-id.txt')
-const targetSecret = path.join(root, 'resources', 'google-oauth-client-secret.txt')
+const SWITCH_FILE = path.join(__dirname, '..', '..', '..', 'packages', 'shared', 'src', 'externalMail', 'external-mail-switch.json')
+
+/** Reads EXTERNAL_MAIL_PARKED from the one switch file. Missing or unreadable file counts as parked. */
+function readExternalMailParked(file = SWITCH_FILE) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8')).EXTERNAL_MAIL_PARKED !== false
+  } catch {
+    return true
+  }
+}
+
+const PARKED_LINE = '[prepare-google-oauth] External mail is parked (EXTERNAL_MAIL_PARKED): no Google OAuth client required or bundled.'
 
 function firstDataLine(text) {
   for (const line of text.split(/\r?\n/)) {
@@ -73,59 +87,83 @@ function writeValue(p, value) {
   fs.writeFileSync(p, `${value}\n`, 'utf8')
 }
 
-const envId = (process.env.GOOGLE_OAUTH_CLIENT_ID || process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_ID || '').trim()
-const envSecret = (
-  process.env.GOOGLE_OAUTH_CLIENT_SECRET || process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET || ''
-).trim()
-
-const problems = []
-
-// --- client id ---
-if (envId) {
-  if (isPlaceholderLine(envId)) {
-    problems.push('GOOGLE_OAUTH_CLIENT_ID is set but is not a valid "*.apps.googleusercontent.com" client id.')
-  } else {
-    writeValue(targetId, envId)
-    console.log('[prepare-google-oauth] Client id taken from environment; fingerprint:', oauthClientIdFingerprint(envId))
+/**
+ * @param {{ root?: string, env?: Record<string, string|undefined>, parked?: boolean, log?: Function, error?: Function }} [opts]
+ * @returns {number} process exit code
+ */
+function prepareGoogleOAuth(opts = {}) {
+  const root = opts.root || path.join(__dirname, '..')
+  const env = opts.env || process.env
+  const parked = opts.parked === undefined ? readExternalMailParked() : opts.parked
+  const log = opts.log || console.log
+  const error = opts.error || console.error
+  if (parked) {
+    log(PARKED_LINE)
+    return 0
   }
-} else {
-  const line = readFileValue(targetId)
-  if (isPlaceholderLine(line)) {
-    problems.push(
-      'Google OAuth client id missing: set GOOGLE_OAUTH_CLIENT_ID (or WR_DESK_GOOGLE_OAUTH_CLIENT_ID), ' +
-        'or create resources/google-oauth-client-id.txt from resources/google-oauth-client-id.txt.example.',
-    )
+  const targetId = path.join(root, 'resources', 'google-oauth-client-id.txt')
+  const targetSecret = path.join(root, 'resources', 'google-oauth-client-secret.txt')
+
+  const envId = (env.GOOGLE_OAUTH_CLIENT_ID || env.WR_DESK_GOOGLE_OAUTH_CLIENT_ID || '').trim()
+  const envSecret = (
+    env.GOOGLE_OAUTH_CLIENT_SECRET || env.WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET || ''
+  ).trim()
+
+  const problems = []
+
+  // --- client id ---
+  if (envId) {
+    if (isPlaceholderLine(envId)) {
+      problems.push('GOOGLE_OAUTH_CLIENT_ID is set but is not a valid "*.apps.googleusercontent.com" client id.')
+    } else {
+      writeValue(targetId, envId)
+      log('[prepare-google-oauth] Client id taken from environment; fingerprint:', oauthClientIdFingerprint(envId))
+    }
   } else {
-    console.log('[prepare-google-oauth] Client id taken from local resources file; fingerprint:', oauthClientIdFingerprint(line))
+    const line = readFileValue(targetId)
+    if (isPlaceholderLine(line)) {
+      problems.push(
+        'Google OAuth client id missing: set GOOGLE_OAUTH_CLIENT_ID (or WR_DESK_GOOGLE_OAUTH_CLIENT_ID), ' +
+          'or create resources/google-oauth-client-id.txt from resources/google-oauth-client-id.txt.example.',
+      )
+    } else {
+      log('[prepare-google-oauth] Client id taken from local resources file; fingerprint:', oauthClientIdFingerprint(line))
+    }
   }
+
+  // --- client secret ---
+  if (envSecret) {
+    if (isPlaceholderSecretLine(envSecret)) {
+      problems.push('GOOGLE_OAUTH_CLIENT_SECRET is set but looks like a placeholder.')
+    } else {
+      writeValue(targetSecret, envSecret)
+      log('[prepare-google-oauth] Client secret taken from environment (value not printed).')
+    }
+  } else {
+    const line = readFileValue(targetSecret)
+    if (isPlaceholderSecretLine(line)) {
+      problems.push(
+        'Google OAuth client secret missing: set GOOGLE_OAUTH_CLIENT_SECRET (or WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET), ' +
+          'or create resources/google-oauth-client-secret.txt from resources/google-oauth-client-secret.txt.example.',
+      )
+    } else {
+      log('[prepare-google-oauth] Client secret taken from local resources file (value not printed).')
+    }
+  }
+
+  if (problems.length > 0) {
+    error('')
+    error('[prepare-google-oauth] BUILD STOPPED: the Google OAuth Desktop client is not configured.')
+    for (const p of problems) error('  - ' + p)
+    error('  Both files are gitignored and must never be committed.')
+    error('')
+    return 1
+  }
+  return 0
 }
 
-// --- client secret ---
-if (envSecret) {
-  if (isPlaceholderSecretLine(envSecret)) {
-    problems.push('GOOGLE_OAUTH_CLIENT_SECRET is set but looks like a placeholder.')
-  } else {
-    writeValue(targetSecret, envSecret)
-    console.log('[prepare-google-oauth] Client secret taken from environment (value not printed).')
-  }
-} else {
-  const line = readFileValue(targetSecret)
-  if (isPlaceholderSecretLine(line)) {
-    problems.push(
-      'Google OAuth client secret missing: set GOOGLE_OAUTH_CLIENT_SECRET (or WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET), ' +
-        'or create resources/google-oauth-client-secret.txt from resources/google-oauth-client-secret.txt.example.',
-    )
-  } else {
-    console.log('[prepare-google-oauth] Client secret taken from local resources file (value not printed).')
-  }
-}
+module.exports = { prepareGoogleOAuth, readExternalMailParked, PARKED_LINE, SWITCH_FILE }
 
-if (problems.length > 0) {
-  console.error('')
-  console.error('[prepare-google-oauth] BUILD STOPPED: the Google OAuth Desktop client is not configured.')
-  for (const p of problems) console.error('  - ' + p)
-  console.error('  Both files are gitignored and must never be committed.')
-  console.error('')
-  process.exit(1)
+if (require.main === module) {
+  process.exitCode = prepareGoogleOAuth()
 }
-

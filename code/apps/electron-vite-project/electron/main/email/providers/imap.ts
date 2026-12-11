@@ -5,6 +5,7 @@
  * Supports WEB.DE, GMX, Yahoo, iCloud, AOL, and custom IMAP servers.
  */
 
+import { assertExternalMailNotParked } from '../externalMailPark'
 import { isRemoteMailChangesEnabled, logHeldRemoteMailChange, MAIL_SAFETY_SWITCH_OFF_MESSAGE } from '../mailSafetySwitch'
 import * as ImapMod from 'imap'
 import * as nodemailer from 'nodemailer'
@@ -233,6 +234,7 @@ export class ImapProvider extends BaseEmailProvider {
   private serverCapabilities: string[] = []
   
   async connect(config: EmailAccountConfig): Promise<void> {
+    assertExternalMailNotParked('IMAP/SMTP connect')
     if (!config.imap) {
       throw new Error('IMAP configuration required')
     }
@@ -346,6 +348,7 @@ export class ImapProvider extends BaseEmailProvider {
   }
   
   async testConnection(config: EmailAccountConfig): Promise<{ success: boolean; error?: string }> {
+    assertExternalMailNotParked('IMAP/SMTP testConnection')
     try {
       await this.connect(config)
       await this.disconnect()
@@ -2133,6 +2136,7 @@ export class ImapProvider extends BaseEmailProvider {
   }
 
   async sendEmail(payload: SendEmailPayload): Promise<SendResult> {
+    assertExternalMailNotParked('IMAP/SMTP sendEmail')
     if (!this.config?.smtp) {
       return { success: false, error: 'SMTP not configured' }
     }

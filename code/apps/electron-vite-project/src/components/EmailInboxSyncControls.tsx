@@ -3,6 +3,7 @@
  * Order: sync window select → Auto checkbox → Pull / Sync button.
  */
 
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import React from 'react'
 import { DEDICATED_SANDBOX_HOST_TRIGGERED_STATUS } from '../lib/dedicatedSandboxIngestionUi'
 
@@ -51,6 +52,8 @@ export default function EmailInboxSyncControls({
   hostTriggeredIngestion = false,
   readOnlyIngestionNode = false,
 }: EmailInboxSyncControlsProps) {
+  // EXTERNAL_MAIL_PARKED: no mail sync, so no sync controls.
+  if (isExternalMailParked()) return null
   const patchOk = typeof window !== 'undefined' && !!window.emailInbox?.patchAccountSyncPreferences
 
   const syncButtonTitle = readOnlyIngestionNode

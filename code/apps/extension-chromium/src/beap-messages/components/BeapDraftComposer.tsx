@@ -7,6 +7,7 @@
  * @version 1.0.0
  */
 
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import React, { useState, useRef } from 'react'
 import { useBeapMessagesStore } from '../useBeapMessagesStore'
 import type { BeapMessageUI, BeapAttachment } from '../types'
@@ -36,7 +37,7 @@ export const BeapDraftComposer: React.FC<BeapDraftComposerProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null)
   
   // Delivery method options
-  const [deliveryMethod, setDeliveryMethod] = useState<'email' | 'download' | 'messenger'>('email')
+  const [deliveryMethod, setDeliveryMethod] = useState<'email' | 'download' | 'messenger'>(isExternalMailParked() ? 'download' : 'email')
   
   const addOutboxMessage = useBeapMessagesStore(state => state.addOutboxMessage)
   
@@ -162,7 +163,7 @@ export const BeapDraftComposer: React.FC<BeapDraftComposerProps> = ({
               fontSize: '13px'
             }}
           >
-            <option value="email" style={{ background: isProfessional ? 'white' : '#1f2937' }}>📧 Email</option>
+            {!isExternalMailParked() && <option value="email" style={{ background: isProfessional ? 'white' : '#1f2937' }}>📧 Email</option>}
             <option value="download" style={{ background: isProfessional ? 'white' : '#1f2937' }}>💾 Download (USB/Wallet)</option>
             <option value="messenger" style={{ background: isProfessional ? 'white' : '#1f2937' }}>💬 Messenger</option>
           </select>

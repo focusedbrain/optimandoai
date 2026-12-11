@@ -14,6 +14,7 @@
  * - beapSubmode: BEAP Messages views
  */
 
+import { ExternalMailParkedNotice, isExternalMailParked } from './shared/email/ExternalMailParkedNotice'
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client'
 import { useUIStore } from './stores/useUIStore'
@@ -1221,7 +1222,7 @@ function PopupChatApp() {
                   cursor: 'pointer',
                 }}
               >
-                <option value="email" style={{ background: isStandard ? 'white' : '#1f2937', color: isStandard ? '#1f2937' : 'white' }}>📧 Email</option>
+                {!isExternalMailParked() && <option value="email" style={{ background: isStandard ? 'white' : '#1f2937', color: isStandard ? '#1f2937' : 'white' }}>📧 Email</option>}
                 <option value="p2p" style={{ background: isStandard ? 'white' : '#1f2937', color: isStandard ? '#1f2937' : 'white' }}>🔗 P2P</option>
                 <option value="download" style={{ background: isStandard ? 'white' : '#1f2937', color: isStandard ? '#1f2937' : 'white' }}>💾 Download (USB/Wallet)</option>
               </select>
@@ -2001,6 +2002,8 @@ function PopupChatApp() {
     
     // Email Compose workspace - plain email compose form
     if (dockedWorkspace === 'email-compose') {
+      // EXTERNAL_MAIL_PARKED: no plain e-mail composer while external mail is parked.
+      if (isExternalMailParked()) return <ExternalMailParkedNotice theme={theme === 'standard' ? 'light' : 'dark'} style={{ padding: '16px' }} />
       return renderEmailComposeContent()
     }
     
@@ -2408,7 +2411,7 @@ function PopupChatApp() {
             <option value="wr-chat" style={{ background: theme === 'standard' ? 'white' : '#1f2937', color: theme === 'standard' ? '#1f2937' : 'white' }}>💬 WR Chat</option>
             <option value="augmented-overlay" style={{ background: theme === 'standard' ? 'white' : '#1f2937', color: theme === 'standard' ? '#1f2937' : 'white' }}>🎯 Augmented Overlay</option>
             <option value="beap-messages" style={{ background: theme === 'standard' ? 'white' : '#1f2937', color: theme === 'standard' ? '#1f2937' : 'white' }}>📦 BEAP Messages</option>
-            <option value="email-compose" style={{ background: theme === 'standard' ? 'white' : '#1f2937', color: theme === 'standard' ? '#1f2937' : 'white' }}>✉️ Email Compose</option>
+            {!isExternalMailParked() && <option value="email-compose" style={{ background: theme === 'standard' ? 'white' : '#1f2937', color: theme === 'standard' ? '#1f2937' : 'white' }}>✉️ Email Compose</option>}
             <option value="wrguard" style={{ background: theme === 'standard' ? 'white' : '#1f2937', color: theme === 'standard' ? '#1f2937' : 'white' }}>🔒 WRGuard</option>
           </select>
           

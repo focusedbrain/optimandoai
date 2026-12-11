@@ -1,3 +1,4 @@
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import { useEffect, useState, useCallback, useRef } from 'react'
 import './App.css'
 import AnalysisCanvas from './components/AnalysisCanvas'
@@ -453,6 +454,8 @@ function App() {
             {/* P3 sandbox UI: compose shortcuts absent on sandbox — backend (P1/P2) already refuses sends */}
             {!isSandbox && (
               <>
+                {/* EXTERNAL_MAIL_PARKED: no plain e-mail composer while external mail is parked */}
+                {!isExternalMailParked() && (
                 <button
                   type="button"
                   onClick={() => { setActiveView('beap-inbox'); setInboxComposeRequest('email') }}
@@ -467,6 +470,7 @@ function App() {
                 >
                   ✉
                 </button>
+                )}
                 <button
                   type="button"
                   onClick={() => { setActiveView('beap-inbox'); setInboxComposeRequest('beap') }}

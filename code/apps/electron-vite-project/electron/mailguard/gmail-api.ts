@@ -5,6 +5,7 @@
  * without rendering emails in the browser.
  */
 
+import { assertExternalMailNotParked, ExternalMailParkedError, isExternalMailParked } from '../main/email/externalMailPark'
 import { BrowserWindow, app } from 'electron'
 import { appIconPath } from '../main/appIcon'
 import * as https from 'https'
@@ -82,6 +83,7 @@ export function getOAuthCredentials(): { clientId: string; clientSecret: string 
  * Start OAuth2 authorization flow
  */
 export function startOAuthFlow(): Promise<boolean> {
+  if (isExternalMailParked()) return Promise.reject(new ExternalMailParkedError('MailGuard Gmail OAuth'))
   return new Promise((resolve, reject) => {
     if (!OAUTH_CONFIG.clientId || !OAUTH_CONFIG.clientSecret) {
       reject(new Error('OAuth credentials not configured'))
@@ -324,6 +326,7 @@ async function ensureValidToken(): Promise<string> {
  * Fetch email content by message ID via Gmail API
  */
 export async function fetchEmailById(messageId: string): Promise<GmailMessage> {
+  assertExternalMailNotParked('MailGuard Gmail fetch')
   const accessToken = await ensureValidToken()
   
   return new Promise((resolve, reject) => {
@@ -362,6 +365,7 @@ export async function fetchEmailById(messageId: string): Promise<GmailMessage> {
  * Search for emails and get their IDs
  */
 export async function searchEmails(query: string, maxResults: number = 10): Promise<string[]> {
+  assertExternalMailNotParked('MailGuard Gmail search')
   const accessToken = await ensureValidToken()
   
   return new Promise((resolve, reject) => {
@@ -406,6 +410,7 @@ export async function searchEmails(query: string, maxResults: number = 10): Prom
  * Find email by subject and sender (to match inbox row preview)
  */
 export async function findEmailByPreview(from: string, subject: string): Promise<GmailMessage | null> {
+  assertExternalMailNotParked('MailGuard Gmail find')
   try {
     // Build search query
     const query = `from:(${from}) subject:(${subject})`
@@ -583,6 +588,7 @@ function getCredentialsPath(): string {
  * **Throws** when the protected storage is unavailable — nothing is written in plain form.
  */
 export function saveCredentialsToDisk(): void {
+  if (isExternalMailParked()) return // EXTERNAL_MAIL_PARKED: nothing is written
   const filePath = getCredentialsPath()
   const payload = JSON.stringify({ _e: encryptValue(JSON.stringify(exportCredentials())) })
   fs.writeFileSync(filePath, payload, 'utf-8')
@@ -594,6 +600,7 @@ export function saveCredentialsToDisk(): void {
  * left untouched; a file that does not decrypt is refused.
  */
 export function loadCredentialsFromDisk(): boolean {
+  if (isExternalMailParked()) return false
   try {
     const filePath = getCredentialsPath()
     if (!fs.existsSync(filePath)) {

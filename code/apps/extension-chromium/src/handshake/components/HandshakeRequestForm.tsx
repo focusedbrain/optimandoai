@@ -15,6 +15,7 @@
  * - Real RPC call via initiateHandshake
  */
 
+import { ExternalMailParkedNotice, isExternalMailParked } from '../../shared/email/ExternalMailParkedNotice'
 import React, { useState, useEffect } from 'react'
 import { initiateHandshake } from '../handshakeRpc'
 import { buildInitiateContextOptions } from '../buildInitiateContextOptions'
@@ -259,6 +260,7 @@ export function HandshakeRequestForm({
       <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
 
         {/* Connected Email Accounts */}
+        {isExternalMailParked() ? <ExternalMailParkedNotice theme={isStandard ? 'light' : 'dark'} /> : (
         <div style={{ padding: '14px', borderRadius: '10px', border: sectionBorder, background: isStandard ? 'rgba(139,92,246,0.05)' : 'rgba(139,92,246,0.1)' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -341,6 +343,7 @@ export function HandshakeRequestForm({
             </div>
           )}
         </div>
+        )}
 
         {/* Your Fingerprint — prominent */}
         <div style={{

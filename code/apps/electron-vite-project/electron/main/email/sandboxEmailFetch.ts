@@ -23,6 +23,7 @@
  * between polls.
  */
 
+import { assertExternalMailNotParked } from './externalMailPark'
 import { OutlookProvider } from './providers/outlook'
 import { GmailProvider } from './providers/gmail'
 import { getCredentialsForOAuth, type GmailCreds } from './credentials'
@@ -143,6 +144,7 @@ export async function resolveOauthForSandboxReadFetch(
   tokenRecord: RoleScopedTokenRecord,
   providerKind: 'gmail' | 'microsoft365',
 ): Promise<NonNullable<EmailAccountConfig['oauth']>> {
+  assertExternalMailNotParked('sandbox read token resolve')
   const base = oauthConfigFromRoleScopedReadRecord(tokenRecord)
   if (base.oauthClientId?.trim()) return base
 
@@ -198,6 +200,7 @@ export async function fetchOpaqueViaOutlook(
     folder?: string
   } = {},
 ): Promise<SandboxFetchedMessage[]> {
+  assertExternalMailNotParked('sandbox Outlook fetch')
   const maxMessages = opts.maxMessages ?? MAX_MESSAGES_PER_POLL
   const folder = opts.folder ?? 'inbox'
   const oauth = await resolveOauthForSandboxReadFetch(accountId, tokenRecord, 'microsoft365')
@@ -308,6 +311,7 @@ export async function fetchOpaqueViaGmail(
     folder?: string
   } = {},
 ): Promise<SandboxFetchedMessage[]> {
+  assertExternalMailNotParked('sandbox Gmail fetch')
   const maxMessages = opts.maxMessages ?? MAX_MESSAGES_PER_POLL
   const folder = (opts.folder ?? 'inbox').toLowerCase()
   const oauth = await resolveOauthForSandboxReadFetch(accountId, tokenRecord, 'gmail')

@@ -6,6 +6,7 @@
  * All data returned is sanitized - no raw HTML or binary content.
  */
 
+import { assertExternalMailNotParked, isExternalMailParked, logExternalMailParked } from './externalMailPark'
 import { isRemoteMailChangesEnabled, logHeldRemoteMailChange, MAIL_SAFETY_SWITCH_OFF_MESSAGE, RemoteMailChangesDisabledError } from './mailSafetySwitch'
 import { app } from 'electron'
 import { isUserDataPathBootstrapped } from '../../userDataBootstrapState'
@@ -432,6 +433,8 @@ function backupAccountsFileIfExists(): void {
  * Load accounts from disk with decryption of OAuth tokens
  */
 function loadAccounts(): EmailAccountConfig[] {
+  // EXTERNAL_MAIL_PARKED: email-accounts.json is neither read nor changed while parked.
+  assertExternalMailNotParked('email-accounts.json load')
   const accountsPath = getAccountsPath()
   emailAccountsPersistenceDiagnostics.accountsFilePath = accountsPath
   emailAccountsPersistenceDiagnostics.credentialDecryptIssues = []
@@ -640,6 +643,7 @@ function isAccountIdPresentOnDisk(accountId: string): boolean {
  * @throws If the JSON file cannot be written safely (callers must roll back in-memory mutations).
  */
 function persistEmailAccounts(accounts: EmailAccountConfig[]): void {
+  assertExternalMailNotParked('email-accounts.json write')
   const accountsPath = getAccountsPath()
   emailAccountsPersistenceDiagnostics.accountsFilePath = accountsPath
   emailAccountsDebugLog('Saving', accounts.length, 'accounts to:', accountsPath, 'encrypt:', isSecureStorageAvailable())
@@ -839,6 +843,11 @@ class EmailGateway implements IEmailGateway {
   private mailboxDuplicateCollapseAttempted = false
   
   constructor() {
+    if (isExternalMailParked()) {
+      // EXTERNAL_MAIL_PARKED: stored accounts stay on disk untouched and unread.
+      logExternalMailParked('EmailGateway account load')
+      return
+    }
     this.accounts = loadAccounts()
     console.log(`[EmailGateway] Loaded ${this.accounts.length} accounts`)
   }
@@ -974,6 +983,7 @@ class EmailGateway implements IEmailGateway {
   }
   
   async addAccount(config: Omit<EmailAccountConfig, 'id' | 'createdAt' | 'updatedAt'>): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.addAccount')
     const now = Date.now()
     const account: EmailAccountConfig = {
       ...config,
@@ -1261,6 +1271,7 @@ class EmailGateway implements IEmailGateway {
   }
   
   async testConnection(id: string): Promise<{ success: boolean; error?: string }> {
+    assertExternalMailNotParked('EmailGateway.testConnection')
     const account = this.accounts.find(a => a.id === id)
     if (!account) {
       // For new accounts being tested before save
@@ -1916,6 +1927,7 @@ class EmailGateway implements IEmailGateway {
     messageId: string, 
     payload: Omit<SendEmailPayload, 'inReplyTo' | 'references'>
   ): Promise<SendResult> {
+    assertExternalMailNotParked('EmailGateway.sendReply')
     const account = this.findAccount(accountId)
     const provider = await this.getConnectedProvider(account)
     
@@ -1938,6 +1950,7 @@ class EmailGateway implements IEmailGateway {
   }
   
   async sendEmail(accountId: string, payload: SendEmailPayload): Promise<SendResult> {
+    assertExternalMailNotParked('EmailGateway.sendEmail')
     const account = this.findAccount(accountId)
 
     // ── UX-2b D3: send-role token bridge ──────────────────────────────────────
@@ -2115,6 +2128,7 @@ class EmailGateway implements IEmailGateway {
     displayName?: string,
     gmailOptions?: { gmailOAuthCredentialSource?: GmailOAuthCredentialSource },
   ): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.connect')
     const { scopeSetCanSend, resolveOAuthScopes } = await import('./oauthScopes')
     const planned = resolveOAuthScopes(provider, 'read')
     if (scopeSetCanSend([...planned])) {
@@ -2196,6 +2210,7 @@ class EmailGateway implements IEmailGateway {
     syncWindowDays?: number,
     options?: { gmailOAuthCredentialSource?: GmailOAuthCredentialSource },
   ): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.connect')
     const { resolveConnectOAuthScopeRole } = await import('./resolveConnectOAuthScopeRole')
     if ((await resolveConnectOAuthScopeRole()) === 'read') {
       return this.connectRoleScopedOAuthAccount('gmail', displayName, options)
@@ -2291,6 +2306,7 @@ class EmailGateway implements IEmailGateway {
    * Start Outlook/Microsoft 365 OAuth flow and create account
    */
   async connectOutlookAccount(displayName?: string, syncWindowDays?: number): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.connect')
     const { resolveConnectOAuthScopeRole } = await import('./resolveConnectOAuthScopeRole')
     if ((await resolveConnectOAuthScopeRole()) === 'read') {
       return this.connectRoleScopedOAuthAccount('microsoft365', displayName)
@@ -2342,6 +2358,7 @@ class EmailGateway implements IEmailGateway {
    * Zoho Mail OAuth — same Smart Sync defaults as other API providers (30d / 500).
    */
   async connectZohoAccount(displayName?: string, syncWindowDays?: number): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.connect')
     const { oauth, email, folders, zohoDatacenter } = await zohoProvider.startOAuthFlow()
     const norm = (email || '').trim().toLowerCase()
     /** Dedupe only when Zoho returned a primary address; empty email would be ambiguous across accounts. */
@@ -2400,6 +2417,7 @@ class EmailGateway implements IEmailGateway {
     smtpPassword?: string
     syncWindowDays?: number
   }): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.connect')
     // Create account config for IMAP
     const imapSecurity = normalizeSecurityMode(config.security, 'ssl')
     const smtpSecurityNorm = normalizeSecurityMode(config.smtpSecurity ?? config.security, imapSecurity)
@@ -2450,6 +2468,7 @@ class EmailGateway implements IEmailGateway {
    * before persisting; passwords are sealed via the same disk encryption path as other accounts.
    */
   async connectCustomImapSmtpAccount(payload: CustomImapSmtpConnectPayload): Promise<EmailAccountInfo> {
+    assertExternalMailNotParked('EmailGateway.connect')
     validateCustomImapSmtpPayload(payload)
     /** Wizard / preload always send a number; normalize for API callers that omit the field. */
     const connectSyncWindowDays = normalizeNewAccountSyncWindowDays(payload.syncWindowDays)
@@ -2716,6 +2735,7 @@ class EmailGateway implements IEmailGateway {
   }
   
   private async getProvider(account: EmailAccountConfig): Promise<IEmailProvider> {
+    assertExternalMailNotParked('EmailGateway provider')
     switch (account.provider) {
       case 'gmail':
         return new GmailProvider()
@@ -2739,6 +2759,7 @@ class EmailGateway implements IEmailGateway {
    * accounts from disk; `persistEmailAccounts()` only writes ciphertext to JSON and does not mutate `this.accounts`.
    */
   private async getConnectedProvider(account: EmailAccountConfig): Promise<IEmailProvider> {
+    assertExternalMailNotParked('EmailGateway provider connect')
     if (account.provider === 'imap') {
       try {
         assertImapCredentialsUsableForConnect(account)

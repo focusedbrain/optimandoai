@@ -9,10 +9,10 @@ const { appId } = require('./electron/app-id.json')
 
 /**
  * Parsed by scripts/kill-wr-desk.cjs — must contain a line matching:
- *   return 'C:\\build-output\\build016'
+ *   return 'C:\\build-output\\build017'
  */
 function windowsOutputDirMarker() {
-  return 'C:\\build-output\\build016'
+  return 'C:\\build-output\\build017'
 }
 
 /**
@@ -42,9 +42,22 @@ function tesseractCoreWasmPath() {
 // tesseract.js resolves its own Node-compatible worker from the asarUnpacked package.
 // Only the WASM core needs to be extracted as an extraResource.
 
-/** Includes gitignored `google-oauth-client-id.txt` / `google-oauth-client-secret.txt` (required; checked by prepare-google-oauth-resource.cjs) outside asar. */
+/**
+ * EXTERNAL_MAIL_PARKED (packages/shared/src/externalMail/external-mail-switch.json): while parked the
+ * gitignored Google OAuth client files are left out of the package even if they exist locally.
+ * With the switch off they are included as before (required; checked by prepare-google-oauth-resource.cjs).
+ */
+const { readExternalMailParked } = require('./scripts/prepare-google-oauth-resource.cjs')
+const EXTERNAL_MAIL_PARKED = readExternalMailParked()
+
 const extraResources = [
-  { from: 'resources', to: '.', filter: ['**/*'] },
+  {
+    from: 'resources',
+    to: '.',
+    filter: EXTERNAL_MAIL_PARKED
+      ? ['**/*', '!google-oauth-client-id.txt', '!google-oauth-client-secret.txt']
+      : ['**/*'],
+  },
 ]
 
 const wasm = tesseractCoreWasmPath()

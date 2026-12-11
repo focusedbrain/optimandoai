@@ -1,4 +1,5 @@
 ﻿import './bootstrapUserData'
+import { externalMailParkedResult, isExternalMailParked, logExternalMailParked, parkedEmailSend } from './main/email/externalMailPark'
 import { app, BrowserWindow, globalShortcut, Tray, Menu, Notification, screen, dialog, shell, ipcMain } from 'electron'
 import { loginWithKeycloak, prepareLoginUrl, setUrlOpener } from '../src/auth/login'
 import { saveRefreshToken, clearRefreshToken } from '../src/auth/tokenStore'
@@ -3129,7 +3130,9 @@ app.whenReady().then(async () => {
     }
 
     // ========== GMAIL OAUTH (built-in client id) ==========
-    try {
+    // EXTERNAL_MAIL_PARKED: no client is bundled, so the start-up check is skipped.
+    if (isExternalMailParked()) logExternalMailParked('Gmail OAuth start-up check')
+    else try {
       const {
         isBuiltinGmailOAuthConfigured,
         isEmailDeveloperModeEnabled,
@@ -5699,8 +5702,9 @@ app.whenReady().then(async () => {
     }) + '\n')
   } catch {}
 
-  // Load Gmail API credentials if saved
-  try {
+  // Load Gmail API credentials if saved (not while external mail is parked: nothing is read)
+  if (isExternalMailParked()) logExternalMailParked('MailGuard Gmail API credentials load')
+  else try {
     const { loadCredentialsFromDisk } = await import('./mailguard/gmail-api')
     if (loadCredentialsFromDisk()) {
       console.log('[MAIN] Gmail API credentials loaded from disk')
@@ -5747,19 +5751,26 @@ app.whenReady().then(async () => {
 
     // Wire BEAP handshake â†’ email transport bridge
     try {
-      const { emailGateway } = await import('./main/email/gateway')
-      setEmailSendFn(emailGateway.sendEmail.bind(emailGateway))
-      {
-        const { setDefaultEmailAccountResolver } = await import('./main/handshake/emailTransport')
-        const { pickDefaultEmailAccountRowId } = await import('./main/email/domain/accountRowPicker')
-        setDefaultEmailAccountResolver(async () => pickDefaultEmailAccountRowId(await emailGateway.listAccounts()) ?? null)
+      if (isExternalMailParked()) {
+        // EXTERNAL_MAIL_PARKED: the e-mail copy of a handshake (and a BEAP package by e-mail) is
+        // skipped with one log line per send; relay and file delivery are not affected.
+        setEmailSendFn(parkedEmailSend)
+        logExternalMailParked('handshake and BEAP e-mail transport wiring')
+      } else {
+        const { emailGateway } = await import('./main/email/gateway')
+        setEmailSendFn(emailGateway.sendEmail.bind(emailGateway))
+        {
+          const { setDefaultEmailAccountResolver } = await import('./main/handshake/emailTransport')
+          const { pickDefaultEmailAccountRowId } = await import('./main/email/domain/accountRowPicker')
+          setDefaultEmailAccountResolver(async () => pickDefaultEmailAccountRowId(await emailGateway.listAccounts()) ?? null)
+        }
+        setEmailFunctions(
+          emailGateway.listMessages.bind(emailGateway),
+          emailGateway.getMessage.bind(emailGateway),
+          emailGateway.listAttachments.bind(emailGateway),
+          emailGateway.extractAttachmentText.bind(emailGateway),
+        )
       }
-      setEmailFunctions(
-        emailGateway.listMessages.bind(emailGateway),
-        emailGateway.getMessage.bind(emailGateway),
-        emailGateway.listAttachments.bind(emailGateway),
-        emailGateway.extractAttachmentText.bind(emailGateway),
-      )
 
       setSSOSessionProvider(() => {
         try {
@@ -10675,6 +10686,15 @@ httpApp.post('/api/wrchat/watchdog/continuous', async (req, res) => {
     })
 
     // ===== EMAIL GATEWAY API Endpoints =====
+
+    // EXTERNAL_MAIL_PARKED: every /api/email route answers "not available" without touching an
+    // account, a token or a provider. The account list is empty.
+    httpApp.use('/api/email', (req, res, next) => {
+      if (!isExternalMailParked()) return next()
+      logExternalMailParked('local API /api/email')
+      if (req.method === 'GET' && req.path === '/accounts') return res.json({ ok: true, data: [], parked: true })
+      return res.status(503).json({ ...externalMailParkedResult(), parked: true })
+    })
     
     // GET /api/email/credentials/gmail - Check Gmail credentials with honest source
     httpApp.get('/api/email/credentials/gmail', async (_req, res) => {

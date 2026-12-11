@@ -7,6 +7,7 @@
  * Refactored to use centralized OAuth server manager for production-grade reliability.
  */
 
+import { assertExternalMailNotParked } from '../externalMailPark'
 import { app, shell } from 'electron'
 import * as https from 'https'
 import * as fs from 'fs'
@@ -164,6 +165,7 @@ export class GmailProvider extends BaseEmailProvider {
   private standardConnectAuthorizeClientIdFingerprint: string | null = null
   
   async connect(config: EmailAccountConfig): Promise<void> {
+    assertExternalMailNotParked('Gmail connect')
     if (!config.oauth) {
       throw new Error('Gmail requires OAuth authentication')
     }
@@ -223,6 +225,7 @@ export class GmailProvider extends BaseEmailProvider {
   }
   
   async testConnection(config: EmailAccountConfig): Promise<{ success: boolean; error?: string }> {
+    assertExternalMailNotParked('Gmail testConnection')
     try {
       await this.connect(config)
       
@@ -626,6 +629,7 @@ export class GmailProvider extends BaseEmailProvider {
   }
   
   async sendEmail(payload: SendEmailPayload): Promise<SendResult> {
+    assertExternalMailNotParked('Gmail sendEmail')
     try {
       // Build RFC 2822 message
       const message = this.buildRfc2822Message(payload)
@@ -675,6 +679,7 @@ export class GmailProvider extends BaseEmailProvider {
     resolved?: ResolvedGmailOAuth,
     scopeRole: OAuthScopeRole = 'all',
   ): Promise<NonNullable<EmailAccountConfig['oauth']>> {
+    assertExternalMailNotParked('Gmail startOAuthFlow')
     const oauthConfig = resolved ?? (await resolveGmailOAuthForConnect())
     this.standardConnectAuthorizeClientIdFingerprint = null
     if (oauthConfig.credentialSourceUsed === 'builtin_public') {
@@ -1114,6 +1119,7 @@ export class GmailProvider extends BaseEmailProvider {
   }
   
   private async refreshAccessToken(): Promise<void> {
+    assertExternalMailNotParked('Gmail token refresh')
     const stored = this.config?.oauth
     const userCreds = await getCredentialsForOAuth('gmail')
     if (!this.refreshToken) {

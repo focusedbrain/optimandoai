@@ -8,6 +8,7 @@
  * @version 2.0.0
  */
 
+import { ExternalMailParkedNotice, isExternalMailParked } from '../../shared/email/ExternalMailParkedNotice'
 import React from 'react'
 import { pickDefaultEmailAccountRowId } from '../../shared/email/pickDefaultAccountRow'
 import {
@@ -236,6 +237,10 @@ export const EmailProvidersSection: React.FC<EmailProvidersSectionProps> = ({
   ingestionStatus,
   isSandbox = false,
 }) => {
+  // EXTERNAL_MAIL_PARKED: no mail accounts can be connected or used in this build.
+  if (isExternalMailParked()) {
+    return <ExternalMailParkedNotice theme={theme === 'professional' || theme === 'standard' ? 'light' : 'dark'} style={{ padding: '16px 18px' }} />
+  }
   const defaultEmailAccountRowId = pickDefaultEmailAccountRowId(emailAccounts)
   const isLightTheme = theme === 'professional' || theme === 'standard'
   const textColor = isLightTheme ? '#0f172a' : 'white'

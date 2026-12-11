@@ -9,6 +9,7 @@
  * @version 1.0.0
  */
 
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import React, { useState, useCallback } from 'react'
 import { ImportEmailModal } from './ImportEmailModal'
 import { ImportMessengerModal } from './ImportMessengerModal'
@@ -78,6 +79,8 @@ export const InboxImportBar: React.FC<InboxImportBarProps> = ({
         </div>
         
         {/* Email Button */}
+        {/* EXTERNAL_MAIL_PARKED: no import from a mail provider while parked */}
+        {!isExternalMailParked() && (
         <button
           onClick={() => setEmailModalOpen(true)}
           onMouseEnter={() => setHoveredButton('email')}
@@ -87,6 +90,7 @@ export const InboxImportBar: React.FC<InboxImportBarProps> = ({
           <span style={{ fontSize: '16px' }}>📧</span>
           <span>Email</span>
         </button>
+        )}
         
         {/* Messenger Button */}
         <button

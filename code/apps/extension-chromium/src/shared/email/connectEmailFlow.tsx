@@ -10,6 +10,7 @@
  * (`resolveConnectOAuthScopeRole`) — no separate consent wizard or topology routing here.
  */
 
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { EmailConnectWizard } from '../components/EmailConnectWizard'
 import { ConnectEmailLaunchSource } from './connectEmailTypes'
@@ -54,6 +55,11 @@ export function useConnectEmailFlow(options: UseConnectEmailFlowOptions): UseCon
   const pendingSuccessRef = useRef(false)
 
   const openConnectEmail = useCallback((source: ConnectEmailLaunchSource, openOpts?: { reconnectAccountId?: string }) => {
+    if (isExternalMailParked()) {
+      // EXTERNAL_MAIL_PARKED: the connect wizard never opens.
+      console.info('[ConnectEmailFlow] not opened: external mail is parked', { source })
+      return
+    }
     console.info('[ConnectEmailFlow] open', { source, reconnectAccountId: openOpts?.reconnectAccountId })
     setReconnectAccountId(openOpts?.reconnectAccountId?.trim() || null)
     setLaunchSource(source)
@@ -87,7 +93,9 @@ export function useConnectEmailFlow(options: UseConnectEmailFlowOptions): UseCon
 
   const wizardTheme = wizardThemeFromFlowTheme(options.theme)
 
-  const connectEmailFlowModal = (
+  const connectEmailFlowModal = isExternalMailParked() ? (
+    <React.Fragment />
+  ) : (
     <EmailConnectWizard
       isOpen={isOpen}
       onClose={handleClose}

@@ -3,6 +3,7 @@
  * Datacenter: `com` (default) or `eu` for mail.zoho.eu / accounts.zoho.eu.
  */
 
+import { assertExternalMailNotParked } from '../externalMailPark'
 import { shell } from 'electron'
 import * as https from 'https'
 import { URL } from 'url'
@@ -88,6 +89,7 @@ export class ZohoProvider extends BaseEmailProvider {
   }
 
   async connect(config: EmailAccountConfig): Promise<void> {
+    assertExternalMailNotParked('Zoho connect')
     if (!config.oauth) {
       throw new Error('Zoho Mail requires OAuth authentication')
     }
@@ -208,6 +210,7 @@ export class ZohoProvider extends BaseEmailProvider {
   }
 
   private async refreshAccessToken(): Promise<void> {
+    assertExternalMailNotParked('Zoho token refresh')
     const oauthConfigRaw = await getCredentialsForOAuth('zoho')
     if (!oauthConfigRaw || !this.refreshToken) {
       throw new Error('Cannot refresh Zoho token: missing credentials')
@@ -274,6 +277,7 @@ export class ZohoProvider extends BaseEmailProvider {
   }
 
   async testConnection(config: EmailAccountConfig): Promise<{ success: boolean; error?: string }> {
+    assertExternalMailNotParked('Zoho testConnection')
     try {
       await this.connect(config)
       await this.ensureZohoAccountId()
@@ -566,6 +570,7 @@ export class ZohoProvider extends BaseEmailProvider {
   }
 
   async sendEmail(payload: SendEmailPayload): Promise<SendResult> {
+    assertExternalMailNotParked('Zoho sendEmail')
     try {
       const aid = await this.ensureZohoAccountId()
       const fromAddr = (this.config?.email || '').trim()
@@ -718,6 +723,7 @@ export class ZohoProvider extends BaseEmailProvider {
     folders: EmailAccountConfig['folders']
     zohoDatacenter: 'com' | 'eu'
   }> {
+    assertExternalMailNotParked('Zoho startOAuthFlow')
     const oauthConfigRawStart = await getCredentialsForOAuth('zoho')
     if (!oauthConfigRawStart) {
       throw new Error(

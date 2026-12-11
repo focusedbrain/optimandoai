@@ -69,14 +69,28 @@ const WRC_TEST_REGISTRY_ALIAS =
         },
       ]
 
-const oauthId =
-  process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() ||
-  process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_ID?.trim() ||
-  ''
-const oauthSecret =
-  process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
-  process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
-  ''
+/** EXTERNAL_MAIL_PARKED: one switch, read from packages/shared/src/externalMail/external-mail-switch.json. */
+function readExternalMailParked(): boolean {
+  try {
+    const file = path.resolve(root, '../../packages/shared/src/externalMail/external-mail-switch.json')
+    return JSON.parse(fs.readFileSync(file, 'utf8')).EXTERNAL_MAIL_PARKED !== false
+  } catch {
+    return true
+  }
+}
+const EXTERNAL_MAIL_PARKED = readExternalMailParked()
+
+/** While external mail is parked no Google OAuth client is embedded in the main bundle. */
+const oauthId = EXTERNAL_MAIL_PARKED
+  ? ''
+  : process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() ||
+    process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_ID?.trim() ||
+    ''
+const oauthSecret = EXTERNAL_MAIL_PARKED
+  ? ''
+  : process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
+    process.env.WR_DESK_GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
+    ''
 
 export default defineConfig({
   base: './',

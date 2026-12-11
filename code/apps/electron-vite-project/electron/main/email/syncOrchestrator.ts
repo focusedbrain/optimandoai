@@ -12,6 +12,7 @@
  * @version 1.1.0
  */
 
+import { assertExternalMailNotParked } from './externalMailPark'
 import { isRemoteMailChangesEnabled } from './mailSafetySwitch'
 import { processPendingP2PBeapEmails } from './beapEmailIngestion'
 import { notifyBeapInboxDashboard } from './beapInboxDashboardNotify'
@@ -428,6 +429,7 @@ function notePullOutcomeForStuckDetection(
  * Serialized per `accountId` so manual Pull and auto-sync never run concurrently for the same account.
  */
 export async function syncAccountEmails(db: any, options: SyncAccountOptions): Promise<SyncResult> {
+  assertExternalMailNotParked('mail sync')
   const accountId = options.accountId
   console.error('[SYNC] syncAccountEmails called:', accountId)
 
@@ -1151,6 +1153,7 @@ export function startAutoSync(
   /** Resume background remote-queue drain when bounded inline drain does not finish. */
   getDbForRemoteDrain?: () => Promise<any> | any,
 ): { stop: () => void } {
+  assertExternalMailNotParked('auto-sync loop')
   let timeoutId: ReturnType<typeof setTimeout> | null = null
 
   const tick = async () => {

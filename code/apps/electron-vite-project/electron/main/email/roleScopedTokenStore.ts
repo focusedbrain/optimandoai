@@ -28,6 +28,7 @@
  * for the multi-machine A2 split and does not change the single-machine path.
  */
 
+import { assertExternalMailNotParked } from './externalMailPark'
 import { app } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -106,6 +107,7 @@ export function saveRoleScopedTokens(
   tokens: OAuthTokens,
   meta?: { clientId?: string; grantedScope?: string },
 ): void {
+  assertExternalMailNotParked('email-role-tokens saveRoleScopedTokens')
   ensureDir()
   const envelope: StoredEnvelope = {
     accountId,
@@ -121,6 +123,7 @@ export function saveRoleScopedTokens(
 
 /** Load and decrypt a role's tokens, or null when none stored. */
 export function loadRoleScopedTokens(accountId: string, role: TokenRole): RoleScopedTokenRecord | null {
+  assertExternalMailNotParked('email-role-tokens loadRoleScopedTokens')
   const p = fileFor(accountId, role)
   if (!fs.existsSync(p)) return null
   try {
@@ -140,6 +143,7 @@ export function loadRoleScopedTokens(accountId: string, role: TokenRole): RoleSc
 }
 
 export function hasRoleScopedTokens(accountId: string, role: TokenRole): boolean {
+  assertExternalMailNotParked('email-role-tokens hasRoleScopedTokens')
   return fs.existsSync(fileFor(accountId, role))
 }
 
@@ -148,6 +152,7 @@ export function hasRoleScopedTokens(accountId: string, role: TokenRole): boolean
  * Returns true if a file was removed.
  */
 export function deleteRoleScopedTokens(accountId: string, role: TokenRole): boolean {
+  assertExternalMailNotParked('email-role-tokens deleteRoleScopedTokens')
   const p = fileFor(accountId, role)
   if (!fs.existsSync(p)) return false
   fs.unlinkSync(p)
@@ -160,6 +165,7 @@ export function deleteRoleScopedTokens(accountId: string, role: TokenRole): bool
  * No-op when the source has no token or the destination already has one for that role.
  */
 export function migrateRoleScopedTokens(fromAccountId: string, toAccountId: string, role: TokenRole): boolean {
+  assertExternalMailNotParked('email-role-tokens migrateRoleScopedTokens')
   if (fromAccountId === toAccountId) return false
   if (hasRoleScopedTokens(toAccountId, role)) {
     deleteRoleScopedTokens(fromAccountId, role)
@@ -178,6 +184,7 @@ export function migrateRoleScopedTokens(fromAccountId: string, toAccountId: stri
 
 /** Which split roles currently hold tokens for an account (for audit/UX). */
 export function listRoleScopedTokenRoles(accountId: string): TokenRole[] {
+  assertExternalMailNotParked('email-role-tokens listRoleScopedTokenRoles')
   const roles: TokenRole[] = []
   for (const role of ['send', 'read'] as const) {
     if (hasRoleScopedTokens(accountId, role)) roles.push(role)
@@ -187,6 +194,7 @@ export function listRoleScopedTokenRoles(accountId: string): TokenRole[] {
 
 /** Account ids that currently have a sandbox read-client token file (metadata only). */
 export function listReadScopedAccountIds(): string[] {
+  assertExternalMailNotParked('email-role-tokens listReadScopedAccountIds')
   const dir = baseDir()
   if (!fs.existsSync(dir)) return []
   const ids: string[] = []

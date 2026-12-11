@@ -3,6 +3,7 @@
  * Send pipeline matches `EmailComposeOverlay`: `window.emailAccounts.sendEmail` + `EMAIL_SIGNATURE`.
  */
 
+import { ExternalMailParkedNotice, isExternalMailParked } from '@ext/shared/email/ExternalMailParkedNotice'
 import { useState, useRef, useEffect, useCallback, type CSSProperties } from 'react'
 import { ConnectEmailLaunchSource } from '@ext/shared/email/connectEmailFlow'
 import { EMAIL_SIGNATURE, type DraftAttachment } from './EmailComposeOverlay'
@@ -28,7 +29,7 @@ const draftSurface: CSSProperties = {
 
 const draftFocusRing = '0 0 0 1px #6366f1'
 
-export function EmailInlineComposer({ onClose, onSent, replyTo }: EmailInlineComposerProps) {
+function EmailInlineComposerConnected({ onClose, onSent, replyTo }: EmailInlineComposerProps) {
   const border = '1px solid #e2e8f0'
   const muted = '#64748b'
   // Use a dark-on-light palette matching the BEAP composer so the title and
@@ -531,6 +532,12 @@ export function EmailInlineComposer({ onClose, onSent, replyTo }: EmailInlineCom
       </div>
     </div>
   )
+}
+
+/** EXTERNAL_MAIL_PARKED: the mail-account UI is replaced by a notice. */
+export function EmailInlineComposer(props: EmailInlineComposerProps) {
+  if (isExternalMailParked()) return <ExternalMailParkedNotice />
+  return <EmailInlineComposerConnected {...props} />
 }
 
 export default EmailInlineComposer

@@ -7,6 +7,7 @@
  * Refactored to use centralized OAuth server manager for production-grade reliability.
  */
 
+import { assertExternalMailNotParked } from '../externalMailPark'
 import { app, shell } from 'electron'
 import type { IncomingHttpHeaders } from 'http'
 import * as https from 'https'
@@ -85,6 +86,7 @@ export class OutlookProvider extends BaseEmailProvider {
   private orchestratorFolderCache: Map<string, string> = new Map()
   
   async connect(config: EmailAccountConfig): Promise<void> {
+    assertExternalMailNotParked('Outlook connect')
     if (!config.oauth) {
       throw new Error('Outlook requires OAuth authentication')
     }
@@ -112,6 +114,7 @@ export class OutlookProvider extends BaseEmailProvider {
   }
   
   async testConnection(config: EmailAccountConfig): Promise<{ success: boolean; error?: string }> {
+    assertExternalMailNotParked('Outlook testConnection')
     try {
       await this.connect(config)
       
@@ -667,6 +670,7 @@ export class OutlookProvider extends BaseEmailProvider {
   }
   
   async sendEmail(payload: SendEmailPayload): Promise<SendResult> {
+    assertExternalMailNotParked('Outlook sendEmail')
     try {
       const message: Record<string, unknown> = {
         subject: payload.subject,
@@ -736,6 +740,7 @@ export class OutlookProvider extends BaseEmailProvider {
   async startOAuthFlow(
     scopeRole: OAuthScopeRole = 'all',
   ): Promise<{ oauth: EmailAccountConfig['oauth']; email: string }> {
+    assertExternalMailNotParked('Outlook startOAuthFlow')
     const oauthConfigRaw = await getCredentialsForOAuth('outlook')
     if (!oauthConfigRaw) {
       throw new Error('Outlook OAuth client credentials not configured. Please set up an Azure AD application.')
@@ -927,6 +932,7 @@ export class OutlookProvider extends BaseEmailProvider {
   }
   
   private async refreshAccessToken(): Promise<void> {
+    assertExternalMailNotParked('Outlook token refresh')
     const oauthConfigRaw = await getCredentialsForOAuth('outlook')
     if (!oauthConfigRaw || !this.refreshToken) {
       throw new Error('Cannot refresh token: missing credentials')

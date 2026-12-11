@@ -3,6 +3,7 @@
  * and BEAP composers when delivery is email. Connect flow uses the same wizard as the inbox * (`useConnectEmailFlow` / EmailConnectWizard).
  */
 
+import { ExternalMailParkedNotice, isExternalMailParked } from '@ext/shared/email/ExternalMailParkedNotice'
 import { useCallback, useEffect, useState } from 'react'
 import { pickDefaultEmailAccountRowId } from '@ext/shared/email/pickDefaultAccountRow'
 import {
@@ -76,7 +77,7 @@ export interface EmailAccountSelectorProps {
   onLoadingChange?: (loading: boolean) => void
 }
 
-export function EmailAccountSelector({
+function EmailAccountSelectorConnected({
   selectedAccountId,
   onAccountChange,
   connectTheme = 'professional',
@@ -243,6 +244,12 @@ export function EmailAccountSelector({
       {connectEmailFlowModal}
     </div>
   )
+}
+
+/** EXTERNAL_MAIL_PARKED: the mail-account UI is replaced by a notice. */
+export function EmailAccountSelector(props: EmailAccountSelectorProps) {
+  if (isExternalMailParked()) return <ExternalMailParkedNotice />
+  return <EmailAccountSelectorConnected {...props} />
 }
 
 export default EmailAccountSelector

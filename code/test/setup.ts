@@ -86,3 +86,9 @@ if (typeof window !== 'undefined') {
 if (process.env.WRDESK_ALLOW_CPU_INFERENCE == null || process.env.WRDESK_ALLOW_CPU_INFERENCE === '') {
   process.env.WRDESK_ALLOW_CPU_INFERENCE = '1'
 }
+
+// ── EXTERNAL_MAIL_PARKED (Vitest default: off) ─────────────────────────────
+// The app default is parked (packages/shared/src/externalMail/external-mail-switch.json). Existing
+// suites keep testing the unparked behaviour, which must stay unchanged; the parked behaviour has
+// its own tests (externalMailParked*.test.ts), which switch it on with setExternalMailParkedForTests(true).
+;(globalThis as Record<symbol, unknown>)[Symbol.for('wrdesk.externalMailParked.testOverride')] = false

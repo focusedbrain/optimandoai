@@ -7,6 +7,7 @@
  * @version 1.0.0
  */
 
+import { isExternalMailParked, logExternalMailParked } from './externalMailPark'
 import { logHeldRemoteMailChange, remoteMailChangesReadyToSend } from './mailSafetySwitch'
 import { randomUUID } from 'crypto'
 import { existsSync, unlinkSync } from 'fs'
@@ -264,6 +265,11 @@ export function cancelRemoteDeletion(db: any, messageId: string): boolean {
 export async function executePendingDeletions(db: any): Promise<ExecutePendingDeletionsResult> {
   const result: ExecutePendingDeletionsResult = { executed: 0, failed: 0 }
   if (!db) return result
+  if (isExternalMailParked()) {
+    // EXTERNAL_MAIL_PARKED: the queue stays as it is; nothing is sent to a mail server.
+    logExternalMailParked('remote deletion queue')
+    return result
+  }
 
   try {
     // Mail safety switch: OFF → hold; ON → first drop deletions queued while it was off.

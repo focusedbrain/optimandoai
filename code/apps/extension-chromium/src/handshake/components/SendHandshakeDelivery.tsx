@@ -8,6 +8,7 @@
  *  - "Email as attachment"  → Download .beap capsule; recipient copies the email template.
  */
 
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import React, { useState, useEffect } from 'react'
 import { initiateHandshake, buildHandshakeForDownload } from '../handshakeRpc'
 import { HandshakeContextProfilePicker } from './HandshakeContextProfilePicker'
@@ -725,6 +726,8 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
         <div>
           <label style={labelStyle}>Delivery method</label>
           <div style={{ display: 'flex', gap: '8px' }}>
+            {/* EXTERNAL_MAIL_PARKED: no API send from a mailbox while external mail is parked */}
+            {!isExternalMailParked() && (
             <DeliveryOption
               mode="api"
               selected={mode === 'api'}
@@ -733,6 +736,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
               onClick={() => setMode('api')}
               t={t}
             />
+            )}
             <DeliveryOption
               mode="attachment"
               selected={mode === 'attachment'}

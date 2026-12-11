@@ -3,6 +3,7 @@
  * Send pipeline mirrors EmailInlineComposer (does not import it per product constraint).
  */
 
+import { ExternalMailParkedNotice, isExternalMailParked } from '@ext/shared/email/ExternalMailParkedNotice'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { ConnectEmailLaunchSource } from '@ext/shared/email/connectEmailFlow'
@@ -20,7 +21,7 @@ export interface DashboardEmailComposerProps {
   onClose: () => void
 }
 
-export function DashboardEmailComposer({ onClose }: DashboardEmailComposerProps) {
+function DashboardEmailComposerConnected({ onClose }: DashboardEmailComposerProps) {
   const connect = useDraftRefineStore((s) => s.connect)
   const disconnect = useDraftRefineStore((s) => s.disconnect)
   const connected = useDraftRefineStore((s) => s.connected)
@@ -330,6 +331,12 @@ export function DashboardEmailComposer({ onClose }: DashboardEmailComposerProps)
       </div>
     </div>
   )
+}
+
+/** EXTERNAL_MAIL_PARKED: the mail-account UI is replaced by a notice. */
+export function DashboardEmailComposer(props: DashboardEmailComposerProps) {
+  if (isExternalMailParked()) return <ExternalMailParkedNotice />
+  return <DashboardEmailComposerConnected {...props} />
 }
 
 export default DashboardEmailComposer

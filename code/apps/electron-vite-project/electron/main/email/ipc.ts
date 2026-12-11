@@ -5,6 +5,7 @@
  * These handlers expose email operations to the renderer process.
  */
 
+import { externalMailParkedResult, isExternalMailParked, logExternalMailParked } from './externalMailPark'
 import { remoteMailChangesReadyToSend } from './mailSafetySwitch'
 import { ipcMain, BrowserWindow, shell, dialog, app } from 'electron'
 import { appIconPath } from '../appIcon'
@@ -625,6 +626,10 @@ let imapBruteForceAutoSyncIntervalHandle: ReturnType<typeof setInterval> | null 
 
 function ensureImapBruteForceAutoSyncIntervalRegistered(getDb: () => Promise<any> | any): void {
   if (imapBruteForceAutoSyncIntervalHandle != null) return
+  if (isExternalMailParked()) {
+    logExternalMailParked('IMAP auto-sync interval')
+    return
+  }
 
   imapBruteForceAutoSyncIntervalHandle = setInterval(() => {
     void (async () => {
@@ -765,6 +770,18 @@ export function registerEmailHandlers(getInboxDb?: () => Promise<any> | any): vo
   ] as const
   channels.forEach(ch => ipcMain.removeHandler(ch))
   ipcMain.removeHandler('email:diagnoseImap')
+
+  if (isExternalMailParked()) {
+    // EXTERNAL_MAIL_PARKED: every mail channel answers "not available"; none reads an account,
+    // a token or a provider. The account list is empty, so the UI shows no mail account.
+    logExternalMailParked('email IPC handlers')
+    for (const ch of [...channels, 'email:diagnoseImap'] as const) {
+      ipcMain.handle(ch, async () =>
+        ch === 'email:listAccounts' ? { ok: true, data: [], parked: true } : { ...externalMailParkedResult(), parked: true },
+      )
+    }
+    return
+  }
 
   // =================================================================
   // Account Management
@@ -2058,7 +2075,9 @@ Rules:
   // SIMPLE DRAIN PROCESSOR — timer-based (every 10s), up to 20 rows, no pull-lock / chain flags.
   // Runs alongside legacy code paths; `scheduleOrchestratorRemoteDrain` is a no-op while primary.
   // ═══════════════════════════════════════════════════════════
-  if (!simpleOrchestratorRemoteDrainInterval) {
+  if (isExternalMailParked()) {
+    logExternalMailParked('orchestrator remote drain interval')
+  } else if (!simpleOrchestratorRemoteDrainInterval) {
     let simpleDrainRunning = false
     simpleOrchestratorRemoteDrainInterval = setInterval(() => {
       void (async () => {
@@ -2409,8 +2428,9 @@ Rules:
   }
 
   /** Watchdog uses this same `getDb` as handlers (no module-level resolveDb mismatch). */
-  ensureOrchestratorRemoteDrainWatchdog(getDb)
-  setImmediate(() => {
+  if (isExternalMailParked()) logExternalMailParked('orchestrator remote drain watchdog and startup enqueue')
+  else ensureOrchestratorRemoteDrainWatchdog(getDb)
+  if (!isExternalMailParked()) setImmediate(() => {
     void (async () => {
       try {
         const db = await resolveDb()
@@ -3311,6 +3331,10 @@ Rules:
    */
   void (async () => {
     try {
+      if (isExternalMailParked()) {
+        logExternalMailParked('auto-sync resume at start-up')
+        return
+      }
       const db = await resolveDb()
       if (!db) return
       const anyAuto = db.prepare('SELECT 1 FROM email_sync_state WHERE auto_sync_enabled = 1 LIMIT 1').get()

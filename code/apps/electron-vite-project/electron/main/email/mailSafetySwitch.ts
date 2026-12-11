@@ -24,6 +24,7 @@
  * Not covered (user-initiated, per message): mark read/unread, flag/unflag, sending mail.
  */
 
+import { isExternalMailParked } from './externalMailPark'
 import fs from 'fs'
 import path from 'path'
 import { app } from 'electron'
@@ -230,6 +231,8 @@ export function dropHeldRemoteMailChanges(db: any, enabledAtIso: string, nowIso:
  * Switch OFF → false (send nothing). Switch ON → drops the held backlog first, then true.
  */
 export function remoteMailChangesReadyToSend(db: any): boolean {
+  // EXTERNAL_MAIL_PARKED: nothing reaches a mail server, whatever this switch says.
+  if (isExternalMailParked()) return false
   const since = getRemoteMailChangesEnabledSince()
   if (!since) return false
   dropHeldRemoteMailChanges(db, since)

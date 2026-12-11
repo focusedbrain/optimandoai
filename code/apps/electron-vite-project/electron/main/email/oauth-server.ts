@@ -10,6 +10,7 @@
  * - Request routing for multiple providers
  */
 
+import { assertExternalMailNotParked } from './externalMailPark'
 import * as http from 'http'
 import * as net from 'net'
 import * as url from 'url'
@@ -181,6 +182,7 @@ class OAuthServerManager {
     provider: 'gmail' | 'outlook' | 'zoho',
     timeoutMs: number = DEFAULT_TIMEOUT,
   ): Promise<OAuthCallbackResult> {
+    assertExternalMailNotParked('OAuth loopback startOAuthFlow')
     const { resultPromise } = await this.beginOAuthFlow(provider, timeoutMs)
     return resultPromise
   }

@@ -6,6 +6,7 @@
 
  */
 
+import { isExternalMailParked } from '@shared/externalMail/externalMailSwitch'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { useDraftRefineStore } from '../stores/useDraftRefineStore';
@@ -1167,7 +1168,8 @@ export function BeapInlineComposer({
                 outline: 'none',
               }}
             >
-              <option value="email">Email</option>
+              {/* EXTERNAL_MAIL_PARKED: no e-mail delivery while parked */}
+              {!isExternalMailParked() && <option value="email">Email</option>}
 
               <option value="p2p">P2P</option>
 
