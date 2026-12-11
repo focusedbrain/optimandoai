@@ -95,6 +95,7 @@ module.exports = {
     'node_modules/whatwg-url/**',
     'node_modules/tr46/**',
     'node_modules/webidl-conversions/**',
+    'node_modules/better-sqlite3-multiple-ciphers/**',
   ],
   extraResources,
   win: {
