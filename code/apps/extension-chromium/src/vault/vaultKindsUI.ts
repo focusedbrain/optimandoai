@@ -43,7 +43,7 @@ export const VAULT_TEXT = {
     `Without a recovery key this vault cannot be opened on another device or after a reset of ${osProfileName()}.`,
   needsRecovery: 'This vault has no key on this device for this account, so open it with its recovery key.',
   toStandard: 'The vault will open when you sign in on this device, and its password will no longer be used.',
-  toExtra: 'The vault will need its own password and will lock automatically, and its recovery key will stop working.',
+  toExtra: 'After this change the vault opens only with its password, and a forgotten password cannot be recovered.',
 }
 
 const S = {
@@ -442,7 +442,6 @@ export async function renderVaultKindSettings(el: HTMLElement, container: HTMLEl
         <input type="password" id="vault-kind-new" autocomplete="new-password" style="${S.input}"/>
         <label style="${S.label}" for="vault-kind-repeat">Repeat password</label>
         <input type="password" id="vault-kind-repeat" autocomplete="new-password" style="${S.input}"/>
-        <p style="${S.note}">${VAULT_TEXT.noPasswordReset}</p>
         <button id="vault-kind-confirm" class="wrv-btn-primary" style="${S.primary}">Change to Extra protected</button>`
     const confirm = change.querySelector('#vault-kind-confirm') as HTMLButtonElement
     confirm.addEventListener('click', async () => {
