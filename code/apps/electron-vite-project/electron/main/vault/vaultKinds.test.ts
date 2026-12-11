@@ -32,7 +32,7 @@ import { _setSafeStorageForTests, type SafeStorageLike } from '../db/wrappedKey'
 import { loadSqlite } from '../db/sqlite'
 import { VaultService } from './service'
 import { VAULT_PLAIN_FILE_MESSAGE, getVaultMetaPath, getVaultPath, registerVault } from './db'
-import { VAULT_KEY_ERROR, deviceCopyPath } from './vaultKeys'
+import { CANNOT_OPEN_HERE_MESSAGE, NO_USABLE_DEVICE_KEY_MESSAGE, VAULT_KEY_ERROR, deviceCopyPath, hasUsableDeviceCopy } from './vaultKeys'
 import { VAULT_ACCOUNT_ERROR } from './vaultOwnerIdentity'
 
 const ISS = 'https://issuer.example/realms/wr'
@@ -42,9 +42,13 @@ const PASSWORD = 'correct horse battery staple 42'
 const PASSWORD2 = 'another long passphrase 7'
 const MARKER = 'MARKER-7f3a9c1e-vault-plaintext-probe'
 
-/** Reversible stand-in for safeStorage (XOR pad), so a wrapped file is not the hex key. */
-function fakeSafeStorage(available = true): SafeStorageLike {
-  const pad = (b: Buffer) => Buffer.from(b.map((x, i) => x ^ (0x5a + (i % 7))))
+/**
+ * Reversible stand-in for safeStorage (XOR pad), so a wrapped file is not the hex key. A different
+ * `osAccount` stands for another OS account or installation: its blobs look valid but unwrap to
+ * garbage, as DPAPI blobs do after a Windows reinstall or a lost protected-storage state.
+ */
+function fakeSafeStorage(available = true, osAccount = 0): SafeStorageLike {
+  const pad = (b: Buffer) => Buffer.from(b.map((x, i) => x ^ (0x5a + osAccount + (i % 7))))
   return {
     isEncryptionAvailable: () => available,
     encryptString: (s: string) => Buffer.concat([Buffer.from('v10'), pad(Buffer.from(s, 'utf8'))]),
@@ -260,6 +264,80 @@ describe('standard vault', () => {
     await svc.openStandard(id)
     expect(svc.getStatus().isUnlocked).toBe(true)
     svc.lock()
+  })
+})
+
+describe('standard vault: device key file present but unusable on this device', () => {
+  const account = { owner_sub: userA.sub, owner_iss: userA.iss }
+
+  it('with a recovery copy: offers the recovery key, then replaces the unusable device key file', async () => {
+    const svc = new VaultService()
+    const id = await svc.createVault(null, 'Mine', undefined, 'passphrase', 'standard')
+    const itemId = await addMarker(svc)
+    const recovery = await svc.createRecoveryKey()
+    svc.lock()
+
+    const devPath = deviceCopyPath(id, account)
+    const before = readFileSync(devPath)
+    _setSafeStorageForTests(fakeSafeStorage(true, 1)) // same files, another OS account
+    expect(existsSync(devPath)).toBe(true)
+    expect(hasUsableDeviceCopy(id, account)).toBe(false)
+
+    const row = svc.getStatus().availableVaults?.find((v) => v.id === id)
+    expect(row?.needs_recovery_key).toBe(true)
+    expect(row?.has_recovery_key).toBe(true)
+
+    const err: any = await svc.openStandard(id).catch((e) => e)
+    expect(err.code).toBe(VAULT_KEY_ERROR.DEVICE_COPY_MISSING)
+    expect(err.message).toBe(NO_USABLE_DEVICE_KEY_MESSAGE)
+    expect(err.message).not.toMatch(/CORRUPT|unwrap|devkey|[\\/]/)
+    expect(await svc.openStandardAtSignIn('test-unusable-copy')).toBeNull()
+
+    await svc.unlockWithRecoveryKey(recovery, id)
+    expect(await readMarker(svc, itemId)).toBe(MARKER)
+    const after = readFileSync(devPath)
+    expect(after.equals(before)).toBe(false)
+    expect(hasUsableDeviceCopy(id, account)).toBe(true)
+    expect(svc.getStatus().availableVaults?.find((v) => v.id === id)?.needs_recovery_key).toBe(false)
+    svc.lock()
+
+    await svc.openStandard(id)
+    expect(await readMarker(svc, itemId)).toBe(MARKER)
+    svc.lock()
+  })
+
+  it('without a recovery copy: says it cannot be opened on this device and leaves the file alone', async () => {
+    const svc = new VaultService()
+    const id = await svc.createVault(null, 'Mine', undefined, 'passphrase', 'standard')
+    svc.lock()
+
+    const devPath = deviceCopyPath(id, account)
+    const before = readFileSync(devPath)
+    _setSafeStorageForTests(fakeSafeStorage(true, 1))
+
+    const row = svc.getStatus().availableVaults?.find((v) => v.id === id)
+    expect(row?.needs_recovery_key).toBe(true)
+    expect(row?.has_recovery_key).toBe(false)
+
+    const err: any = await svc.openStandard(id).catch((e) => e)
+    expect(err.code).toBe(VAULT_KEY_ERROR.CANNOT_OPEN_HERE)
+    expect(err.message).toBe(CANNOT_OPEN_HERE_MESSAGE)
+    await expect(svc.unlockWithRecoveryKey('AAAA-'.repeat(12) + 'AAAA', id)).rejects.toMatchObject({
+      code: VAULT_KEY_ERROR.NO_RECOVERY_COPY,
+    })
+    expect(readFileSync(devPath).equals(before)).toBe(true)
+    expect(svc.getStatus().isUnlocked).toBe(false)
+  })
+
+  it('a missing device key without a recovery copy gives the same sentence', async () => {
+    const svc = new VaultService()
+    const id = await svc.createVault(null, 'Mine', undefined, 'passphrase', 'standard')
+    svc.lock()
+    rmSync(deviceCopyPath(id, account))
+    await expect(svc.openStandard(id)).rejects.toMatchObject({
+      code: VAULT_KEY_ERROR.CANNOT_OPEN_HERE,
+      message: CANNOT_OPEN_HERE_MESSAGE,
+    })
   })
 })
 

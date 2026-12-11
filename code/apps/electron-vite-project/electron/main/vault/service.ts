@@ -65,10 +65,12 @@ import {
   VAULT_KEY_FORMAT,
   VAULT_KEY_ERROR,
   NO_PROTECTED_STORAGE_MESSAGE,
+  NO_USABLE_DEVICE_KEY_MESSAGE,
+  CANNOT_OPEN_HERE_MESSAGE,
   accountTag,
   deviceProtectionAvailable,
   generateRecoveryKey,
-  hasDeviceCopy,
+  hasUsableDeviceCopy,
   makePasswordCopy,
   makeRecoveryCopy,
   openPasswordCopy,
@@ -373,19 +375,20 @@ export class VaultService {
       return this.session.extensionToken.toString('hex')
     }
 
+    // A device copy that is missing, cannot be unwrapped by this OS account, or does not open the
+    // data key all mean the same to the user: no usable key here, so the recovery key or nothing.
+    const noUsableKey = () =>
+      meta.recovery
+        ? vaultKeyError(VAULT_KEY_ERROR.DEVICE_COPY_MISSING, NO_USABLE_DEVICE_KEY_MESSAGE)
+        : vaultKeyError(VAULT_KEY_ERROR.CANNOT_OPEN_HERE, CANNOT_OPEN_HERE_MESSAGE)
     const vaultKey = readDeviceCopy(targetId, owner)
-    if (!vaultKey) {
-      throw vaultKeyError(
-        VAULT_KEY_ERROR.DEVICE_COPY_MISSING,
-        'This vault has no key on this device for this account; open it with its recovery key.',
-      )
-    }
+    if (!vaultKey) throw noUsableKey()
     let dek: Buffer
     try {
       dek = await unwrapDataKey(meta.wrappedDEK, vaultKey, targetId)
     } catch {
       zeroize(vaultKey)
-      throw vaultKeyError(VAULT_KEY_ERROR.DEVICE_COPY_MISSING, 'The key on this device does not open this vault; open it with its recovery key.')
+      throw noUsableKey()
     }
     await this.openWithKeys(dek, vaultKey, targetId, 'standard', owner, 'device', null)
     this.providerStates = []
@@ -417,11 +420,11 @@ export class VaultService {
         target = lastRow.id
       } else {
         const standard = owned
-          .filter((v) => this.getVaultKind(v.id) === 'standard' && hasDeviceCopy(v.id, account) && !isPlainVaultFile(v.id))
+          .filter((v) => this.getVaultKind(v.id) === 'standard' && hasUsableDeviceCopy(v.id, account) && !isPlainVaultFile(v.id))
           .sort((a, b) => (b.created || 0) - (a.created || 0))
         target = standard[0]?.id ?? null
       }
-      if (!target || !hasDeviceCopy(target, account)) return null
+      if (!target || !hasUsableDeviceCopy(target, account)) return null
       await this.openStandard(target)
       console.log('[VAULT] Standard vault opened at sign-in:', target, `(${reason})`)
       return target
@@ -704,6 +707,15 @@ export class VaultService {
     }
   }
 
+  /** True when the vault's meta file holds a recovery copy. Never throws. */
+  private vaultHasRecoveryCopy(vaultId: string): boolean {
+    try {
+      return !!this.readVaultMetaFile(vaultId).recovery
+    } catch {
+      return false
+    }
+  }
+
   private readVaultMetaFile(vaultId: string): Record<string, any> {
     const metaPath = getVaultMetaPath(vaultId)
     if (!fsExistsSync(metaPath)) {
@@ -945,8 +957,10 @@ export class VaultService {
         ...v,
         kind,
         plain_file,
-        // A standard vault without a device copy for this account opens only with its recovery key.
-        needs_recovery_key: kind === 'standard' && !!account && !hasDeviceCopy(v.id, account),
+        // A standard vault without a usable device copy for this account (missing, or not
+        // unwrappable by this OS account) opens only with its recovery key, if it has one.
+        needs_recovery_key: kind === 'standard' && !!account && !hasUsableDeviceCopy(v.id, account),
+        has_recovery_key: kind === 'standard' && this.vaultHasRecoveryCopy(v.id),
       }
     }
     const lastActive = account ? getLastActiveVault(accountTag(account)) : null

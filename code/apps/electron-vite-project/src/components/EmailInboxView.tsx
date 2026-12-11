@@ -2777,7 +2777,7 @@ function PendingInboxRow({
   const [unlockError, setUnlockError] = useState<string | null>(null)
   // How the vault behind the prompt opens: a standard vault needs no password (it opens with this
   // device's key), an extra protected one asks for its own password.
-  const [unlockMode, setUnlockMode] = useState<'password' | 'standard' | 'recovery'>('password')
+  const [unlockMode, setUnlockMode] = useState<'password' | 'standard' | 'recovery' | 'cannotOpen'>('password')
   const [unlockVaultId, setUnlockVaultId] = useState<string | undefined>(undefined)
 
   const handleChipClick = async (e: MouseEvent) => {
@@ -2792,7 +2792,9 @@ function PendingInboxRow({
     try {
       const status = await window.handshakeView?.getVaultStatus?.()
       setUnlockVaultId(status?.vaultId ?? undefined)
-      if (status?.vaultKind === 'standard') setUnlockMode(status.needsRecoveryKey ? 'recovery' : 'standard')
+      if (status?.vaultKind === 'standard') {
+        setUnlockMode(status.needsRecoveryKey ? (status.hasRecoveryKey ? 'recovery' : 'cannotOpen') : 'standard')
+      }
       else setUnlockMode('password')
     } catch {
       setUnlockMode('password')
@@ -2803,7 +2805,7 @@ function PendingInboxRow({
   const handleUnlockSubmit = async (e: FormEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    if (unlockMode === 'recovery') return
+    if (unlockMode === 'recovery' || unlockMode === 'cannotOpen') return
     if (unlockMode === 'password' && !unlockPassword.trim()) return
     setUnlockState('unlocking')
     try {
@@ -2816,8 +2818,8 @@ function PendingInboxRow({
         setShowUnlockForm(false)
         setUnlockState('idle')
         setUnlockError(null)
-      } else if (result?.code === 'ERR_VAULT_DEVICE_COPY_MISSING') {
-        setUnlockMode('recovery')
+      } else if (result?.code === 'ERR_VAULT_DEVICE_COPY_MISSING' || result?.code === 'ERR_VAULT_CANNOT_OPEN_HERE') {
+        setUnlockMode(result.code === 'ERR_VAULT_DEVICE_COPY_MISSING' ? 'recovery' : 'cannotOpen')
         setUnlockState('idle')
       } else {
         setUnlockError(unlockMode === 'standard' ? (result?.error ?? 'The vault could not be opened.') : null)
@@ -2902,7 +2904,12 @@ function PendingInboxRow({
         >
           {unlockMode === 'recovery' && (
             <span style={{ fontSize: 11, color: 'var(--color-text-muted, #94a3b8)' }}>
-              This vault has no key on this device for this account, so open it with its recovery key in the vault window.
+              This vault has no usable key on this device for this account, so open it with its recovery key in the vault window.
+            </span>
+          )}
+          {unlockMode === 'cannotOpen' && (
+            <span style={{ fontSize: 11, color: 'var(--color-text-muted, #94a3b8)' }}>
+              This vault cannot be opened on this device any more.
             </span>
           )}
           {unlockMode === 'standard' && unlockState === 'error' && unlockError && (
@@ -2929,7 +2936,7 @@ function PendingInboxRow({
           {unlockMode === 'password' && unlockState === 'error' && (
             <span style={{ fontSize: 10, color: '#ef4444' }}>Incorrect password — try again.</span>
           )}
-          {unlockMode !== 'recovery' && (
+          {unlockMode !== 'recovery' && unlockMode !== 'cannotOpen' && (
           <button
             type="submit"
             disabled={unlockState === 'unlocking' || (unlockMode === 'password' && !unlockPassword.trim())}

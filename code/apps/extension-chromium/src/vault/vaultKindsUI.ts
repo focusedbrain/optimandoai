@@ -24,6 +24,7 @@ type VaultRow = {
   kind?: VaultKind
   plain_file?: boolean
   needs_recovery_key?: boolean
+  has_recovery_key?: boolean
 }
 
 function osProfileName(): string {
@@ -41,7 +42,8 @@ export const VAULT_TEXT = {
   recoveryShownOnce: 'It is shown only now and is not stored anywhere, so keep it somewhere safe.',
   recoverySkipWarning: () =>
     `Without a recovery key this vault cannot be opened on another device or after a reset of ${osProfileName()}.`,
-  needsRecovery: 'This vault has no key on this device for this account, so open it with its recovery key.',
+  needsRecovery: 'This vault has no usable key on this device for this account, so open it with its recovery key.',
+  cannotOpenHere: 'This vault cannot be opened on this device any more.',
   toStandard: 'The vault will open when you sign in on this device, and its password will no longer be used.',
   toExtra: 'After this change the vault opens only with its password, and a forgotten password cannot be recovered.',
 }
@@ -58,6 +60,21 @@ const S = {
 
 function esc(s: unknown): string {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
+}
+
+/**
+ * What the open area shows for a standard vault: the open button, the recovery-key field, or the
+ * sentence that it cannot be opened here. `force` comes from an open attempt that found no usable
+ * device key (the device key file may exist but not be unwrappable by this OS account).
+ */
+export function standardOpenView(
+  v: Pick<VaultRow, 'needs_recovery_key' | 'has_recovery_key'>,
+  force: false | 'recovery' | 'cannotOpen' = false,
+): 'open' | 'recovery' | 'cannotOpen' {
+  if (force === 'cannotOpen') return 'cannotOpen'
+  if (force === 'recovery') return 'recovery'
+  if (!v.needs_recovery_key) return 'open'
+  return v.has_recovery_key === false ? 'cannotOpen' : 'recovery'
 }
 
 function showError(el: HTMLElement | null, err: unknown): void {
@@ -272,7 +289,8 @@ export async function renderVaultSelect(container: HTMLElement, nav: VaultNav): 
   const area = container.querySelector('#vault-open-area') as HTMLElement | null
   if (!select || !area) return
 
-  const renderArea = (forceRecovery = false) => {
+  /** `force` comes from an open attempt that found no usable device key here. */
+  const renderArea = (force: false | 'recovery' | 'cannotOpen' = false) => {
     errorDiv.style.display = 'none'
     const v = vaults.find((x) => x.id === select.value)
     if (!v) {
@@ -283,7 +301,12 @@ export async function renderVaultSelect(container: HTMLElement, nav: VaultNav): 
       area.innerHTML = `<p style="${S.note}">${VAULT_TEXT.plainFile}</p>`
       return
     }
-    if (v.kind === 'standard' && (v.needs_recovery_key || forceRecovery)) {
+    const view = v.kind === 'standard' ? standardOpenView(v, force) : null
+    if (view === 'cannotOpen') {
+      area.innerHTML = `<p style="${S.note}">${VAULT_TEXT.cannotOpenHere}</p>`
+      return
+    }
+    if (view === 'recovery') {
       area.innerHTML = `
         <p style="${S.note}">${VAULT_TEXT.needsRecovery}</p>
         <label style="${S.label}" for="vault-recovery-input">Recovery key</label>
@@ -324,7 +347,11 @@ export async function renderVaultSelect(container: HTMLElement, nav: VaultNav): 
           container.dataset.wrvScreen = 'locked'
           btn.disabled = false
           if (err?.code === 'ERR_VAULT_DEVICE_COPY_MISSING') {
-            renderArea(true)
+            renderArea('recovery')
+            return
+          }
+          if (err?.code === 'ERR_VAULT_CANNOT_OPEN_HERE') {
+            renderArea('cannotOpen')
             return
           }
           showError(errorDiv, err)

@@ -84,7 +84,8 @@ export function isPlaintextSqliteFile(path: string): boolean {
 
 /**
  * Rename a database (and its -wal/-shm) to `<path>.<tag>-<timestamp>.bak*`. Returns the new main
- * path. Nothing is converted and nothing is deleted.
+ * path. Nothing is converted and nothing is deleted. A "plaintext" copy stays readable plain data
+ * on disk, so its warning line carries a notice saying so.
  *   tag "plaintext": a plain SQLite file written before encryption was real
  *   tag "nokey":     an encrypted file whose key file is gone (it can never be opened again)
  */
@@ -95,7 +96,10 @@ export function setAsideDb(path: string, tag: 'plaintext' | 'nokey', log: (msg: 
   for (const suffix of ['-wal', '-shm']) {
     if (existsSync(path + suffix)) renameSync(path + suffix, target + suffix)
   }
-  log(`[SQLITE] Database set aside (${tag}, no conversion): ${path} -> ${target}`)
+  // A plain copy is readable by anyone who can read the folder: say so on the same line.
+  const notice =
+    tag === 'plaintext' ? ' NOTICE: this copy is NOT encrypted and stays readable on disk until it is deleted.' : ''
+  log(`[SQLITE] Database set aside (${tag}, no conversion): ${path} -> ${target}${notice}`)
   return target
 }
 

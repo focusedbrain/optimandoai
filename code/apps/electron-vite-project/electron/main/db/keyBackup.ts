@@ -10,8 +10,15 @@
  *   electron-data/orchestrator.key                 orchestrator DB, wrc-security DB, device-key column key
  *   electron-data/handshake-ledger.<account>.key   handshake ledger, one per account
  *   connect-offers.key                             connect-offer staging DB
- * The vault is not covered: its key is derived from the vault password, so a copied vault file
- * opens with the same password.
+ * Not covered (see vault/vaultKeys.ts and email/attachmentBlobCrypto.ts):
+ *   - Vaults. An extra protected vault opens with its password wherever its files are copied. A
+ *     standard vault's device key (vault_<id>.<account>.devkey) is wrapped by the OS account and is
+ *     not exported here, so on another PC or after an OS reset it opens only with its recovery key;
+ *     without a recovery key it cannot be opened there.
+ *   - Inbox attachment keys (wrapped per file by the OS account, stored in inbox_attachments):
+ *     restored databases open, but their attachments stay unreadable.
+ *   - E-mail credentials (email-accounts.json, wrapped by the OS account): accounts must be
+ *     connected again.
  *
  * File format (JSON, "wr-db-key-backup" version 1):
  *   { format, v, created_at, kdf: { name: "scrypt", N, r, p, salt }, aead: "AES-256-GCM", nonce, ciphertext }

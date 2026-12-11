@@ -103,7 +103,11 @@ describe.skipIf(!available)('openEncrypted', () => {
     expect(isPlaintextSqliteFile(path)).toBe(true)
     expect(codeOf(() => openEncrypted(path, KEY))).toBe('PLAINTEXT_FILE')
 
-    const target = setAsideDb(path, 'plaintext', () => {})
+    const lines: string[] = []
+    const target = setAsideDb(path, 'plaintext', (m) => lines.push(m))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('Database set aside (plaintext')
+    expect(lines[0]).toContain('NOTICE: this copy is NOT encrypted and stays readable on disk until it is deleted.')
     expect(existsSync(path)).toBe(false)
     expect(existsSync(`${path}-wal`)).toBe(false)
     expect(target).toMatch(/e\.db\.plaintext-.*\.bak$/)
@@ -113,6 +117,16 @@ describe.skipIf(!available)('openEncrypted', () => {
     const fresh = openEncrypted(path, KEY)
     expect(fresh.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 't'").get()).toEqual({ n: 0 })
     fresh.close()
+  })
+
+  it('an encrypted file set aside for a missing key gets no plain-data notice', () => {
+    const path = join(dir, 'g.db')
+    openEncrypted(path, KEY).close()
+    const lines: string[] = []
+    setAsideDb(path, 'nokey', (m) => lines.push(m))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('Database set aside (nokey')
+    expect(lines[0]).not.toContain('NOTICE')
   })
 
   it('rejects keys that are not 32 bytes', () => {

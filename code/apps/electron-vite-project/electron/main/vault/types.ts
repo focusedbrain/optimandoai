@@ -109,8 +109,10 @@ export interface VaultStatus {
     kind?: 'standard' | 'extra_protected'
     /** Plain file from an earlier test build: cannot be opened by this version. */
     plain_file?: boolean
-    /** Standard vault without a device copy for this account: opens only with its recovery key. */
+    /** Standard vault without a usable device copy for this account: opens only with its recovery key. */
     needs_recovery_key?: boolean
+    /** Standard vault with a recovery copy (without one, needs_recovery_key means it cannot be opened here). */
+    has_recovery_key?: boolean
   }>
   /** Vaults on disk with no owner metadata — require migration/claim, not auto-bound */
   legacyUnclaimedVaults?: Array<{

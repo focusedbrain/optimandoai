@@ -69,6 +69,8 @@ declare global {
         vaultId?: string | null
         vaultKind?: 'standard' | 'extra_protected' | null
         needsRecoveryKey?: boolean
+        /** The vault has a recovery copy; without one a vault that needs it cannot be opened here. */
+        hasRecoveryKey?: boolean
       }>
       listHsContextProfiles?: (includeArchived?: boolean) => Promise<{ profiles: Array<{ id: string; name: string; description?: string; scope: 'non_confidential' | 'confidential'; tags: string[]; updated_at: number; created_at: number; document_count: number; documents_ready: number; documents_pending: number; documents_failed: number; documents_failed_names: string[] }> }>
       getDocumentPageCount?: (documentId: string) => Promise<{ count: number }>

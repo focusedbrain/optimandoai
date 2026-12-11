@@ -32,7 +32,7 @@
 import { createHash, hkdfSync, randomBytes } from 'node:crypto'
 import { existsSync, readdirSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { assertSecureStorageUsable, loadWrappedKey, SecureStorageUnavailableError, writeWrappedKey } from '../db/wrappedKey'
+import { assertSecureStorageUsable, loadWrappedKey, SecureStorageUnavailableError, WrappedKeyError, writeWrappedKey } from '../db/wrappedKey'
 import { deriveKEK, DEFAULT_KDF_PARAMS, unwrapDEK, wrapDEK, zeroize, type KDFParams } from './crypto'
 import { getVaultPath } from './db'
 
@@ -62,6 +62,7 @@ export interface RecoveryCopy {
 export const VAULT_KEY_ERROR = {
   NO_PROTECTED_STORAGE: 'ERR_VAULT_NO_PROTECTED_STORAGE',
   DEVICE_COPY_MISSING: 'ERR_VAULT_DEVICE_COPY_MISSING',
+  CANNOT_OPEN_HERE: 'ERR_VAULT_CANNOT_OPEN_HERE',
   STANDARD_NEEDS_NO_PASSWORD: 'ERR_VAULT_STANDARD_NO_PASSWORD',
   NEEDS_PASSWORD: 'ERR_VAULT_NEEDS_PASSWORD',
   WRONG_PASSWORD: 'ERR_VAULT_WRONG_PASSWORD',
@@ -125,7 +126,18 @@ export function writeDeviceCopy(vaultId: string, account: VaultKeyAccount, vault
   }
 }
 
-/** The vault key from this account's device copy, or null when there is none. */
+/** Shown when a standard vault has no usable device copy but has a recovery copy. */
+export const NO_USABLE_DEVICE_KEY_MESSAGE =
+  'This vault has no usable key on this device for this account; open it with its recovery key.'
+/** Shown when a standard vault has no usable device copy and no recovery copy. */
+export const CANNOT_OPEN_HERE_MESSAGE = 'This vault cannot be opened on this device any more.'
+
+/**
+ * The vault key from this account's device copy, or null when there is none or when the file
+ * exists but this OS account cannot unwrap it (another computer, a reinstalled OS, or a lost
+ * protected-storage state). An unusable copy is treated exactly like a missing one; the file is
+ * left in place and replaced by the next writeDeviceCopy (e.g. after opening with the recovery key).
+ */
 export function readDeviceCopy(vaultId: string, account: VaultKeyAccount): Buffer | null {
   try {
     return loadWrappedKey(deviceCopyPath(vaultId, account))
@@ -133,7 +145,23 @@ export function readDeviceCopy(vaultId: string, account: VaultKeyAccount): Buffe
     if (e instanceof SecureStorageUnavailableError) {
       throw vaultKeyError(VAULT_KEY_ERROR.NO_PROTECTED_STORAGE, NO_PROTECTED_STORAGE_MESSAGE)
     }
+    if (e instanceof WrappedKeyError && e.code === 'CORRUPT') {
+      console.warn('[VAULT] Device key file of vault', vaultId, 'cannot be used by this OS account; treated as missing')
+      return null
+    }
     throw e
+  }
+}
+
+/** True when this account has a device copy that this OS account can unwrap. Never throws. */
+export function hasUsableDeviceCopy(vaultId: string, account: VaultKeyAccount): boolean {
+  try {
+    const key = loadWrappedKey(deviceCopyPath(vaultId, account))
+    if (!key) return false
+    zeroize(key)
+    return true
+  } catch {
+    return false
   }
 }
 

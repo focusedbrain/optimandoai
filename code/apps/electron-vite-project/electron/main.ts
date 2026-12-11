@@ -4253,9 +4253,10 @@ app.whenReady().then(async () => {
           vaultId: target?.id ?? null,
           vaultKind: target?.kind ?? null,
           needsRecoveryKey: target?.needs_recovery_key === true,
+          hasRecoveryKey: target?.has_recovery_key === true,
         }
       } catch {
-        return { isUnlocked: false, name: null, tier: 'unknown', canUseHsContextProfiles: false, email: null, vaultId: null, vaultKind: null, needsRecoveryKey: false }
+        return { isUnlocked: false, name: null, tier: 'unknown', canUseHsContextProfiles: false, email: null, vaultId: null, vaultKind: null, needsRecoveryKey: false, hasRecoveryKey: false }
       }
     })
 

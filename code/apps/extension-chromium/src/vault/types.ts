@@ -174,8 +174,10 @@ export interface VaultStatus {
     kind?: 'standard' | 'extra_protected'
     /** Plain file from an earlier test build: cannot be opened by this version. */
     plain_file?: boolean
-    /** Standard vault without a key on this device for this account. */
+    /** Standard vault without a usable key on this device for this account. */
     needs_recovery_key?: boolean
+    /** Standard vault with a recovery copy. */
+    has_recovery_key?: boolean
   }>
   /** Kind of the current vault. */
   vaultKind?: 'standard' | 'extra_protected'
