@@ -12,7 +12,7 @@ import {
   ExternalMailParkedError,
   externalMailParkedResult,
   isExternalMailParked,
-} from '@shared/externalMail/externalMailSwitch'
+} from '../../../../../packages/shared/src/externalMail/externalMailSwitch'
 
 export { EXTERNAL_MAIL_PARKED_CODE, EXTERNAL_MAIL_PARKED_MESSAGE, ExternalMailParkedError, externalMailParkedResult, isExternalMailParked }
 
