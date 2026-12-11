@@ -2831,7 +2831,8 @@ export function EmailConnectWizard({
                     <p style={{ margin: 0 }}>
                       {resultError ? `Connection failed: ${resultError}` : 'Connection failed: Unknown error'}
                     </p>
-                    {resultDebug && (
+                    {/* Developer diagnostics: never rendered in a packaged (production) build. */}
+                    {import.meta.env.DEV && resultDebug && (
                       <details
                         style={{
                           marginTop: '12px',
@@ -2884,7 +2885,7 @@ export function EmailConnectWizard({
                           </div>
                           {resultDebug.responseBody ? (
                             <div>
-                              <strong>Response:</strong> {resultDebug.responseBody}
+                              <strong>Response:</strong> {resultDebug.responseBody.length} chars
                             </div>
                           ) : null}
                           {resultDebug.raw ? (

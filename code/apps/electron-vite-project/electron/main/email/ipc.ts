@@ -2561,6 +2561,8 @@ Rules:
    * Optional `accountId` limits to one account; omit / null = all accounts (capped).
    */
   ipcMain.handle('inbox:debugMainInboxRows', async (_e, accountId?: string | null) => {
+    // Developer diagnostics only: not reachable in a packaged build.
+    if (app.isPackaged) return { ok: false, error: 'Not available in this build' }
     try {
       const db = await resolveDb()
       if (!db) return { ok: false, error: 'Database unavailable' }
@@ -2636,8 +2638,12 @@ Rules:
 
       const rows = raw.map((r) => {
         const why = inferWhy(r)
+        // Ids, sizes and states only — never subject or sender.
+        const { subject, from_address, ...rest } = r
         return {
-          ...r,
+          ...rest,
+          subject_length: subject?.length ?? 0,
+          has_from: !!from_address,
           why,
           whyDetail: whyLabels[why],
         }

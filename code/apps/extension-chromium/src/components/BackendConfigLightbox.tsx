@@ -84,7 +84,7 @@ export function BackendConfigLightbox({ isOpen, onClose, theme = 'default' }: Ba
         port: 5432,
         database: 'postgres',
         user: 'postgres',
-        password: 'playboy906870',
+        password: '',
         ssl: false,
         schema: 'public',
       },

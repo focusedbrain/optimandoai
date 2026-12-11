@@ -30,7 +30,7 @@ export function BackendSwitcher({ theme = 'default' }: BackendSwitcherProps) {
         port: 5432,
         database: 'postgres',
         user: 'postgres',
-        password: 'playboy906870',
+        password: '',
         ssl: false,
         schema: 'public',
       },

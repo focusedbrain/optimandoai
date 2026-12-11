@@ -5837,19 +5837,22 @@ export default function EmailInboxBulkView({
             >
               WR Expert
             </button>
-            <button
-              type="button"
-              className="bulk-view-debug-icon-btn"
-              onClick={openRemoteDebugPanel}
-              title="Developer tools — remote queue & diagnostics"
-            >
-              🔧
-            </button>
+            {import.meta.env.DEV ? (
+              <button
+                type="button"
+                className="bulk-view-debug-icon-btn"
+                onClick={openRemoteDebugPanel}
+                title="Developer tools — remote queue & diagnostics"
+              >
+                🔧
+              </button>
+            ) : null}
           </div>
         </div>
       </div>
 
-      {remoteDebugOpen ? (
+      {/* Developer diagnostics: never rendered in a packaged (production) build. */}
+      {import.meta.env.DEV && remoteDebugOpen ? (
         <div
           role="dialog"
           aria-label="Remote sync debug"
@@ -6408,10 +6411,10 @@ export default function EmailInboxBulkView({
                           ).map((row) => (
                             <li key={String(row.id)} style={{ marginBottom: 8 }}>
                               <div style={{ fontWeight: 600 }}>
-                                {String(row.subject ?? '(no subject)').slice(0, 140)}
+                                <code>{String(row.id ?? '').slice(0, 12)}</code> · subject {String(row.subject_length ?? 0)} chars
                               </div>
                               <div style={{ color: '#475569' }}>
-                                {String(row.from_address ?? '—')} · {String(row.received_at ?? '—')}
+                                {row.has_from ? 'sender set' : 'no sender'} · {String(row.received_at ?? '—')}
                               </div>
                               <div>
                                 <code>sort_category</code> {String(row.sort_category ?? 'null')} ·{' '}
