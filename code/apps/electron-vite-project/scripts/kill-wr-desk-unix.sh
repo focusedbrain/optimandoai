@@ -23,7 +23,7 @@ done
 
 # Packaged app names (electron-builder)
 pkill -9 -f "WR Desk" 2>/dev/null || true
-pkill -9 -f "com.wrcode.desktop" 2>/dev/null || true
+pkill -9 -f "com.optirando.orchestrator" 2>/dev/null || true
 
 sleep 1
 echo "[kill-wr-desk-unix] done"

@@ -1032,6 +1032,7 @@ import {
 } from './watchdog/watchdogService'
 import { registerMainWindowAccessor } from './main/mainWindowAccessor'
 import { appIconPath, appIconPngPath } from './main/appIcon'
+import appIdentity from './app-id.json'
 import { readTriggerListFromRenderer } from './main/projects/triggerProjectList'
 import {
   invokeOptimizerGetStatus,
@@ -5511,7 +5512,7 @@ app.whenReady().then(async () => {
     const isProduction = !process.env.VITE_DEV_SERVER_URL
     try {
       if (process.platform === 'win32') {
-        app.setAppUserModelId('com.wrcode.desktop')
+        app.setAppUserModelId(appIdentity.appId)
       }
       if (isProduction && (process.platform === 'win32' || process.platform === 'darwin')) {
         const currentSettings = app.getLoginItemSettings()

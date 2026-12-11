@@ -40,7 +40,7 @@ Custom NSIS pages **are possible** with electron-builder once `nsis.include` / c
 
 | Item | Finding | Citation |
 |------|---------|----------|
-| **WR Desk product** | `apps/electron-vite-project` | `electron-builder.config.cjs:58-59` (`appId: 'com.optimandoai.wrdesk'`, `productName: 'WR Desk™'`); `package.json:14-23` all build scripts run from this app via `scripts/run-electron-builder.cjs` |
+| **WR Desk product** | `apps/electron-vite-project` | `electron-builder.config.cjs:58-59` (`appId` = `com.optirando.orchestrator` from `electron/app-id.json`, `productName: 'WR Desk™'`); `package.json:14-23` all build scripts run from this app via `scripts/run-electron-builder.cjs` |
 | **`apps/desktop`** | Legacy **OpenGiraffe** sample (`com.opengiraffe.desktop`, `main.js` websocket demo). Not referenced by workspace build scripts for WR Desk. | `apps/desktop/package.json:2-15` |
 | **Stale alternate config** | `electron-builder.json5` (different `appId`, NSIS default) is **not** used by `run-electron-builder.cjs` | `scripts/run-electron-builder.cjs:34` uses `electron-builder.config.cjs` only |
 
@@ -49,7 +49,7 @@ Custom NSIS pages **are possible** with electron-builder once `nsis.include` / c
 | Setting | Value | Citation |
 |---------|-------|----------|
 | Config file | `electron-builder.config.cjs` | `run-electron-builder.cjs:34` |
-| `appId` | `com.optimandoai.wrdesk` | `electron-builder.config.cjs:58` |
+| `appId` | `com.optirando.orchestrator` | `electron/app-id.json` (read by `electron-builder.config.cjs` and `electron/main.ts`) |
 | `productName` | `WR Desk™` | `electron-builder.config.cjs:59` |
 | `executableName` | `WRDeskT` | `electron-builder.config.cjs:101` |
 | `win.target` (default) | `['dir']` (unpacked) | `electron-builder.config.cjs:98` |

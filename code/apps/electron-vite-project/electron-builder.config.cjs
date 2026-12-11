@@ -4,6 +4,8 @@ const path = require('path')
 const fs = require('fs')
 
 const appDir = __dirname
+/** Application identifier, shared with electron/main.ts (setAppUserModelId). */
+const { appId } = require('./electron/app-id.json')
 
 /**
  * Parsed by scripts/kill-wr-desk.cjs — must contain a line matching:
@@ -61,7 +63,7 @@ if (fs.existsSync(tesseractLang)) {
 module.exports = {
   /** pnpm hoists `electron` to the workspace root; electron-builder looks in app/node_modules first. */
   electronVersion: '30.5.1',
-  appId: 'com.optimandoai.wrdesk',
+  appId,
   productName: 'WR Desk™',
   copyright: 'Copyright © Optimando AI',
   /** Avoid winCodeSign tool download/extract (fails on Windows without symlink privilege for darwin symlinks in the archive). */
@@ -121,6 +123,8 @@ module.exports = {
     icon: 'public/optirando-icon-512.png',
   },
   nsis: {
+    /** Installer registry keys derive from this GUID. Must not change once the product is released. */
+    guid: '82976bb6-9fef-589c-9cdb-a1831b091d24',
     oneClick: false,
     allowToChangeInstallationDirectory: true,
     /** Custom role page, edition notices, orchestrator-mode.json seed — see build/installer/ */
