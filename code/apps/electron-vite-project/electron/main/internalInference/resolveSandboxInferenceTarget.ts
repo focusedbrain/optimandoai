@@ -35,6 +35,7 @@ import { InternalInferenceErrorCode } from './errors'
 import { getSandboxOllamaDirectRouteCandidate } from './sandboxHostAiOllamaDirectCandidate'
 
 import { HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE } from '../llm/localLlmPaths'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
 
 const LOCAL_MODELS_URL = `${HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE}/v1/models`
 const LOCAL_SANDBOX_BASE_URL = HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE
@@ -98,7 +99,7 @@ async function probeLocalSandboxOllama(): Promise<boolean> {
   try {
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(), LOCAL_PROBE_TIMEOUT_MS)
-    const res = await fetch(LOCAL_MODELS_URL, { signal: ac.signal })
+    const res = await inferenceFetch('sandbox_local.models', LOCAL_MODELS_URL, { signal: ac.signal })
     clearTimeout(timer)
     const ok = res.ok
     localProbeCache = { okAt: now, ok }

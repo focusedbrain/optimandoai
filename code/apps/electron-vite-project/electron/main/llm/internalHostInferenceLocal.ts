@@ -12,6 +12,7 @@ import {
   localModelIdsMatch,
   resolveLocalModelAlias,
 } from './localModelIdentity'
+import { inferenceFetch } from './inferenceEndpointPolicy'
 
 export interface InternalHostInferenceMessage {
   role: 'system' | 'user' | 'assistant'
@@ -145,7 +146,7 @@ export async function runInternalHostLocalLlmInference(
 
   try {
     await assertGpuInferenceAvailable()
-    const response = await fetch(`${base}/v1/chat/completions`, {
+    const response = await inferenceFetch('host_local.chat', `${base}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

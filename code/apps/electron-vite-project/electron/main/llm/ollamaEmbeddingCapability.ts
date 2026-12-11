@@ -4,6 +4,7 @@
 
 import type { AiExecutionLane } from './aiExecutionTypes'
 import { bareOllamaModelNameForApi } from '../../../src/lib/hostInferenceModelIds'
+import { inferenceFetch } from './inferenceEndpointPolicy'
 
 export type AiModelCapability = {
   canGenerateText: boolean
@@ -18,7 +19,7 @@ export async function fetchOllamaInstalledModelNames(baseUrl: string): Promise<s
   const origin = baseUrl.replace(/\/$/, '')
   const url = `${origin}/api/tags`
   try {
-    const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(10_000) })
+    const res = await inferenceFetch('embedding_capability.tags', url, { method: 'GET', signal: AbortSignal.timeout(10_000) })
     if (!res.ok) return null
     const data = (await res.json()) as { models?: TagsRow[] }
     const rows = Array.isArray(data.models) ? data.models : []

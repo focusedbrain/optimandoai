@@ -153,7 +153,9 @@ describe('gpuStatus', () => {
       })
     })
 
-    it('checks LAN origin without invoking NVIDIA-SMI', async () => {
+    // Author decision 2026-12-11: no plain HTTP to another machine's model server. A LAN origin is
+    // refused before any network I/O (inferenceFetch) and reported as not available.
+    it('refuses a plain-HTTP LAN origin without network I/O or NVIDIA-SMI', async () => {
       mockFetchHandlers({
         'http://10.0.0.50:8080/health': () => ({ ok: true, json: {} }),
         'http://10.0.0.50:8080/v1/models': () => ({
@@ -169,7 +171,8 @@ describe('gpuStatus', () => {
       })
 
       const s = await getGpuInferenceStatusRemote('http://10.0.0.50:8080/', 'qwen:mini')
-      expect(s.available).toBe(true)
+      expect(s.available).toBe(false)
+      expect(globalThis.fetch).not.toHaveBeenCalled()
       expect(execMock).not.toHaveBeenCalled()
     })
   })

@@ -19,6 +19,7 @@ export type StreamSender = (channel: string, payload: unknown) => void
 export type OnToken = (token: string) => void
 
 import { HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE } from '../llm/localLlmPaths'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
 
 const DEFAULT_LOCAL_LLM_STREAM_BASE_URL = HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE
 
@@ -42,7 +43,7 @@ export async function streamLocalLlmChat(
       modelId: model || 'llama3',
     })
     const chatUrl = `${normBase}/v1/chat/completions`
-    const res = await fetch(chatUrl, {
+    const res = await inferenceFetch('llm_stream.chat', chatUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -318,7 +319,7 @@ export async function streamGoogleChat(
   send: StreamSender,
 ): Promise<AiTextWithProvenance> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model || 'gemini-pro'}:streamGenerateContent?alt=sse&key=${apiKey}`
-  const res = await fetch(url, {
+  const res = await inferenceFetch('google.stream', url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

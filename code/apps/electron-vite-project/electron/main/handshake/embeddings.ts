@@ -36,7 +36,7 @@ export class OllamaEmbeddingService implements LocalEmbeddingService {
 
   async generateEmbedding(text: string): Promise<Float32Array> {
     const url = `${this.baseUrl}/api/embed`
-    const response = await fetch(url, {
+    const response = await inferenceFetch('embeddings.embed', url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -57,7 +57,7 @@ export class OllamaEmbeddingService implements LocalEmbeddingService {
 
   async isAvailable(): Promise<boolean> {
     try {
-      const res = await fetch(`${this.baseUrl}/api/tags`, {
+      const res = await inferenceFetch('embeddings.tags', `${this.baseUrl}/api/tags`, {
         method: 'GET',
         signal: AbortSignal.timeout(3000),
       })
@@ -93,6 +93,7 @@ import {
 } from './contextGovernance'
 import { getHandshakeRecord } from './db'
 import { visibilityWhereClause, isVaultCurrentlyUnlocked } from './visibilityFilter'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
 
 export async function processEmbeddingQueue(
   db: any,

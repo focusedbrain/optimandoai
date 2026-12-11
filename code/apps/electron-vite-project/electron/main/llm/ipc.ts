@@ -31,6 +31,7 @@ import {
 import type { AiExecutionLane } from './aiExecutionTypes'
 import { getSandboxOllamaDirectRouteCandidate } from '../internalInference/sandboxHostAiOllamaDirectCandidate'
 import { peekHostGpuInferenceAvailableFromRelay } from '../internalInference/p2pEndpointRepair'
+import { inferenceFetch } from './inferenceEndpointPolicy'
 
 /**
  * Register all LLM-related IPC handlers
@@ -554,7 +555,7 @@ export function registerLlmHandlers() {
       if (!localLlmRunning && !isSandbox) {
         try {
           const base = localLlmManager.getBaseUrl().replace(/\/$/, '')
-          const r = await fetch(`${base}/v1/models`, { signal: AbortSignal.timeout(3_000) })
+          const r = await inferenceFetch('llm_ipc.models', `${base}/v1/models`, { signal: AbortSignal.timeout(3_000) })
           localLlmRunning = r.ok
         } catch {
           localLlmRunning = false

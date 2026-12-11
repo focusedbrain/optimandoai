@@ -1275,6 +1275,7 @@ async function probeHostInferencePolicyFromSandboxImpl(
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), tCap)
   try {
+    // inference-guard: control-plane — BEAP policy probe to the peer's ingest; carries no prompt or model output.
     const res = await fetch(url, {
       method: 'GET',
       headers: {

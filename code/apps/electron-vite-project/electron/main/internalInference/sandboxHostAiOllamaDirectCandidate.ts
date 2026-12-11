@@ -1,5 +1,11 @@
 /**
  * Sandbox-side validation of Host `ollama_direct_*` capability fields — candidate metadata only (no HTTP fetch).
+ *
+ * GATE (author decision 2026-12-11): the plain-HTTP direct LAN path to another device's model server
+ * is permanently off. {@link getSandboxOllamaDirectRouteCandidate} is the single gate every direct
+ * selection, probe and use reads (target list, route select, capability merge, chat execution); it
+ * never yields a candidate and no candidate is ever stored. Host AI between devices goes through the
+ * sealed path only. There is no setting that re-enables it.
  */
 
 import { HOST_AI_ROUTE_KIND_OLLAMA_DIRECT } from './hostAiOllamaDirect'
@@ -55,15 +61,19 @@ export type SandboxOllamaDirectRouteCandidate = {
   validated_at_ms: number
 }
 
-const candidatesByHandshake = new Map<string, SandboxOllamaDirectRouteCandidate>()
+/** Why every direct candidate is refused — logged on each evaluation. */
+export const SANDBOX_DIRECT_PATH_DISABLED_REASON = 'direct_lan_path_disabled_plain_http' as const
 
-export function getSandboxOllamaDirectRouteCandidate(handshakeId: string): SandboxOllamaDirectRouteCandidate | undefined {
-  return candidatesByHandshake.get(String(handshakeId ?? '').trim())
+/**
+ * THE GATE: the sandbox never selects, probes or uses a direct (`ollama_direct`) target on another
+ * device. Always `undefined`.
+ */
+export function getSandboxOllamaDirectRouteCandidate(_handshakeId: string): SandboxOllamaDirectRouteCandidate | undefined {
+  return undefined
 }
 
-export function clearSandboxOllamaDirectRouteCandidatesForTests(): void {
-  candidatesByHandshake.clear()
-}
+/** Kept for existing test setups; there is nothing to clear. */
+export function clearSandboxOllamaDirectRouteCandidatesForTests(): void {}
 
 export type SbxHostAiOllamaDirectSelectedLogPayload = {
   handshake_id: string
@@ -138,72 +148,17 @@ function evaluateSandboxHostAiOllamaDirectCore(p: {
   baseUrlRaw: string
   avail: boolean
 }): void {
-  const { hid, cur, peer, ownerRaw, baseUrlRaw, avail } = p
-
-  const emit = (
-    accepted: boolean,
-    rejected_reason: string | null,
-    reason: string,
-    cand?: SandboxOllamaDirectRouteCandidate,
-  ): void => {
-    if (accepted && cand) {
-      candidatesByHandshake.set(hid, cand)
-    } else {
-      candidatesByHandshake.delete(hid)
-    }
-    logSbxHostAiOllamaDirectSelected({
-      handshake_id: hid,
-      current_device_id: cur,
-      peer_host_device_id: peer || '(missing)',
-      endpoint_owner_device_id: ownerRaw || undefined,
-      base_url: baseUrlRaw || undefined,
-      accepted,
-      rejected_reason,
-      reason,
-    })
-  }
-
-  if (!peer) {
-    candidatesByHandshake.delete(hid)
-    emit(false, 'missing_peer_host_device_id', 'reject_missing_peer_host_device_id')
-    return
-  }
-
-  if (!avail || !baseUrlRaw || ownerRaw !== peer) {
-    candidatesByHandshake.delete(hid)
-    const rr =
-      !avail ? 'ollama_direct_not_available' : !baseUrlRaw ? 'missing_ollama_direct_base_url' : 'endpoint_owner_not_peer_host'
-    const rs =
-      !avail ? 'advertisement_off' : !baseUrlRaw ? 'no_base_url' : `owner_${ownerRaw || 'empty'}_neq_peer_${peer}`
-    logSbxHostAiOllamaDirectSelected({
-      handshake_id: hid,
-      current_device_id: cur,
-      peer_host_device_id: peer,
-      endpoint_owner_device_id: ownerRaw || undefined,
-      base_url: baseUrlRaw || undefined,
-      accepted: false,
-      rejected_reason: rr,
-      reason: rs,
-    })
-    return
-  }
-
-  const lan = sandboxLanIpv4Set()
-  const parsed = parseAndValidateDirectBaseUrl(baseUrlRaw, lan)
-  if (!parsed.ok) {
-    emit(false, parsed.rejected_reason, parsed.reason)
-    return
-  }
-
-  const cand: SandboxOllamaDirectRouteCandidate = {
-    route_kind: HOST_AI_ROUTE_KIND_OLLAMA_DIRECT,
-    handshake_id: hid,
-    base_url: parsed.normalizedUrl,
-    endpoint_owner_device_id: ownerRaw,
-    peer_host_device_id: peer,
-    validated_at_ms: Date.now(),
-  }
-  emit(true, null, 'ollama_direct_candidate_accepted', cand)
+  // Whatever the Host advertises, no candidate is stored: the direct LAN path is plain HTTP.
+  logSbxHostAiOllamaDirectSelected({
+    handshake_id: p.hid,
+    current_device_id: p.cur,
+    peer_host_device_id: p.peer || '(missing)',
+    endpoint_owner_device_id: p.ownerRaw || undefined,
+    base_url: p.baseUrlRaw || undefined,
+    accepted: false,
+    rejected_reason: SANDBOX_DIRECT_PATH_DISABLED_REASON,
+    reason: p.avail ? 'host_advertised_direct_ignored' : 'advertisement_off',
+  })
 }
 
 /**

@@ -50,6 +50,7 @@ import { LOCAL_LLM_CTX_STANDARD } from './localLlmServerConfig'
 import { RotatingLogWriter, llamaServerLogPath } from './llamaServerLog'
 import { extractLlamaChatContent } from './llamaChatResponseContent'
 import { attachAndLogProvenance } from '../aiProvenance/attachProvenance'
+import { inferenceFetch } from './inferenceEndpointPolicy'
 
 const execAsync = promisify(exec)
 
@@ -602,7 +603,7 @@ export class LocalLlmManager {
     const bases = this.collectHttpBases()
     for (const b of bases) {
       try {
-        const res = await fetch(`${b}/v1/models`, { method: 'GET', signal: AbortSignal.timeout(5000) })
+        const res = await inferenceFetch('local_llm.models', `${b}/v1/models`, { method: 'GET', signal: AbortSignal.timeout(5000) })
         if (!res.ok) {
           console.log(`[HOST_PROVIDER] llamacpp_probe method=http endpoint=${b} ok=false reason=http_${res.status}`)
           continue
@@ -710,7 +711,7 @@ export class LocalLlmManager {
 
   async getVersion(): Promise<string | null> {
     try {
-      const res = await fetch(`${this.baseUrl}/health`, { method: 'GET', signal: AbortSignal.timeout(2000) })
+      const res = await inferenceFetch('local_llm.health', `${this.baseUrl}/health`, { method: 'GET', signal: AbortSignal.timeout(2000) })
       if (res.ok) {
         const text = await res.text()
         const m = text.match(/version[:\s]+([\d.]+)/i)
@@ -791,11 +792,11 @@ export class LocalLlmManager {
 
   private async isServerResponding(): Promise<boolean> {
     try {
-      const res = await fetch(`${this.baseUrl}/health`, { signal: AbortSignal.timeout(2000) })
+      const res = await inferenceFetch('local_llm.health', `${this.baseUrl}/health`, { signal: AbortSignal.timeout(2000) })
       return res.ok
     } catch {
       try {
-        const res = await fetch(`${this.baseUrl}/v1/models`, { signal: AbortSignal.timeout(2000) })
+        const res = await inferenceFetch('local_llm.models', `${this.baseUrl}/v1/models`, { signal: AbortSignal.timeout(2000) })
         return res.ok
       } catch {
         return false
@@ -886,7 +887,7 @@ export class LocalLlmManager {
 
   private async listModelsRaw(): Promise<InstalledModel[]> {
     const fetchModels = async (base: string) => {
-      const response = await fetch(`${base.replace(/\/$/, '')}/v1/models`, {
+      const response = await inferenceFetch('local_llm.models', `${base.replace(/\/$/, '')}/v1/models`, {
         method: 'GET',
         signal: AbortSignal.timeout(5000),
       })
@@ -1089,7 +1090,7 @@ export class LocalLlmManager {
       if (opts?.maxTokens != null && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0) {
         body.max_tokens = Math.floor(opts.maxTokens)
       }
-      const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+      const response = await inferenceFetch('local_llm.chat', `${this.baseUrl}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

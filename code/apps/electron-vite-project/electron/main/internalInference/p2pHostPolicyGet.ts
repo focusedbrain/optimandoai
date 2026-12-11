@@ -209,11 +209,10 @@ export async function handleGetInternalInferencePolicy(
 
   const hostDev = getInstanceId().trim()
 
-  // Provide the HOST's LAN Ollama URL so the Sandbox can route inference via ollama_direct even
-  // when the P2P/WebRTC capability exchange hasn't completed yet. Uses the Sandbox's client IP to
-  // pick the correct HOST LAN interface (same /24 preferred). Synchronous — no extra I/O.
-  const ollamaDirectBaseUrl = allowSandboxInference ? (buildHostOllamaDirectBaseUrl(ip) ?? null) : null
-  const ollamaDirectAvailable = allowSandboxInference && !!defaultChatModel && !!ollamaDirectBaseUrl
+  // The direct LAN path (plain HTTP to this Host's model server) is permanently off: the policy
+  // response never carries a LAN URL. Host AI between devices goes through the sealed path only.
+  const ollamaDirectBaseUrl: string | null = null
+  const ollamaDirectAvailable = false
 
   console.log(
     `[HOST_AI_MODEL_ROSTER_RESPONSE] ${JSON.stringify({

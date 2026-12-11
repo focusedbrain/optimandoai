@@ -7,6 +7,7 @@ import os from 'os'
 import { hardwareService } from './hardware'
 
 import { HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE } from './localLlmPaths'
+import { inferenceFetch } from './inferenceEndpointPolicy'
 
 const LLAMACPP_MODELS = `${HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE}/v1/models`
 const DEFAULT_UNKNOWN_MODEL_GB = 4
@@ -61,7 +62,7 @@ export async function estimateAvailableModelMemoryGb(): Promise<VramCapacityEsti
 export async function fetchLocalLlmModelSizeBytesByName(): Promise<Map<string, number>> {
   const out = new Map<string, number>()
   try {
-    const res = await fetch(LLAMACPP_MODELS, { signal: AbortSignal.timeout(8_000) })
+    const res = await inferenceFetch('vram.models', LLAMACPP_MODELS, { signal: AbortSignal.timeout(8_000) })
     if (!res.ok) return out
     const data = (await res.json()) as { data?: Array<{ id?: string }> }
     for (const m of data.data ?? []) {

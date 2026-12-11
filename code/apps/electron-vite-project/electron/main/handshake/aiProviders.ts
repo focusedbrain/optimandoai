@@ -77,6 +77,7 @@ export interface AIProvider {
 // ── Ollama Provider ─────────────────────────────────────────────────────────
 
 import { HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE } from '../llm/localLlmPaths'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
 
 const LOCAL_LLM_BASE = HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE
 const DEFAULT_EMBED_MODEL = 'nomic-embed-text'
@@ -223,7 +224,7 @@ export class OllamaProvider implements AIProvider {
       requestUrl: url,
     })
     try {
-      const response = await fetch(url, {
+      const response = await inferenceFetch('ollama_provider.embedding', url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -350,7 +351,7 @@ export class OllamaProvider implements AIProvider {
       })
     }
     try {
-      const res = await fetch(chatUrl, {
+      const res = await inferenceFetch('ollama_provider.chat', chatUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: options?.signal,
@@ -501,7 +502,7 @@ export class OllamaProvider implements AIProvider {
       requestUrl: url,
     })
     try {
-      const res = await fetch(url, {
+      const res = await inferenceFetch('ollama_provider.tags', url, {
         method: 'GET',
         signal: AbortSignal.timeout(3000),
       })
@@ -717,7 +718,7 @@ export class CloudAIProvider implements AIProvider {
       return streamed.content
     }
     const combined = systemMsg ? `${systemMsg}\n\n${userMsg}` : userMsg
-    const res = await fetch(
+    const res = await inferenceFetch('google.generate', 
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
       {
         method: 'POST',

@@ -10,6 +10,11 @@ import { InternalInferenceErrorCode } from './errors'
 import { deriveInternalHostAiPeerRoles } from './policy'
 import { ingestUrlMatchesThisDevicesMvpDirectBeap, peekHostAdvertisedMvpDirectEntry } from './p2pEndpointRepair'
 import { DEFAULT_LLAMACPP_PORT, HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE } from '../llm/localLlmPaths'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
+import {
+  getSandboxOllamaDirectRouteCandidate,
+  SANDBOX_DIRECT_PATH_DISABLED_REASON,
+} from './sandboxHostAiOllamaDirectCandidate'
 
 /** Default Host-local listener when resolving base URL fails. */
 export const HOST_AI_DEFAULT_LOCAL_OLLAMA_BASE = HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE
@@ -101,7 +106,7 @@ export async function fetchLlamacppModelsJson(baseUrlNoTrailingSlash: string): P
   const base = baseUrlNoTrailingSlash.replace(/\/$/, '')
   const url = `${base}/v1/models`
   try {
-    const res = await fetch(url, {
+    const res = await inferenceFetch('llamacpp.models', url, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal: AbortSignal.timeout(8000),
@@ -198,6 +203,11 @@ export async function mergeSandboxCapabilitiesWireWithPeerLanOllamaTags(
     return wire
   }
 
+  // Gate: the plain-HTTP direct LAN path to the Host's model server is permanently off. Without a
+  // direct candidate (never, see sandboxHostAiOllamaDirectCandidate.ts) the wire stays as the Host sent it.
+  if (!getSandboxOllamaDirectRouteCandidate(hidForPeek)) {
+    return reject(SANDBOX_DIRECT_PATH_DISABLED_REASON, 'capabilities_wire', wire.models?.length ?? 0)
+  }
   if (!peerOk) {
     return reject('not_sandbox_to_host_roles', 'capabilities_wire', wire.models?.length ?? 0)
   }

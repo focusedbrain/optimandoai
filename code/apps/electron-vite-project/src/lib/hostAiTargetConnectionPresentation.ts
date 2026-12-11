@@ -40,8 +40,6 @@ export function hostAiConnectionStatusLabel(status: HostInferenceTargetRow['host
   switch (status) {
     case 'beap_ready':
       return 'Connected'
-    case 'ollama_direct_only':
-      return 'Ollama direct'
     case 'handshake_active_but_endpoint_missing':
       return 'Host paired, BEAP endpoint missing'
     case 'untrusted':

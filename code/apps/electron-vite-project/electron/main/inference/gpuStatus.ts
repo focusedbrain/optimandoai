@@ -15,6 +15,7 @@ import {
   resolveEffectiveLocalModel,
 } from '../llm/activeLocalModelStore'
 import { collectLlamacppHttpBasesFromEnv } from '../llm/llamacppHttpBases'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
 
 const execAsync = promisify(exec)
 
@@ -193,7 +194,7 @@ function buildTechnicalSummary(parts: Record<string, unknown>): string {
 
 async function fetchJsonWithTimeout(url: string, ms: number): Promise<{ ok: boolean; json: unknown }> {
   try {
-    const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(ms) })
+    const res = await inferenceFetch('gpu_status.models', url, { method: 'GET', signal: AbortSignal.timeout(ms) })
     if (!res.ok) return { ok: false, json: null }
     const json = await res.json()
     return { ok: true, json }

@@ -22,6 +22,7 @@ import {
 import { parseOpenAiChatCompletionsSseLine } from '../llm/openAiSseChatStream'
 
 import { HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE } from '../llm/localLlmPaths'
+import { inferenceFetch } from '../llm/inferenceEndpointPolicy'
 
 const LOCAL_LLM_BASE = HOST_AI_DEFAULT_LOCAL_LLAMACPP_BASE
 
@@ -167,7 +168,7 @@ async function* streamLocalLlmChatSseFromBaseUrl(
       method: 'POST',
       body_length: bodyRaw.length,
     })
-    const response = await fetch(url, {
+    const response = await inferenceFetch('inbox_chat_stream', url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: bodyRaw,

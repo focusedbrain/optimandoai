@@ -5,6 +5,7 @@
 import { assertGpuInferenceAvailable } from '../inference/inferenceGate'
 import { DEFAULT_LLAMACPP_PORT } from './localLlmPaths'
 import { collectLlamacppHttpBasesFromEnv } from './llamacppHttpBases'
+import { inferenceFetch } from './inferenceEndpointPolicy'
 
 const CHAT_URL = `${collectLlamacppHttpBasesFromEnv()[0] ?? `http://127.0.0.1:${DEFAULT_LLAMACPP_PORT}`}/v1/chat/completions`
 
@@ -59,7 +60,7 @@ export async function maybePrewarmLocalLlmForBulkClassify(
   const to = setTimeout(() => ac.abort(), 60_000)
   try {
     await assertGpuInferenceAvailable()
-    const res = await fetch(CHAT_URL, {
+    const res = await inferenceFetch('bulk_prewarm.chat', CHAT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: ac.signal,

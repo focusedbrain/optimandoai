@@ -32,6 +32,10 @@ export function resolveChatInferenceKind(
   return 'local_ollama'
 }
 
+/** Host AI between devices runs over the encrypted (sealed) connection only — never plain HTTP on the LAN. */
+const HOST_AI_ENCRYPTED_ONLY_TEXT =
+  'Host AI · this model route is not available. Host AI between devices runs only over the encrypted connection; use Refresh (↻) in the model menu or pick another model.'
+
 export function formatInternalInferenceErrorCode(
   code: string | undefined,
   messageFallback?: string,
@@ -70,18 +74,14 @@ export function formatInternalInferenceErrorCode(
     REQUEST_EXPIRED: 'The request expired. Try again.',
     PROVIDER_BUSY: 'The model on your Host is busy. Try again in a few seconds.',
     NO_ACTIVE_INTERNAL_HOST_HANDSHAKE: 'No Host is paired for this account. In Settings, pair a Host, then select a Host model again here.',
-    OLLAMA_DIRECT_INVALID_ENDPOINT:
-      'Host AI · LAN Ollama address is missing or invalid. Refresh Host capabilities or check pairing.',
-    OLLAMA_DIRECT_CHAT_UNREACHABLE:
-      "Host AI · could not reach your Host's Ollama on the LAN. Check the network and that Ollama is running on the Host.",
-    OLLAMA_DIRECT_MODEL_NOT_FOUND:
-      'That model was not found on your Host Ollama. Pick another Host model or pull it on the Host.',
-    /** Renderer gate — LAN Ollama row selected but probes say `ollama_direct` is not ready. */
-    HOST_AI_OLLAMA_DIRECT_LANE_NOT_READY:
-      'Host AI · LAN Ollama to your Host is not ready. Use Refresh (↻) in the model menu, verify Ollama on the Host, or pick another model.',
-    /** BEAP ingest / top-chat path not ready — prefer LAN ODL model rows when BEAP blocks. */
+    /** Former direct LAN lane (`ollama_direct`, plain HTTP): permanently off; any stale code gets one neutral text. */
+    OLLAMA_DIRECT_INVALID_ENDPOINT: HOST_AI_ENCRYPTED_ONLY_TEXT,
+    OLLAMA_DIRECT_CHAT_UNREACHABLE: HOST_AI_ENCRYPTED_ONLY_TEXT,
+    OLLAMA_DIRECT_MODEL_NOT_FOUND: HOST_AI_ENCRYPTED_ONLY_TEXT,
+    HOST_AI_OLLAMA_DIRECT_LANE_NOT_READY: HOST_AI_ENCRYPTED_ONLY_TEXT,
+    /** BEAP ingest / top-chat path not ready. */
     HOST_AI_DIRECT_PEER_BEAP_MISSING:
-      'Host AI · BEAP / top-chat ingest is not available on this pairing. Pick a Host model that uses direct LAN Ollama, fix Host BEAP advertisement, or use Refresh (↻).',
+      'Host AI · the encrypted connection to your Host is not available on this pairing. Check that the Host is online, then use Refresh (↻) in the model menu.',
     HOST_INTERNAL_REQUIRES_SANDBOX:
       'Host WR Chat (extension) needs this device to be the sandbox peer in an active internal Host handshake (same rule as Hybrid Search). Use dashboard WR Chat or pick a local/cloud model.',
   }
