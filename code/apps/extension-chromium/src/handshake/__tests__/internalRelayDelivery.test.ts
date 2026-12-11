@@ -88,3 +88,48 @@ describe('SendHandshakeDelivery — internal relay send option', () => {
     expect(html).not.toContain('send-overview-internal-note')
   })
 })
+
+describe('SendHandshakeDelivery — item D: registration status under this device\'s code', () => {
+  afterEach(() => setExternalMailParkedForTests(null))
+  const render = (registration: unknown) =>
+    renderToStaticMarkup(
+      React.createElement(SendHandshakeDelivery, {
+        isInternalHandshake: true,
+        emailAccounts: [],
+        deviceName: 'Host PC',
+        deviceRole: 'host',
+        localInstanceId: 'dev-1',
+        localPairingCode: '111222',
+        lockedRecipientEmail: 'me@example.com',
+        ...(registration === 'omit' ? {} : { localPairingCodeRegistration: registration }),
+      } as never),
+    )
+
+  it('registered: the code can be used now', () => {
+    const html = render({ state: 'registered', code: '111222', updatedAt: 1 })
+    expect(html).toContain('data-testid="internal-self-pairing-registration"')
+    expect(html).toContain('data-usable="true"')
+    expect(html).toContain('Registered. Your other device can use this code now.')
+  })
+
+  it('pending: says it cannot be used yet, with the reason', () => {
+    const html = render({ state: 'pending', code: '111222', reason: 'not signed in yet', updatedAt: 1 })
+    expect(html).toContain('data-usable="false"')
+    expect(html).toContain('This code cannot be used yet: not signed in yet.')
+  })
+
+  it('failed: shows the reason as an alert', () => {
+    const html = render({ state: 'failed', code: '111222', reason: 'every retry collided', updatedAt: 1 })
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('every retry collided')
+  })
+
+  it('no status yet, or a status for an older code: not usable yet', () => {
+    expect(render(null)).toContain('cannot be used on your other device yet')
+    expect(render({ state: 'registered', code: '999000', updatedAt: 1 })).toContain('data-usable="false"')
+  })
+
+  it('a caller without a status source shows no status line', () => {
+    expect(render('omit')).not.toContain('internal-self-pairing-registration')
+  })
+})

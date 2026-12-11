@@ -5,6 +5,7 @@
 
 import { useState, useEffect } from 'react'
 import { SendHandshakeDelivery } from '@ext/handshake/components/SendHandshakeDelivery'
+import { isPairingCodeRegistrationStatus, type PairingCodeRegistrationStatus } from '@shared/handshake/pairingCodeRegistration'
 import VaultStatusIndicator from './VaultStatusIndicator'
 import PolicyRadioGroup, { DEFAULT_AI_POLICY, type PolicySelection } from './PolicyRadioGroup'
 
@@ -59,6 +60,8 @@ export default function HandshakeInitiateModal({ onClose, onSuccess, presetInter
   /** This device's local 6-digit pairing code, used for the self-pair guard in
    *  SendHandshakeDelivery. Surfaced from orchestrator preload (getDeviceInfo). */
   const [localPairingCode, setLocalPairingCode] = useState<string>('')
+  /** Item D: registration of that code with the coordination service, shown under it. */
+  const [localPairingCodeRegistration, setLocalPairingCodeRegistration] = useState<PairingCodeRegistrationStatus | null>(null)
   /** Local orchestrator instanceId. Surfaced only as a presence flag so the form
    *  can render a Settings gap notice when it's empty (instead of letting the IPC
    *  reject with INTERNAL_ENDPOINT_INCOMPLETE). Never echoed onto the wire. */
@@ -97,7 +100,7 @@ export default function HandshakeInitiateModal({ onClose, onSuccess, presetInter
     // mirrored to localStorage in the desktop app).
     const om = (window as unknown as {
       orchestratorMode?: {
-        getDeviceInfo?: () => Promise<{ pairingCode?: string; deviceName?: string; instanceId?: string; mode?: string } | null | undefined>
+        getDeviceInfo?: () => Promise<{ pairingCode?: string; deviceName?: string; instanceId?: string; mode?: string; pairingCodeRegistration?: unknown } | null | undefined>
       }
     }).orchestratorMode
     let cancelled = false
@@ -121,6 +124,7 @@ export default function HandshakeInitiateModal({ onClose, onSuccess, presetInter
           const iid = typeof info?.instanceId === 'string' ? info.instanceId.trim() : ''
           setDeviceName(n)
           setLocalPairingCode(code)
+          setLocalPairingCodeRegistration(isPairingCodeRegistrationStatus(info?.pairingCodeRegistration) ? info.pairingCodeRegistration : null)
           setLocalInstanceId(iid)
           if (info?.mode === 'host' || info?.mode === 'sandbox') setDeviceRole(info.mode)
         })
@@ -130,8 +134,26 @@ export default function HandshakeInitiateModal({ onClose, onSuccess, presetInter
     } else {
       fallbackFromLocalStorage()
     }
+    // The registration changes as sign-in completes or the service becomes reachable:
+    // refresh it every 15 s while the dialog is open (same cadence as Settings).
+    const poll =
+      typeof om?.getDeviceInfo === 'function'
+        ? setInterval(() => {
+            om.getDeviceInfo!()
+              .then((info) => {
+                if (cancelled) return
+                const code = typeof info?.pairingCode === 'string' ? info.pairingCode.trim() : ''
+                if (code) setLocalPairingCode(code)
+                setLocalPairingCodeRegistration(isPairingCodeRegistrationStatus(info?.pairingCodeRegistration) ? info.pairingCodeRegistration : null)
+              })
+              .catch(() => {
+                /* keep the last known status; the next tick retries */
+              })
+          }, 15_000)
+        : null
     return () => {
       cancelled = true
+      if (poll) clearInterval(poll)
     }
   }, [isInternal])
 
@@ -260,6 +282,7 @@ export default function HandshakeInitiateModal({ onClose, onSuccess, presetInter
           deviceName={isInternal ? deviceName : undefined}
           deviceRole={isInternal ? deviceRole : undefined}
           localPairingCode={isInternal ? localPairingCode : undefined}
+          localPairingCodeRegistration={isInternal ? localPairingCodeRegistration : undefined}
           localInstanceId={isInternal ? localInstanceId : undefined}
         />
       </div>

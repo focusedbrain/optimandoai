@@ -21,6 +21,7 @@ import type { ProfileContextItem } from '@shared/handshake/types'
 import { getVaultStatus } from '../../vault/api'
 import { internalRelayDeliveryOutcome } from '../internalRelayDelivery'
 import { OpenPrivacySettingsButton, PrivacyAttachSwitch, PrivacyOfferingEditor, usePrivacySettings } from './PrivacyOfferingEditor'
+import { pairingCodeRegistrationView, type PairingCodeRegistrationStatus } from '@shared/handshake/pairingCodeRegistration'
 import { SendOverview, sendContextSummary, sendPolicyLabel, type SendOverviewEditTarget } from './SendOverview'
 export { sendContextSummary, sendPolicyLabel } from './SendOverview'
 
@@ -75,6 +76,13 @@ export interface SendHandshakeDeliveryProps {
    * resolve + validators still enforce distinctness).
    */
   localPairingCode?: string
+  /**
+   * Item D: whether the coordination service has `localPairingCode` on record
+   * (`getDeviceInfo().pairingCodeRegistration`). When the prop is given, the status is
+   * shown under the code (registered / pending / failed with the reason); null reads as
+   * "not confirmed yet". Omitted: no status line (the caller has no source for it).
+   */
+  localPairingCodeRegistration?: PairingCodeRegistrationStatus | null
   /**
    * Local orchestrator instance id (`getDeviceInfo().instanceId`). Only used as a
    * presence flag for the form-level pre-check: when empty for an internal
@@ -266,6 +274,7 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
   deviceName,
   deviceRole,
   localPairingCode,
+  localPairingCodeRegistration,
   localInstanceId,
 }) => {
   const t = useThemeTokens(theme)
@@ -1048,6 +1057,24 @@ export const SendHandshakeDelivery: React.FC<SendHandshakeDeliveryProps> = ({
             >
               {`${localPairingCode.slice(0, 3)}-${localPairingCode.slice(3)}`}
             </div>
+            {localPairingCodeRegistration !== undefined && (() => {
+              const view = pairingCodeRegistrationView(localPairingCode, localPairingCodeRegistration)
+              return (
+                <div
+                  data-testid="internal-self-pairing-registration"
+                  data-usable={view.usable ? 'true' : 'false'}
+                  role={view.kind === 'error' ? 'alert' : 'status'}
+                  style={{
+                    flexBasis: '100%',
+                    fontSize: '11px',
+                    lineHeight: 1.4,
+                    color: view.kind === 'success' ? (t.isStandard ? '#15803d' : '#4ade80') : view.kind === 'error' ? t.errorText : t.muted,
+                  }}
+                >
+                  {view.text}
+                </div>
+              )
+            })()}
           </div>
         )}
 
