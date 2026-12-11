@@ -8,14 +8,32 @@ import * as os from 'os'
 import * as path from 'path'
 import { createHash } from 'crypto'
 
-vi.mock('electron', () => ({
-  app: { getPath: () => os.tmpdir() },
-  safeStorage: {
-    isEncryptionAvailable: () => false,
-  },
-}))
+const secure = vi.hoisted(() => ({ available: false }))
 
-import { encryptBlob, decryptBlob, readDecryptedAttachmentBuffer } from '../attachmentBlobCrypto'
+vi.mock('electron', () => {
+  // Reversible stand-in for safeStorage (XOR pad behind a "v10" prefix).
+  const pad = (b: Buffer) => Buffer.from(b.map((x, i) => x ^ (0x5a + (i % 7))))
+  return {
+    app: { getPath: () => os.tmpdir() },
+    safeStorage: {
+      isEncryptionAvailable: () => secure.available,
+      encryptString: (s: string) => Buffer.concat([Buffer.from('v10'), pad(Buffer.from(s, 'utf8'))]),
+      decryptString: (b: Buffer) => {
+        if (b.subarray(0, 3).toString() !== 'v10') throw new Error('bad blob')
+        return pad(b.subarray(3)).toString('utf8')
+      },
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+    },
+  }
+})
+
+import {
+  AttachmentKeyUnavailableError,
+  encryptBlob,
+  decryptBlob,
+  readDecryptedAttachmentBuffer,
+  writeEncryptedAttachmentFile,
+} from '../attachmentBlobCrypto'
 
 describe('attachmentBlobCrypto', () => {
   it('roundtrips encryptBlob / decryptBlob', () => {
@@ -37,22 +55,54 @@ describe('attachmentBlobCrypto', () => {
     }
   })
 
-  it('readDecryptedAttachmentBuffer decrypts AES-GCM ciphertext on disk', () => {
+  it('refuses a plain base64 key, with or without protected storage (no fallback)', () => {
     const plain = Buffer.from('encrypted-at-rest payload')
     const { ciphertext, key, iv, tag } = encryptBlob(plain)
     const tmp = path.join(os.tmpdir(), `wrdesk-enc-${Date.now()}.bin`)
     fs.writeFileSync(tmp, ciphertext)
+    const row = {
+      storage_path: tmp,
+      storage_encrypted: 1,
+      encryption_key: key.toString('base64'),
+      encryption_iv: iv.toString('base64'),
+      encryption_tag: tag.toString('base64'),
+    }
     try {
+      for (const available of [false, true]) {
+        secure.available = available
+        expect(() => readDecryptedAttachmentBuffer(row)).toThrow(AttachmentKeyUnavailableError)
+      }
+    } finally {
+      secure.available = false
+      fs.unlinkSync(tmp)
+    }
+  })
+
+  it('writes nothing and fails closed when protected storage is unavailable', () => {
+    secure.available = false
+    const id = `wrdesk-msg-${Date.now()}`
+    expect(() => writeEncryptedAttachmentFile(id, 'a1', 'doc.pdf', Buffer.from('x'))).toThrow(AttachmentKeyUnavailableError)
+    expect(fs.existsSync(path.join(os.tmpdir(), 'inbox-attachments', id))).toBe(false)
+  })
+
+  it('round trips through the protected storage; the stored key is not the plain key', () => {
+    secure.available = true
+    const id = `wrdesk-msg-${Date.now()}`
+    const plain = Buffer.from('attachment body')
+    try {
+      const w = writeEncryptedAttachmentFile(id, 'a1', 'doc.pdf', plain)
+      expect(Buffer.from(w.encryptionKeyStored, 'base64').subarray(0, 3).toString()).toBe('v10')
       const out = readDecryptedAttachmentBuffer({
-        storage_path: tmp,
+        storage_path: w.storagePath,
         storage_encrypted: 1,
-        encryption_key: key.toString('base64'),
-        encryption_iv: iv.toString('base64'),
-        encryption_tag: tag.toString('base64'),
+        encryption_key: w.encryptionKeyStored,
+        encryption_iv: w.ivB64,
+        encryption_tag: w.tagB64,
       })
       expect(out.equals(plain)).toBe(true)
     } finally {
-      fs.unlinkSync(tmp)
+      secure.available = false
+      fs.rmSync(path.join(os.tmpdir(), 'inbox-attachments', id), { recursive: true, force: true })
     }
   })
 })
