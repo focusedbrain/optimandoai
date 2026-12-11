@@ -12,6 +12,7 @@ import HandshakeWorkspace from './HandshakeWorkspace'
 import HandshakeChatSidebar from './HandshakeChatSidebar'
 import PendingSlideOut from './PendingSlideOut'
 import AcceptHandshakeModal from './AcceptHandshakeModal'
+import VaultUnlockInline, { isHandshakeWaitingForVaultUnlock } from './VaultUnlockInline'
 
 // ── Types ──
 
@@ -303,6 +304,12 @@ export default function HandshakeView({
                     <StateBadge state={r.state} />
                   </span>
                 </div>
+                {isHandshakeWaitingForVaultUnlock(r, vaultStatus.isUnlocked) && (
+                  <div data-testid="handshake-row-vault-wait" style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <span style={{ fontSize: '11px', fontWeight: 600, color: '#f59e0b' }}>Waiting for vault unlock</span>
+                    <VaultUnlockInline />
+                  </div>
+                )}
                 {internalPrimary && (
                   <div style={{ marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
                     <div className="handshake-identity-line--subtitle">

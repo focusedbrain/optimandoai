@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import VaultUnlockInline from './VaultUnlockInline'
 
 type QueueSnap = { pending: number; failed: number }
 
@@ -76,7 +77,8 @@ export default function SecureContextSyncPendingBanner({
     'Context sync will send automatically once prerequisites are satisfied.'
   if (vaultBlocked) {
     detail =
-      'Your vault is locked — unlock when you are ready so we can finish the encrypted context exchange.'
+      'The encrypted context exchange for this handshake waits until the vault on this device is unlocked. ' +
+      'Unlock it here; the exchange then continues automatically.'
   } else if (internalRelayIncomplete) {
     detail =
       'Internal handshake routing is still finishing setup. This retries automatically once relay identity is ready.'
@@ -94,8 +96,8 @@ export default function SecureContextSyncPendingBanner({
         borderRadius: '8px',
       }}
     >
-      <div style={{ fontSize: '12px', fontWeight: 700, color: '#fbbf24', marginBottom: '4px' }}>
-        Secure action pending
+      <div data-testid="context-sync-pending-title" style={{ fontSize: '12px', fontWeight: 700, color: '#fbbf24', marginBottom: '4px' }}>
+        {vaultBlocked ? 'Waiting for vault unlock' : 'Secure action pending'}
       </div>
       <div style={{ fontSize: '11px', color: 'var(--color-text-muted, #94a3b8)', lineHeight: 1.45, marginBottom: '8px' }}>
         {detail}
@@ -109,11 +111,7 @@ export default function SecureContextSyncPendingBanner({
         <div style={{ fontSize: '10px', color: '#f87171', marginBottom: '8px' }}>{flushErr}</div>
       )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-        {vaultBlocked ? (
-          <span style={{ fontSize: '10px', color: '#94a3b8' }}>
-            Use the vault banner above when you're ready to unlock.
-          </span>
-        ) : null}
+        {vaultBlocked ? <VaultUnlockInline /> : null}
         {showDrainHint ? (
           <button
             type="button"

@@ -419,6 +419,12 @@ export default function RelationshipDetail({ record, contextBlockCount, vaultSta
           borderRadius: '8px', fontSize: '11px', color: '#94a3b8',
         }}>
           ⏳ Context exchange in progress — waiting for the other party to complete the roundtrip.
+          {record.same_principal === true && (
+            <>
+              {' '}If the vault on your other device is locked, unlock it there; that device shows
+              "Waiting for vault unlock" for this handshake.
+            </>
+          )}
         </div>
       )}
 
