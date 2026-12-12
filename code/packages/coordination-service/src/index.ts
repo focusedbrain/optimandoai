@@ -4,7 +4,7 @@
  */
 
 import { loadConfig } from './config.js'
-import { createServer } from './server.js'
+import { createServerWhenDatabaseReady } from './startWhenDatabaseReady.js'
 import { createCleanup } from './cleanup.js'
 import { P2P_SIGNAL_SCHEMA_VERSION } from './p2pSignal.js'
 
@@ -18,7 +18,8 @@ export async function main(): Promise<void> {
     console.warn('[Coordination] COORD_OIDC_AUDIENCE not set — audience check skipped. Consider setting for production.')
   }
 
-  const { server, relay } = await createServer(config)
+  // Waits for the database; a database failure never ends the process (see startWhenDatabaseReady).
+  const { server, relay } = await createServerWhenDatabaseReady(config)
   const cleanup = createCleanup(relay.store, config)
   cleanup.startInterval()
 

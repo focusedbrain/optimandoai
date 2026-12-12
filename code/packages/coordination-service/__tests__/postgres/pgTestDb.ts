@@ -26,11 +26,12 @@ function secret(envName: string): string {
   return readFileSync(p, 'utf8').trim()
 }
 
-export function connectionFor(database: string, user: string, password: string): PgConnectionConfig {
+/** `port`: another PostgreSQL on 127.0.0.1 with the same admin password (the outage test's own). */
+export function connectionFor(database: string, user: string, password: string, port?: number): PgConnectionConfig {
   return makePgConnectionConfig(
     {
       host: process.env.RELAY_TEST_PG_HOST ?? '127.0.0.1',
-      port: Number(process.env.RELAY_TEST_PG_PORT),
+      port: port ?? Number(process.env.RELAY_TEST_PG_PORT),
       database,
       user,
       sslmode: 'disable',
@@ -44,12 +45,17 @@ export function connectionFor(database: string, user: string, password: string):
   )
 }
 
-export function adminConnection(database = 'postgres'): PgConnectionConfig {
-  return connectionFor(database, 'postgres', secret('RELAY_TEST_PG_ADMIN_PASSWORD_FILE'))
+export function adminConnection(database = 'postgres', port?: number): PgConnectionConfig {
+  return connectionFor(database, 'postgres', secret('RELAY_TEST_PG_ADMIN_PASSWORD_FILE'), port)
 }
 
-export function roleConnection(database: string, role: RelayRole): PgConnectionConfig {
-  return connectionFor(database, role, secret('RELAY_TEST_PG_ROLES_PASSWORD_FILE'))
+/** The superuser password of the test PostgreSQL (for a second container of the same image). */
+export function adminPassword(): string {
+  return secret('RELAY_TEST_PG_ADMIN_PASSWORD_FILE')
+}
+
+export function roleConnection(database: string, role: RelayRole, port?: number): PgConnectionConfig {
+  return connectionFor(database, role, secret('RELAY_TEST_PG_ROLES_PASSWORD_FILE'), port)
 }
 
 export async function withClient<T>(cfg: PgConnectionConfig, fn: (c: pg.Client) => Promise<T>): Promise<T> {
@@ -71,16 +77,17 @@ export interface TestDatabase {
   drop(): Promise<void>
 }
 
-export async function createTestDatabase(opts: { migrate?: boolean } = {}): Promise<TestDatabase> {
+export async function createTestDatabase(opts: { migrate?: boolean; port?: number } = {}): Promise<TestDatabase> {
+  const port = opts.port
   const database = `relay_t_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`
   const rolesPassword = secret('RELAY_TEST_PG_ROLES_PASSWORD_FILE')
   const bootstrap = readFileSync(BOOTSTRAP_SQL, 'utf8')
-  await withClient(adminConnection('postgres'), async (admin) => {
+  await withClient(adminConnection('postgres', port), async (admin) => {
     await admin.query(`CREATE DATABASE ${database}`)
     // Cluster-wide role setup, serialized across workers by a lock in database "postgres".
     await admin.query(`SELECT pg_advisory_lock(7203001)`)
     try {
-      await withClient(adminConnection(database), async (db) => {
+      await withClient(adminConnection(database, port), async (db) => {
         await db.query(bootstrap)
         for (const role of RELAY_ROLES) {
           await db.query(`ALTER ROLE ${role} LOGIN PASSWORD ${pg.escapeLiteral(rolesPassword)}`)
@@ -90,18 +97,18 @@ export async function createTestDatabase(opts: { migrate?: boolean } = {}): Prom
       await admin.query(`SELECT pg_advisory_unlock(7203001)`)
     }
   })
-  const owner = roleConnection(database, 'relay_owner')
+  const owner = roleConnection(database, 'relay_owner', port)
   if (opts.migrate !== false) {
     await withClient(owner, (c) => migrate(c))
   }
   return {
     database,
-    app: roleConnection(database, 'relay_app'),
+    app: roleConnection(database, 'relay_app', port),
     owner,
-    admin: adminConnection(database),
-    role: (r) => roleConnection(database, r),
+    admin: adminConnection(database, port),
+    role: (r) => roleConnection(database, r, port),
     async drop() {
-      await withClient(adminConnection('postgres'), (admin) => admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`))
+      await withClient(adminConnection('postgres', port), (admin) => admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`))
     },
   }
 }

@@ -37,6 +37,7 @@ import {
   invitationClosed,
 } from './handshakeRegistry.js'
 import { createWsManager } from './wsManager.js'
+import { logContainedFailure } from './containedFailure.js'
 import { createHealth } from './health.js'
 import {
   P2P_SIGNAL_MAX_BODY_BYTES,
@@ -1429,7 +1430,7 @@ export async function createServer(config: CoordinationConfig): Promise<{
     },
   })
 
-  wss.on('connection', async (ws: import('ws').WebSocket, req: http.IncomingMessage) => {
+  const onConnection = async (ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> => {
     const url = new URL(req.url ?? '/', `wss://${req.headers.host ?? 'localhost'}`)
     const deviceId = url.searchParams.get('device_id') || 'default'
     // Decision D-B: the login token travels only in the Authorization header. A token in the URL
@@ -1484,15 +1485,17 @@ export async function createServer(config: CoordinationConfig): Promise<{
           const ids = msg.ids.filter((x): x is string => typeof x === 'string' && !hasNul(x))
           const userId = wsManager.getUserIdForWs(ws)
           if (userId) {
-            wsManager.handleAck(userId, ids).catch(() => {
+            wsManager.handleAck(userId, ids).catch((err) => {
               // storage failed: the capsules stay unacknowledged and are delivered again
+              logContainedFailure('ws_ack', err)
             })
           }
           return
         }
         if (msg?.type === 'beap_ingest_ack') {
-          void forwardIngestAck(msg).catch(() => {
+          void forwardIngestAck(msg).catch((err) => {
             // storage failed: the ack is dropped (the sender's own retry rules apply)
+            logContainedFailure('ws_ingest_ack', err)
           })
         }
       } catch {
@@ -1608,6 +1611,17 @@ export async function createServer(config: CoordinationConfig): Promise<{
         )
       }
     }
+  }
+  // A failure while a connection is set up closes that socket (1011); it never ends the process.
+  wss.on('connection', (ws: import('ws').WebSocket, req: http.IncomingMessage) => {
+    onConnection(ws, req).catch((err) => {
+      logContainedFailure('ws_connection', err)
+      try {
+        ws.close(1011, 'Internal error')
+      } catch {
+        /* already closed */
+      }
+    })
   })
 
   wsManager.startHeartbeat(config.ws_heartbeat_interval)

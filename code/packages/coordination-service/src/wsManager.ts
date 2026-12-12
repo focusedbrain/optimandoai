@@ -12,6 +12,7 @@
 import type { WebSocket } from 'ws'
 import { relayHelloFrame } from '@repo/ingestion-core'
 import { relayBuildStamp } from './health.js'
+import { logContainedFailure } from './containedFailure.js'
 import type { ValidatedIdentity } from './auth.js'
 import type { RelayStore } from './relayStore.js'
 import { isEmailRoute, routeForLog } from './emailRoute.js'
@@ -62,7 +63,8 @@ async function logOrphanedPendingForUser(
   let summary: Array<{ recipient_device_id: string | null; count: number }> = []
   try {
     summary = await store.getPendingDeviceAggregateForUser(userId)
-  } catch {
+  } catch (err) {
+    logContainedFailure('orphan_check', err)
     return
   }
   if (summary.length === 0) return
@@ -122,8 +124,9 @@ async function deliverPendingToWs(
           client_device_id: deviceId,
         }),
       )
-    } catch {
-      // malformed or send failed
+    } catch (err) {
+      // malformed, send or storage failed: this capsule stays queued for the next event
+      logContainedFailure('drain_capsule', err)
     }
   }
   return n
@@ -354,8 +357,9 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
               JSON.stringify({ reason: 'ws_connect', userId, device_id: did, delivered: deliveredOnConnect }),
             )
           }
-        } catch {
+        } catch (err) {
           // storage failed: the capsules stay queued for the next delivery event
+          logContainedFailure('ws_connect_drain', err)
         } finally {
           // Live pushes that arrived during the drain, minus what the drain already sent.
           const held = client.held
@@ -366,13 +370,14 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
             try {
               ws.send(h.payload)
               await store.markPushed(h.id)
-            } catch {
+            } catch (err) {
               /* send or storage failed: stays unacknowledged, delivered on the next event */
+              logContainedFailure('ws_connect_held', err)
             }
           }
         }
         await logOrphanedPendingForUser(store, getClientsByUser, userId, { reason: 'ws_connect', client_device_id: did })
-      }).catch(() => undefined)
+      }).catch((err) => logContainedFailure('ws_connect', err))
     },
 
     withRecipientLock,
@@ -397,7 +402,9 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
       try {
         await sendCapsuleFrame(target, id, JSON.stringify({ type: 'capsule', id, capsule }))
         return true
-      } catch {
+      } catch (err) {
+        // send or storage failed: the capsule stays queued and is delivered on the next event
+        logContainedFailure('live_push', err)
         return false
       }
     },
@@ -408,7 +415,8 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
       try {
         await sendCapsuleFrame(target, id, JSON.stringify({ type: 'capsule', id, capsule: JSON.parse(capsuleJson) }))
         return true
-      } catch {
+      } catch (err) {
+        logContainedFailure('live_push', err)
         return false
       }
     },

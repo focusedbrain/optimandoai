@@ -13,6 +13,8 @@
  *   RELAY_TEST_PG_HOST / RELAY_TEST_PG_PORT
  *   RELAY_TEST_PG_ADMIN_PASSWORD_FILE   superuser "postgres" (creates a database per relay)
  *   RELAY_TEST_PG_ROLES_PASSWORD_FILE   password given to relay_owner / relay_app / relay_monitor / relay_backup
+ *   RELAY_TEST_PG_IMAGE / RELAY_TEST_CONTAINER_CLI   the pinned image and the container CLI (the
+ *                                       outage test starts and stops a PostgreSQL of its own)
  * Needs podman (or docker with RELAY_TEST_CONTAINER_CLI=docker).
  */
 'use strict'
@@ -106,6 +108,8 @@ function testEnv() {
     RELAY_TEST_PG_PORT: String(PORT),
     RELAY_TEST_PG_ADMIN_PASSWORD_FILE: ADMIN_PW,
     RELAY_TEST_PG_ROLES_PASSWORD_FILE: ROLES_PW,
+    RELAY_TEST_PG_IMAGE: IMAGE,
+    RELAY_TEST_CONTAINER_CLI: CLI,
   }
 }
 

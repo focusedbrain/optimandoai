@@ -50,7 +50,16 @@ export interface PostgresRelayStore extends RelayStore {
 }
 
 export class RelayStoreUnavailableError extends Error {
-  constructor(message: string, readonly cause?: unknown) {
+  /**
+   * `retryable`: the database may come back by itself (not reachable, still starting, a replica
+   * not yet promoted, the connection lost). A wrong configuration (superuser role, TLS not as
+   * configured, schema) is not retryable.
+   */
+  constructor(
+    message: string,
+    readonly cause?: unknown,
+    readonly retryable = false,
+  ) {
     super(message)
     this.name = 'RelayStoreUnavailableError'
   }
@@ -116,7 +125,7 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       }
     }
     if (isTransientDatabaseError(lastErr)) {
-      throw new RelayStoreUnavailableError(`Storage unavailable: ${(lastErr as Error)?.message ?? 'database error'}`, lastErr)
+      throw new RelayStoreUnavailableError(`Storage unavailable: ${(lastErr as Error)?.message ?? 'database error'}`, lastErr, true)
     }
     throw lastErr
   }
@@ -142,8 +151,12 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
           throw new RelayStoreUnavailableError(
             `the relay database is not reachable (${describePgTarget(cfg)}): ${err?.message ?? 'error'}`,
             err,
+            true,
           )
         }
+        // A checked-out client has no pool listener: its connection failing must not crash the
+        // process (the query in flight fails and is handled below).
+        client.on('error', (err) => log(`[Coordination] database connection lost during start: ${err.message}`))
         const who = await client.query(
           `SELECT current_user AS name,
                   (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser,
@@ -158,7 +171,8 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
           throw new RelayStoreUnavailableError('the database connection is not TLS although sslmode is verify-full')
         }
         if (row.replica) {
-          throw new RelayStoreUnavailableError(`the database node at ${cfg.host}:${cfg.port} is a replica, not the primary`)
+          // A single node comes up as a replica and is promoted moments later: try again.
+          throw new RelayStoreUnavailableError(`the database node at ${cfg.host}:${cfg.port} is a replica, not the primary`, undefined, true)
         }
         const version = await verifyRelaySchema(client, migrations)
         log(`[Coordination] database ${describePgTarget(cfg)}: schema ${version} (this build: ${expected})`)
@@ -166,6 +180,13 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
         client?.release()
         client = undefined
         await p.end().catch(() => undefined)
+        if (!(err instanceof RelayStoreUnavailableError) && isTransientDatabaseError(err)) {
+          throw new RelayStoreUnavailableError(
+            `the relay database connection failed during start (${describePgTarget(cfg)}): ${(err as Error)?.message ?? 'error'}`,
+            err,
+            true,
+          )
+        }
         throw err
       }
       client.release()
