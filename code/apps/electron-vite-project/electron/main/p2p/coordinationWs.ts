@@ -29,6 +29,7 @@ import {
   setP2PHealthCoordinationLastPush,
   setP2PHealthCoordinationReconnectAttempts,
 } from './p2pHealth'
+import { noteRelaySessionStarted, recordRelayWireContract, relayWireContractRefusal } from './relayWireContractState'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { computeSamePrincipalCoordinationSkipOwn } from './coordinationSamePrincipalInbound'
 import { wireDeclaresSamePrincipal } from '../handshake/samePrincipalWire'
@@ -874,6 +875,7 @@ export function createCoordinationWsClient(
 
       sock.on('open', () => {
         settle.done = true
+        noteRelaySessionStarted()
         const ssoOpen = getSsoSession()
         const openSnap = relayIdentitySnapshot(ssoOpen)
         const openDev = getCanonicalRelayDeviceId()
@@ -945,6 +947,15 @@ export function createCoordinationWsClient(
             capForType?.capsule_type ?? (msg as Record<string, unknown>)?.capsule_type ?? '(n/a)',
           )
           console.log('[RELAY-WS] Message size:', text.length)
+
+          // First frame of a relay session: its wire contract version and build (S3.1, S3.2).
+          if (msg?.type === 'relay_hello') {
+            const hello = msg as { wire_contract_version?: unknown; commit?: unknown }
+            if (!recordRelayWireContract(hello.wire_contract_version, hello.commit, 'ws_hello')) {
+              setP2PHealthCoordinationError(relayWireContractRefusal()?.message ?? 'relay wire contract mismatch')
+            }
+            return
+          }
 
           // System events (e.g. tier_changed) are no longer processed — tier/entitlement
           // updates come from /api/vault/status and auth status polling only.

@@ -27,6 +27,20 @@ interface P2PHealthStatus {
   coordination_last_error?: string | null
   coordination_reconnect_attempts?: number
   last_outbound_error?: string | null
+  /** Diagnostics (S3.4): this app's commit and wire contract versions next to the relay's. */
+  app_commit?: string
+  app_wire_contract_versions?: number[]
+  relay_commit?: string | null
+  relay_wire_contract_version?: number | 'unversioned' | null
+  relay_wire_contract_mismatch?: string | null
+}
+
+function relayBuildLine(h: P2PHealthStatus): string {
+  const relayV = h.relay_wire_contract_version ?? 'not reported yet'
+  return (
+    `Relay: commit ${h.relay_commit ?? 'unknown'}, wire contract ${relayV}. ` +
+    `This app: commit ${h.app_commit ?? 'unknown'}, wire contract ${(h.app_wire_contract_versions ?? []).join(', ') || 'unknown'}.`
+  )
 }
 
 function isAuthRelatedError(err: string | null | undefined): boolean {
@@ -85,6 +99,15 @@ export default function P2PStatusBadge() {
     )
   }
 
+  // The relay speaks a wire contract version this app does not support (S3.2): say so first.
+  if (health.relay_wire_contract_mismatch) {
+    return (
+      <span title={`${health.relay_wire_contract_mismatch}\n${relayBuildLine(health)}`} style={{ ...chip, ...UI_BADGE.red }}>
+        Relay must be updated
+      </span>
+    )
+  }
+
   // Warning: some deliveries failed
   if (health.failed_queue_count > 0) {
     return (
@@ -122,7 +145,7 @@ export default function P2PStatusBadge() {
     if (health.coordination_connected) {
       return (
         <span
-          title="Connected to optirando.com for instant delivery"
+          title={`Connected to optirando.com for instant delivery\n${relayBuildLine(health)}`}
           style={{ ...chip, ...UI_BADGE.green }}
         >
           Connected to optirando.com

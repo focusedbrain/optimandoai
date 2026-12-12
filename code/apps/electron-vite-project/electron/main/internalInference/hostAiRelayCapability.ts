@@ -4,6 +4,7 @@
  */
 
 import { getP2PConfig } from '../p2p/p2pConfig'
+import { recordRelayWireContract, relayWireContractRefusal } from '../p2p/relayWireContractState'
 import type { P2pInferenceFlagSnapshot } from './p2pInferenceFlags'
 import { buildLegacyEndpointInfoForDecider } from './transport/decideInternalInferenceTransport'
 
@@ -53,6 +54,8 @@ export async function fetchHostAiP2pSignalingFromCoordinationHealth(
       return null
     }
     const j = (await r.json()) as Record<string, unknown>
+    const build = j.build as Record<string, unknown> | undefined
+    recordRelayWireContract(j.wire_contract_version, build?.commit, 'health')
     const h = j.host_ai_p2p_signaling as Record<string, unknown> | undefined
     if (
       h &&
@@ -77,7 +80,7 @@ export async function resolveRelayHostAiP2pSignalingForTransportDecider(
   db: unknown,
   featureFlags: P2pInferenceFlagSnapshot,
   p2pEndpoint: string | null | undefined,
-): Promise<'supported' | 'missing' | 'na'> {
+): Promise<'supported' | 'missing' | 'na' | 'wire_contract_mismatch'> {
   const le = buildLegacyEndpointInfoForDecider(db, p2pEndpoint, featureFlags)
   if (le.p2pEndpointKind !== 'relay') return 'na'
   if (!p2pStackEnabled(featureFlags)) return 'na'
@@ -90,6 +93,10 @@ export async function resolveRelayHostAiP2pSignalingForTransportDecider(
     return 'missing'
   }
   const cap = await fetchHostAiP2pSignalingFromCoordinationHealth(url)
+  if (relayWireContractRefusal()) {
+    console.log('[HOST_AI_CAPABILITY] relay wire contract mismatch, Host AI over this relay refused')
+    return 'wire_contract_mismatch'
+  }
   if (cap?.supported) {
     console.log(
       `[HOST_AI_CAPABILITY] host_ai_p2p_signaling supported=true schema_version=${cap.schemaVersion}`,

@@ -57,8 +57,18 @@ stay on SQLite: they read the relay's SQLite tables directly.
 | `delivery.contract.test.ts` | WebSocket auth and limits, live push, drain on connect, ACK, flush, order, restart, races, `beap_ingest_ack`, system events. |
 | `p2pSignal.contract.test.ts` | `POST /beap/p2p-signal`: delivery, refusals, metering. |
 | `u0000Field.contract.test.ts` | Decision F6: U+0000 in a stored or looked-up field gives 400. |
+| `wireContract.contract.test.ts` | S3.1: `wire_contract_version` in `/health`; `relay_hello` is the first frame of every WebSocket session. The harness keeps `relay_hello` apart from `frames`. |
 | `monthlyQuota.contract.test.ts` | Decision F5: the monthly quota is kept in the store and survives a restart. |
 | `knownDefects.contract.test.ts` | Known defects of today's relay. They are recorded, not fixed. |
+
+## Wire contract version
+
+The version lives in `packages/ingestion-core/src/relayWireContract.ts`, shared by relay and app.
+`relayWireContract.lock.json` next to it records the files that define the contract and a hash of
+this suite; `node scripts/relay-wire-contract.cjs check` (run in the pre-commit set) fails when a
+contract file changes without a version change, or the version changes without a change here.
+When a contract file changed but the wire did not, record that decision with
+`node scripts/relay-wire-contract.cjs accept --reason "..."`.
 
 ## Delivery semantics pinned here
 

@@ -183,8 +183,15 @@ export const get = (relay: Relay, path: string, tok?: string) => request(relay, 
 
 export interface Client {
   readonly ws: WebSocket
-  /** Every JSON frame received, in order. */
+  /**
+   * Every JSON frame received, in order, except the session's `relay_hello` (S3.1), which is kept
+   * in `hellos` so that the pinned frame sequences stay what clients see after it.
+   */
   readonly frames: any[]
+  /** `relay_hello` frames received, and the type of the very first frame of the session. */
+  readonly hellos: any[]
+  firstFrameType(): string | undefined
+  waitForHello(timeoutMs?: number): Promise<any>
   /** Frames of one type, in order. */
   of(type: string): any[]
   /** Capsule ids received, in order (duplicates kept). */
@@ -220,13 +227,19 @@ export function connect(relay: Relay, opts: ConnectOptions = {}): Promise<Client
     headers: opts.token && where === 'header' ? { Authorization: `Bearer ${opts.token}` } : undefined,
   })
   const frames: any[] = []
+  const hellos: any[] = []
+  let firstType: string | undefined
   const waiters: Array<() => void> = []
   ws.on('message', (data: Buffer) => {
+    let frame: any
     try {
-      frames.push(JSON.parse(data.toString('utf8')))
+      frame = JSON.parse(data.toString('utf8'))
     } catch {
-      frames.push({ type: '(non-json)', raw: data.toString('utf8') })
+      frame = { type: '(non-json)', raw: data.toString('utf8') }
     }
+    if (firstType === undefined) firstType = String(frame?.type)
+    if (frame?.type === 'relay_hello') hellos.push(frame)
+    else frames.push(frame)
     for (const w of [...waiters]) w()
   })
   const closed = new Promise<{ code: number; reason: string }>((resolve) => {
@@ -256,6 +269,9 @@ export function connect(relay: Relay, opts: ConnectOptions = {}): Promise<Client
   const client: Client = {
     ws,
     frames,
+    hellos,
+    firstFrameType: () => firstType,
+    waitForHello: (timeoutMs = 5000) => waitUntil(() => hellos[0], timeoutMs, 'relay_hello'),
     of: (type) => frames.filter((f) => f?.type === type),
     capsuleIds: () => frames.filter((f) => f?.type === 'capsule').map((f) => f.id),
     waitFor: (pred, timeoutMs = 5000) => waitUntil(() => frames.find(pred), timeoutMs, 'frame'),

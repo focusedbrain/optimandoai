@@ -1495,7 +1495,9 @@ export async function handleHandshakeRPC(
             if (initSamePrincipal && p2pConfig.use_coordination) {
               // Visible to the sender: without registration the relay cannot route the request.
               relayDelivery = 'coordination_unavailable'
-              relayError = `the relay refused to register the handshake (${regResult.error ?? 'unknown error'})`
+              relayError = (regResult as { wireContractMismatch?: boolean }).wireContractMismatch
+                ? (regResult.error ?? 'the coordination relay speaks a wire contract version this app does not support')
+                : `the relay refused to register the handshake (${regResult.error ?? 'unknown error'})`
             }
           } else {
             console.log('[HANDSHAKE] Relay registration succeeded on initiate:', capsule.handshake_id)

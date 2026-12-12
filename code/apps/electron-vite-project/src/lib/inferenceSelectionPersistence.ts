@@ -250,6 +250,7 @@ function definitiveP2pSessionFailureCode(err: string): boolean {
     err === 'WEBRTC_TRANSPORT_NOT_READY' ||
     err === 'SIGNALING_NOT_STARTED' ||
     err === 'RELAY_HOST_AI_P2P_SIGNALING_UNAVAILABLE' ||
+    err === 'RELAY_WIRE_CONTRACT_MISMATCH' ||
     err === 'RELAY_MISSING_P2P_SIGNAL_ROUTE' ||
     err === 'RELAY_UNREACHABLE' ||
     err === 'P2P_SIGNAL_SCHEMA_REJECTED' ||

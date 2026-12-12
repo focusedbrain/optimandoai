@@ -11,6 +11,7 @@
 import { isCoordinationRelayNativeBeap } from '../../../../../packages/ingestion-core/src/beapDetection.ts'
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '../../../../../packages/ingestion-core/src/sealedServiceRpcConstants.ts'
 import { handshakeRoutingView, isHandshakeV4Wire } from '../../../../../packages/ingestion-core/src/handshakeV4.ts'
+import { relayWireContractRefusal } from '../p2p/relayWireContractState'
 import { getCanonicalRelayDeviceId, logDeviceIdBinding } from '../p2p/relayDeviceBinding'
 import { normalizeCoordinationUrlForLocalDial } from '../p2p/coordinationUrlLocalDial'
 import { decodeJwtSubForLogs } from '../p2p/relayIdentity'
@@ -264,6 +265,8 @@ export interface SendCapsuleResult {
   outboundDebug?: OutboundRequestDebugSnapshot
   /** Internal relay guards blocked the coordination POST before fetch */
   localRelayValidationFailed?: boolean
+  /** Not sent: the relay speaks a wire contract version this build does not support (error says which). */
+  relayWireContractMismatch?: boolean
   localRelayValidation?: {
     phase: 'coordination_pre_http'
     invariant: string
@@ -581,6 +584,12 @@ export async function sendCapsuleViaCoordination(
 ): Promise<SendCapsuleResult> {
   const base = normalizeCoordinationUrlForLocalDial(coordinationUrl).replace(/\/$/, '')
   const targetEndpoint = `${base}/beap/capsule`
+  // S3.2: a relay on a wire contract version this build does not support gets no capsule.
+  const wireRefusal = relayWireContractRefusal()
+  if (wireRefusal) {
+    console.warn('[P2P] Coordination send refused: relay wire contract mismatch', queueHandshakeId)
+    return { success: false, error: wireRefusal.message, relayWireContractMismatch: true }
+  }
   const payload = buildCoordinationCapsulePostBody(capsule, queueHandshakeId) as Record<string, unknown>
   // Same-account (internal) relay routing uses initiator_device_id / acceptor_device_id; the service
   // needs sender_device_id on the POST body to pick the correct peer when userIds match.

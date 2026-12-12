@@ -54,6 +54,8 @@ export const InternalInferenceErrorCode = {
   OFFER_START_NOT_OBSERVED: 'OFFER_START_NOT_OBSERVED',
   /** Relay GET /health does not advertise Host AI P2P signaling; do not select webrtc_p2p for relay rows. */
   RELAY_HOST_AI_P2P_SIGNALING_UNAVAILABLE: 'RELAY_HOST_AI_P2P_SIGNALING_UNAVAILABLE',
+  /** The relay speaks a wire contract version this build does not support (S3.2); the relay has to be updated. */
+  RELAY_WIRE_CONTRACT_MISMATCH: 'RELAY_WIRE_CONTRACT_MISMATCH',
   /** POST /beap/p2p-signal returned 404/405 — coordination route missing on this host. */
   RELAY_MISSING_P2P_SIGNAL_ROUTE: 'RELAY_MISSING_P2P_SIGNAL_ROUTE',
   /** Network failure reaching coordination relay for p2p-signal. */

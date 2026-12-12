@@ -9,6 +9,7 @@ import { getP2PConfig } from './p2pConfig'
 import { getHandshakeRecord } from '../handshake/db'
 import { logHandshakeKeyBinding } from '../handshake/keyBindingDebug'
 import { requestCoordinationFlushQueued } from './coordinationFlushQueued'
+import { relayWireContractRefusal } from './relayWireContractState'
 
 /** Decode JWT payload for debug — returns aud value or null */
 function decodeJwtAud(token: string): string | string[] | null {
@@ -53,8 +54,10 @@ export async function registerHandshakeWithRelay(
     /** Profile-derived same-principal parameter (Q9) — emitted to the relay as the legacy wire field. */
     same_principal?: boolean
   },
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; wireContractMismatch?: boolean }> {
   if (!db) return { success: false, error: 'No database' }
+  const wireRefusal = relayWireContractRefusal()
+  if (wireRefusal) return { success: false, error: wireRefusal.message, wireContractMismatch: true }
 
   const config = getP2PConfig(db)
   if (config.relay_mode === 'disabled') {

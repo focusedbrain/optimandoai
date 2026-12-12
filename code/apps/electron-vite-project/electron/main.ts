@@ -5244,7 +5244,7 @@ app.whenReady().then(async () => {
     })
 
     ipcMain.handle('p2p:getHealth', async () => {
-      const h = getP2PHealth()
+      const h = { ...getP2PHealth(), ...(await import('./main/p2p/relayWireContractState')).relayWireContractDiagnostics() }
       try {
         const db = await getHandshakeDb()
         const cfg = getP2PConfig(db)

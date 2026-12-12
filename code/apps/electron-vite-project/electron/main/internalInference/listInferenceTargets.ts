@@ -2027,7 +2027,9 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
       const ml = metaLocal(displayName, pcc)
       const miss = listDec.failureCode === 'MISSING_P2P_ENDPOINT'
       const inv = listDec.failureCode === 'INVALID_P2P_ENDPOINT'
-      const relaySig = listDec.failureCode === 'RELAY_HOST_AI_P2P_SIGNALING_UNAVAILABLE'
+      const relaySig =
+        listDec.failureCode === 'RELAY_HOST_AI_P2P_SIGNALING_UNAVAILABLE' ||
+        listDec.failureCode === 'RELAY_WIRE_CONTRACT_MISMATCH'
       const internalRelayNoDc = listDec.failureCode === 'INTERNAL_RELAY_P2P_NOT_READY'
       const ur: HostTargetUnavailableCode = miss
         ? 'MISSING_P2P_ENDPOINT'

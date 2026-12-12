@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "files": {
+    "packages/ingestion-core/src/relayWireContract.ts": "b8d09546ee327e3cb337260709b12aa01cc6285d9a53d2951a1b2bc8c23b0510",
+    "packages/coordination-service/src/server.ts": "8a8dcb3e0f449517998b5e8b4ba12048bfb61b9bb21a1bf88ab04b21a61b8616",
+    "packages/coordination-service/src/wsManager.ts": "71336f0a417117027ca6a3980e9f6091a808d78aa58f026cc56463b3d5979af2",
+    "packages/coordination-service/src/auth.ts": "3c572f82e34883ccf6a30c95c5309a475f36282c279ac43396ac65fba074e19a",
+    "packages/coordination-service/src/rateLimiter.ts": "46b38b77d2cec3c1b2970316c06f4e072f71f42b0a79a5afcbb90affe74bfcf0",
+    "packages/coordination-service/src/health.ts": "b371e1cae0e642f1e6ee1fe31d6bac3d265636b201d6d05f96207c042adb2309",
+    "packages/coordination-service/src/p2pSignal.ts": "0ede2889d507e5847541c7c81144dc243dee4b0f001eec3f1f09fa615822b601",
+    "packages/coordination-service/src/handshakeRegistry.ts": "cea49b33ff814cdda0305f8f7683abe0d6c756e559b68228647922134ab78bc2",
+    "packages/coordination-service/src/pairingCodeRegistry.ts": "508152f0e0e002192faa8966f6af2b9a11de6f0b52f1843405bf384cf3fd2230",
+    "packages/coordination-service/src/config.ts": "cd2328112610134b395d30c0dbc4adfee7d33d85f8c8e52bfd04a3ce6b928c9d"
+  },
+  "contract_tests": "a82a14e5850aac66858443d01444e03ccdff89f819caa93b7dcdaf91c5ef43f4",
+  "decision": {
+    "reason": "initial lock: version 1 is the contract the suite in packages/coordination-service/__tests__/contract pins (steps 1-3, plus relay_hello and wire_contract_version)",
+    "version": 1
+  }
+}

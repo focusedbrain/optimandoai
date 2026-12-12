@@ -7,6 +7,7 @@
  * List targets and intent routing must not branch on p2p_endpoint_kind alone; use this result.
  */
 import { InternalInferenceErrorCode } from '../errors'
+import { relayWireContractRefusal } from '../../p2p/relayWireContractState'
 import { isHostSandboxPairEligible } from '../hostAiInternalPairingLedger'
 import { getP2pInferenceFlags, isWebRtcHostAiArchitectureEnabled, type P2pInferenceFlagSnapshot } from '../p2pInferenceFlags'
 import {
@@ -105,7 +106,7 @@ export type HostAiTransportDeciderInput = {
    * Coordination GET /health `host_ai_p2p_signaling` — required when `legacyEndpointInfo.p2pEndpointKind === 'relay'`
    * and the full P2P stack is on. Omitted or `'na'` is treated as not applicable (non-relay or stack off).
    */
-  relayHostAiP2pSignaling?: 'supported' | 'missing' | 'na'
+  relayHostAiP2pSignaling?: 'supported' | 'missing' | 'na' | 'wire_contract_mismatch'
   /**
    * Populated by `buildHostAiTransportDeciderInput` from the canonical Host AI route resolver.
    * Manual unit tests may set these to exercise internal Sandbox→Host branches.
@@ -297,7 +298,7 @@ export function buildHostAiCanonicalRouteResolveInputForDecider(
   db: unknown,
   handshakeRecord: HandshakeRecord,
   sessionState: HostAiSessionStateInput | null,
-  relayHostAiP2pSignaling: 'supported' | 'missing' | 'na',
+  relayHostAiP2pSignaling: 'supported' | 'missing' | 'na' | 'wire_contract_mismatch',
   legacyEndpointInfo: LegacyEndpointInfo,
   options?: {
     /**
@@ -351,7 +352,7 @@ function computeHostAiRouteFieldsForDecider(
   db: unknown,
   handshakeRecord: HandshakeRecord,
   sessionState: HostAiSessionStateInput | null,
-  relayHostAiP2pSignaling: 'supported' | 'missing' | 'na',
+  relayHostAiP2pSignaling: 'supported' | 'missing' | 'na' | 'wire_contract_mismatch',
   legacyEndpointInfo: LegacyEndpointInfo,
 ): Pick<
   HostAiTransportDeciderInput,
@@ -672,6 +673,22 @@ export function decideInternalInferenceTransport(
       p2pTransportEndpointOpen: true,
       failureCode: null,
       userSafeReason: null,
+    }
+  }
+
+  if (kind === 'relay' && p2pOn && relaySig === 'wire_contract_mismatch') {
+    return {
+      ...hostAiRouteSnap(input),
+      targetDetected: true,
+      selectorPhase: 'p2p_unavailable',
+      preferredTransport: 'none',
+      mayUseLegacyHttpFallback: mayFb,
+      legacyHttpFallbackViable: legacyViable,
+      p2pTransportEndpointOpen: false,
+      failureCode: 'RELAY_WIRE_CONTRACT_MISMATCH',
+      userSafeReason:
+        relayWireContractRefusal()?.message ??
+        'The coordination relay speaks a wire contract version this app does not support. The relay has to be updated.',
     }
   }
 
@@ -1020,7 +1037,7 @@ export function buildHostAiTransportDeciderInput(args: {
   handshakeRecord: HandshakeRecord
   featureFlags: P2pInferenceFlagSnapshot
   hostPolicyState?: HostPolicyState | null
-  relayHostAiP2pSignaling?: 'supported' | 'missing' | 'na'
+  relayHostAiP2pSignaling?: 'supported' | 'missing' | 'na' | 'wire_contract_mismatch'
 }): HostAiTransportDeciderInput {
   const hid = String(args.handshakeRecord.handshake_id ?? '').trim()
   const { sessionState } = buildSessionStateForHostAiDecider(hid)
@@ -1059,7 +1076,7 @@ export async function buildHostAiTransportDeciderInputAsync(args: {
   handshakeRecord: HandshakeRecord
   featureFlags: P2pInferenceFlagSnapshot
   hostPolicyState?: HostPolicyState | null
-  relayHostAiP2pSignaling?: 'supported' | 'missing' | 'na'
+  relayHostAiP2pSignaling?: 'supported' | 'missing' | 'na' | 'wire_contract_mismatch'
 }): Promise<HostAiTransportDeciderInput> {
   if (args.relayHostAiP2pSignaling !== undefined) {
     return buildHostAiTransportDeciderInput(args)
@@ -1069,7 +1086,7 @@ export async function buildHostAiTransportDeciderInputAsync(args: {
     args.handshakeRecord.p2p_endpoint,
     args.featureFlags,
   )
-  let sig: 'supported' | 'missing' | 'na' = 'na'
+  let sig: 'supported' | 'missing' | 'na' | 'wire_contract_mismatch' = 'na'
   if (le.p2pEndpointKind === 'relay') {
     const { resolveRelayHostAiP2pSignalingForTransportDecider } = await import('../hostAiRelayCapability')
     sig = await resolveRelayHostAiP2pSignalingForTransportDecider(

@@ -10,6 +10,8 @@
  */
 
 import type { WebSocket } from 'ws'
+import { relayHelloFrame } from '@repo/ingestion-core'
+import { relayBuildStamp } from './health.js'
 import type { ValidatedIdentity } from './auth.js'
 import type { RelayStore } from './relayStore.js'
 
@@ -299,6 +301,12 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
       const clientKey = compositeKey(userId, did)
       if (clients.has(clientKey)) {
         clients.get(clientKey)!.ws.terminate()
+      }
+      // First frame of every session: the wire contract version and the build (S3.1).
+      try {
+        ws.send(JSON.stringify(relayHelloFrame(relayBuildStamp().commit)))
+      } catch {
+        /* socket already gone; the close handler cleans up */
       }
       const client: ConnectedClient = {
         userId,

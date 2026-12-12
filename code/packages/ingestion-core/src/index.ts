@@ -258,3 +258,13 @@ export type {
   SubprocessOutboundMessage,
   SubprocessInboundMessage,
 } from './sealedValidation.js';
+export {
+  RELAY_WIRE_CONTRACT_VERSION,
+  RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED,
+  RELAY_HELLO_FRAME_TYPE,
+  RELAY_WIRE_CONTRACT_MISMATCH,
+  relayHelloFrame,
+  relayWireContractSupported,
+  relayWireContractMismatchMessage,
+} from './relayWireContract.js';
+export type { RelayHelloFrame } from './relayWireContract.js';

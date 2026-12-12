@@ -8,6 +8,7 @@ import type { DatabaseHealth, RelayStore } from './relayStore.js'
 import type { AuthAdapter } from './auth.js'
 import type { WsManagerAdapter } from './wsManager.js'
 import { P2P_SIGNAL_SCHEMA_VERSION } from './p2pSignal.js'
+import { RELAY_WIRE_CONTRACT_VERSION } from '@repo/ingestion-core'
 
 const startTime = Date.now()
 
@@ -41,6 +42,8 @@ export interface HealthResult {
     jwks_ok?: boolean
     event_loop_ok?: boolean
     build: RelayBuildStamp
+    /** Relay wire contract version (S3.1), from @repo/ingestion-core relayWireContract. */
+    wire_contract_version: number
     host_ai_p2p_signaling?: HostAiP2pSignalingCapability
     /** PostgreSQL store: database state (B6). Informational; see the status rule below. */
     database?: DatabaseHealth
@@ -122,6 +125,7 @@ export function createHealth(
           jwks_ok: jwksOk,
           event_loop_ok: eventLoopOk,
           build: relayBuildStamp(),
+          wire_contract_version: RELAY_WIRE_CONTRACT_VERSION,
           host_ai_p2p_signaling: {
             supported: true,
             schema_version: P2P_SIGNAL_SCHEMA_VERSION,
