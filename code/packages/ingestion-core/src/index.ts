@@ -20,6 +20,7 @@ export {
 } from './beapDetection.js';
 export {
   SEALED_SERVICE_RPC_CAPSULE_TYPE,
+  SEALED_SERVICE_RPC_SCHEMA_VERSION,
 } from './sealedServiceRpcConstants.js';
 export type { SealedServiceRpcCapsuleType } from './sealedServiceRpcConstants.js';
 export {

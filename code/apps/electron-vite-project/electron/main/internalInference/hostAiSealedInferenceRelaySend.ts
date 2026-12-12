@@ -7,14 +7,8 @@
 
 import { randomUUID } from 'crypto'
 import { getHandshakeRecord } from '../handshake/db'
-import type { HandshakeRecord } from '../handshake/types'
-import {
-  sealServiceRpcPayloadAuthenticatedResolvingLocalKey,
-} from '../serviceRpc/sealedServiceRpc'
-import {
-  buildSealedServiceRpcRelayCapsule,
-  sendSealedServiceRpcViaCoordinationRelay,
-} from '../email/ingestionPollTrigger/relaySend'
+import { sealServiceRpc } from '../serviceRpc/sealedServiceRpc'
+import { sendSealedServiceRpcViaCoordinationRelay } from '../email/ingestionPollTrigger/relaySend'
 import { getHandshakeDbForInternalInference } from './dbAccess'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import {
@@ -104,18 +98,24 @@ export async function sendSealedHostAiInferenceRequest(params: {
     return { ok: false, code: 'PAYLOAD_SIZE_EXCEEDED', message: 'request exceeds sealed capsule limit' }
   }
 
-  const sealed = await sealServiceRpcPayloadAuthenticatedResolvingLocalKey(ar.record, {
-    handshake_id: hid,
-    sender_device_id: localDeviceId,
-    receiver_device_id: hostDeviceId,
-    plaintextJson: innerWire as unknown as Record<string, unknown>,
-  })
+  const sealed = sealServiceRpc(
+    db,
+    {
+      handshake_id: hid,
+      sender_device_id: localDeviceId,
+      receiver_device_id: hostDeviceId,
+      purpose: 'host_ai_request',
+      plaintextJson,
+      ttlMs: params.timeoutMs,
+    },
+    now,
+  )
   if (!sealed.ok) {
     return { ok: false, code: sealed.code, message: sealed.message }
   }
 
   console.log(
-    `[PHASE3_SEALED_BOUNDARY] sandbox_seal_ok handshake=${hid} host_device=${hostDeviceId} request_id=${requestId}`,
+    `[PHASE3_SEALED_BOUNDARY] sandbox_seal_ok handshake=${hid} host_device=${hostDeviceId} request_id=${requestId} message_id=${sealed.envelope.message_id}`,
   )
 
   const promise = registerInternalInferenceRequest(requestId, params.timeoutMs)

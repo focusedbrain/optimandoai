@@ -37,7 +37,7 @@ import { computePolicyHash, DEFAULT_POLICY_DESCRIPTOR, type PolicyDescriptor } f
 import { deriveRelationshipId } from './relationshipId'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import { INTERNAL_ENDPOINT_ERROR_CODES } from '../../../../../packages/shared/src/handshake/internalEndpointValidation'
-import type { SealedServiceRpcEnvelope } from '../serviceRpc/sealedServiceRpc'
+import type { SealedContextV4 } from './contextSyncSeal'
 import {
   checkAcceptPrivacy,
   checkOfferingPrivacy,
@@ -220,7 +220,7 @@ export interface HandshakeCapsuleWire {
   readonly context_block_proofs?: ReadonlyArray<ContextBlockProof>;
   readonly context_blocks: ReadonlyArray<ContextBlockWireProof>;
   /** context_sync only — E2E-sealed ciphertext of context_blocks[].content (see contextSyncSeal.ts). */
-  readonly context_blocks_sealed?: SealedServiceRpcEnvelope;
+  readonly context_blocks_sealed?: SealedContextV4;
   /** Sender's P2P endpoint (advertised in initiate/accept). Optional. */
   readonly p2p_endpoint?: string | null;
   /** Bearer the peer stores as `counterparty_p2p_token` for this sender's outbound BEAP. Optional. */

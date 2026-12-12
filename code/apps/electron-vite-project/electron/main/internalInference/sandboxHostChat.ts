@@ -1,6 +1,6 @@
 /**
  * Sandbox → Host internal inference (sealed relay transport — whole-response capsules).
- * INV-ENCRYPT: prompt/completion only inside sealed_service_rpc_v1 ciphertext.
+ * INV-ENCRYPT: prompt/completion only inside sealed service RPC v3 ciphertext.
  * INV-HOSTAI-FROZEN: trust/role/policy unchanged — only transport swapped.
  */
 

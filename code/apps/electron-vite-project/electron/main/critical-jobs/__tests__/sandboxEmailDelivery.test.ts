@@ -173,6 +173,10 @@ describe('sandboxEmailDelivery — tryHandleSandboxEmailDelivery', () => {
 
 // ─── defaultHostWriter integration (via null override = use real writer) ─────
 
+// The real writer cold-imports the inbox ingestion module graph (vault, gateway, p2p and the
+// sealed relay modules); in a full parallel run that import alone comes close to the 5 s default.
+const REAL_WRITER_TIMEOUT_MS = 30_000
+
 describe('sandboxEmailDelivery — defaultHostWriter (beap-carrier via real writer)', () => {
   beforeEach(() => { _setSandboxDeliveryHostWriterForTests(null) })
   afterEach(() => { _setSandboxDeliveryHostWriterForTests(null); vi.restoreAllMocks() })
@@ -193,7 +197,7 @@ describe('sandboxEmailDelivery — defaultHostWriter (beap-carrier via real writ
     expect(handled).toBe(true)
     // Writer throws → host handler returns 500 → sandbox HOLDS (never HTTP 200 with null)
     expect(captured.status).toBe(500)
-  })
+  }, REAL_WRITER_TIMEOUT_MS)
 
   test('FIX2_plain_regression: plain result via real writer → detectAndRouteMessageInline called', async () => {
     const mockRoute = vi.fn().mockResolvedValue({ inboxMessageId: 'row-reg-1' })
@@ -218,5 +222,5 @@ describe('sandboxEmailDelivery — defaultHostWriter (beap-carrier via real writ
     expect(captured.status).toBe(200)
     expect((captured.body as any).accepted).toBe(true)
     vi.doUnmock('../../email/messageRouter')
-  })
+  }, REAL_WRITER_TIMEOUT_MS)
 })

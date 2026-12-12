@@ -1,20 +1,21 @@
 /**
- * Sandbox-side handler for inbound sealed_service_rpc_v1 relay capsules (A4).
+ * Sandbox-side handler for inbound sealed poll triggers (purpose ingestion_poll_request).
  *
- * Open (A1) → validate inner type → idempotent poll run → seal result (A1) → relay send.
+ * The dispatcher has verified, replay-claimed, decrypted and acknowledged the v3 envelope.
+ * Here: inner-type gate → idempotent poll run → seal result (purpose ingestion_poll_result) → relay send.
  * INV-ENCRYPT: both directions sealed; relay never sees plaintext counts/ids.
  * INV-RELAY-BLIND: routing + ciphertext only on the wire.
  */
 
-import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '@repo/ingestion-core'
 import { getHandshakeRecord } from '../../handshake/db'
 import type { HandshakeRecord, SSOSession } from '../../handshake/types'
 import { getInstanceId } from '../../orchestrator/orchestratorModeStore'
 import { assertSandboxMayReceiveSealedServiceRpcInnerType, assertSandboxMaySealServiceRpcInnerType } from '../../sandbox/sandboxOutboundPolicy'
 import {
-  openServiceRpcPayloadResolvingLocalKey,
-  sealServiceRpcPayloadAuthenticatedResolvingLocalKey,
+  sealServiceRpc,
+  type OpenedServiceRpc,
   type SealedServiceRpcEnvelope,
+  type ServiceRpcHandlerOutcome,
 } from '../../serviceRpc/sealedServiceRpc'
 import {
   DEFAULT_POLL_IDEMPOTENCY_TTL_MS,
@@ -23,7 +24,6 @@ import {
 } from './pollIdempotencyCache'
 import { handleIngestionPollRequest, type IngestionPollReceiverDeps } from './receiver'
 import {
-  buildSealedServiceRpcRelayCapsule,
   sendSealedServiceRpcViaCoordinationRelay,
   type SealedRelayCapsuleSender,
   type SealedRelaySendResult,
@@ -35,50 +35,6 @@ import {
   type IngestionPollRequestWire,
   type IngestionPollResultWire,
 } from './wire'
-
-export function isSealedServiceRpcRelayCapsule(capsule: Record<string, unknown>): boolean {
-  const ct = typeof capsule.capsule_type === 'string' ? capsule.capsule_type.trim() : ''
-  return ct === SEALED_SERVICE_RPC_CAPSULE_TYPE
-}
-
-export function parseSealedServiceRpcEnvelopeFromRelayCapsule(
-  capsule: Record<string, unknown>,
-): SealedServiceRpcEnvelope | null {
-  if (!isSealedServiceRpcRelayCapsule(capsule)) return null
-  // v2 (sender-authenticated, roadmap 0.26) carries expiry + message id; anything else
-  // is treated as v1, which relay receivers refuse.
-  const isV2 = capsule.schema_version === 2
-  const envelope: SealedServiceRpcEnvelope = {
-    envelope_type: SEALED_SERVICE_RPC_CAPSULE_TYPE,
-    schema_version: isV2 ? 2 : 1,
-    ...(isV2
-      ? {
-          expires_at: typeof capsule.expires_at === 'number' ? capsule.expires_at : Number.NaN,
-          message_id: typeof capsule.message_id === 'string' ? capsule.message_id.trim() : '',
-        }
-      : {}),
-    handshake_id: typeof capsule.handshake_id === 'string' ? capsule.handshake_id.trim() : '',
-    sender_device_id: typeof capsule.sender_device_id === 'string' ? capsule.sender_device_id.trim() : '',
-    receiver_device_id: typeof capsule.receiver_device_id === 'string' ? capsule.receiver_device_id.trim() : '',
-    sender_ephemeral_x25519_pub_b64:
-      typeof capsule.sender_ephemeral_x25519_pub_b64 === 'string' ? capsule.sender_ephemeral_x25519_pub_b64.trim() : '',
-    salt_b64: typeof capsule.salt_b64 === 'string' ? capsule.salt_b64.trim() : '',
-    nonce_b64: typeof capsule.nonce_b64 === 'string' ? capsule.nonce_b64.trim() : '',
-    ciphertext_b64: typeof capsule.ciphertext_b64 === 'string' ? capsule.ciphertext_b64.trim() : '',
-  }
-  if (
-    !envelope.handshake_id ||
-    !envelope.sender_device_id ||
-    !envelope.receiver_device_id ||
-    !envelope.sender_ephemeral_x25519_pub_b64 ||
-    !envelope.salt_b64 ||
-    !envelope.nonce_b64 ||
-    !envelope.ciphertext_b64
-  ) {
-    return null
-  }
-  return envelope
-}
 
 export type IngestionPollRelayCapsuleContext = {
   relayMessageId: string
@@ -135,31 +91,27 @@ async function sealAndSendPollOutcome(
   outcome: IngestionPollResultWire | IngestionPollErrorWire,
   ctx: IngestionPollRelayCapsuleContext,
   deps: IngestionPollRelayHandlerDeps,
-): Promise<void> {
+): Promise<ServiceRpcHandlerOutcome> {
   const sealPermit = assertSandboxMaySealServiceRpcInnerType(outcome.type)
   if (!sealPermit.ok) {
-    console.warn(
+    console.error(
       `[IngestionPollTrigger] sealed relay response blocked by egress inner-type gate. request_id=${outcome.request_id} inner=${sealPermit.innerType}`,
     )
-    return
+    return { ok: false, code: sealPermit.code, message: sealPermit.message }
   }
 
-  const sealed = await sealServiceRpcPayloadAuthenticatedResolvingLocalKey(record, {
+  const sealed = sealServiceRpc(db, {
     handshake_id: record.handshake_id,
     sender_device_id: localDeviceId,
     receiver_device_id: hostDeviceId,
+    purpose: 'ingestion_poll_result',
     plaintextJson: outcome,
   })
   if (!sealed.ok) {
-    console.warn(
-      `[IngestionPollTrigger] sealed relay response seal failed. request_id=${outcome.request_id} code=${sealed.code}`,
+    console.error(
+      `[IngestionPollTrigger] sealed relay response seal failed. request_id=${outcome.request_id} code=${sealed.code} message=${sealed.message}`,
     )
-    return
-  }
-
-  const capsule = buildSealedServiceRpcRelayCapsule(sealed.envelope)
-  if ('type' in capsule && capsule.type !== undefined) {
-    console.warn('[IngestionPollTrigger] invariant: sealed relay capsule must not expose inner type on wire')
+    return sealed
   }
 
   const sendSealedRelay = deps.sendSealedRelay ?? sendSealedServiceRpcViaCoordinationRelay
@@ -168,15 +120,16 @@ async function sealAndSendPollOutcome(
   })
 
   if (!sent.ok) {
-    console.warn(
+    console.error(
       `[IngestionPollTrigger] sealed relay response send failed. request_id=${outcome.request_id} code=${sent.code}`,
     )
-    return
+    return sent
   }
 
   console.log(
     `[IngestionPollTrigger] sealed relay response sent. request_id=${outcome.request_id} inner=${outcome.type} handshake=${record.handshake_id}`,
   )
+  return { ok: true }
 }
 
 async function executePollWithIdempotency(
@@ -199,94 +152,39 @@ async function executePollWithIdempotency(
 }
 
 /**
- * Handle one inbound sealed_service_rpc_v1 capsule on the sandbox.
- * Always ACKs the relay message when this function runs (sealed path consumed).
+ * Handle one opened poll trigger on the sandbox. Every refusal with a known request id is answered
+ * with a sealed ingestion_poll_error; anything else is returned typed to the dispatcher.
  */
-export async function handleIngestionPollRelayCapsule(
+export async function handleIngestionPollRelayRequest(
   ctx: IngestionPollRelayCapsuleContext,
+  opened: OpenedServiceRpc,
   deps: IngestionPollRelayHandlerDeps = handlerDepsOverride ?? {},
-): Promise<void> {
-  const envelope = parseSealedServiceRpcEnvelopeFromRelayCapsule(ctx.capsule)
-  if (!envelope) {
-    console.warn('[IngestionPollTrigger] sealed relay capsule missing required envelope fields')
-    ctx.sendAck([ctx.relayMessageId])
-    return
-  }
-
+): Promise<ServiceRpcHandlerOutcome> {
+  const { envelope, record, inner } = opened
   const localDeviceId = getInstanceId().trim()
-  if (envelope.receiver_device_id !== localDeviceId) {
-    console.warn(
-      `[IngestionPollTrigger] sealed relay capsule wrong receiver. expected=${localDeviceId} got=${envelope.receiver_device_id}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return
-  }
-
   const getRecord = deps.getRecord ?? ((db, hid) => getHandshakeRecord(db as never, hid))
-  const record = getRecord(ctx.db, envelope.handshake_id)
-  if (!record) {
-    console.warn(`[IngestionPollTrigger] sealed relay — handshake not found. handshake=${envelope.handshake_id}`)
-    ctx.sendAck([ctx.relayMessageId])
-    return
-  }
 
-  // No replay claim here: a relay redelivery of the same trigger is answered from the
-  // request_id idempotency cache (pollIdempotencyCache) — the provider is never fetched twice.
-  const opened = await openServiceRpcPayloadResolvingLocalKey(record, envelope, { requireAuthenticated: true })
-  if (!opened.ok) {
-    console.warn(
-      `[IngestionPollTrigger] sealed relay request-open-on-sandbox failed — not running poll. handshake=${envelope.handshake_id} code=${opened.code}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return
-  }
-
-  let inner: unknown
-  try {
-    inner = JSON.parse(opened.plaintextJson)
-  } catch {
-    const err = buildProtocolErrorWire(envelope, localDeviceId, envelope.handshake_id, 'E_INGESTION_POLL_PROTOCOL', 'inner JSON invalid')
-    await sealAndSendPollOutcome(ctx.db, record, localDeviceId, envelope.sender_device_id, err, ctx, deps)
-    ctx.sendAck([ctx.relayMessageId])
-    return
-  }
-
-  const innerType = inner && typeof inner === 'object' && !Array.isArray(inner) ? String((inner as Record<string, unknown>).type ?? '') : ''
-  const receiveGate = assertSandboxMayReceiveSealedServiceRpcInnerType(innerType)
+  const receiveGate = assertSandboxMayReceiveSealedServiceRpcInnerType(opened.innerType)
   if (!receiveGate.ok) {
     console.warn(
       `[IngestionPollTrigger] sealed relay forbidden inner type — not running poll. inner=${receiveGate.innerType}`,
     )
-    const requestId =
-      inner && typeof inner === 'object' && typeof (inner as Record<string, unknown>).request_id === 'string'
-        ? String((inner as Record<string, unknown>).request_id)
-        : envelope.handshake_id
+    return { ok: false, code: receiveGate.code, message: receiveGate.message }
+  }
+
+  if (!isValidIngestionPollBaseEnvelope(inner) || inner.type !== 'ingestion_poll_request') {
+    const requestId = typeof inner.request_id === 'string' && inner.request_id ? inner.request_id : envelope.message_id
     const err = buildProtocolErrorWire(
       envelope,
       localDeviceId,
       requestId,
-      receiveGate.code,
-      receiveGate.message,
-    )
-    await sealAndSendPollOutcome(ctx.db, record, localDeviceId, envelope.sender_device_id, err, ctx, deps)
-    ctx.sendAck([ctx.relayMessageId])
-    return
-  }
-
-  if (!isValidIngestionPollBaseEnvelope(inner) || inner.type !== 'ingestion_poll_request') {
-    const err = buildProtocolErrorWire(
-      envelope,
-      localDeviceId,
-      envelope.handshake_id,
       'E_INGESTION_POLL_PROTOCOL',
       'inner envelope is not a valid ingestion_poll_request',
     )
-    await sealAndSendPollOutcome(ctx.db, record, localDeviceId, envelope.sender_device_id, err, ctx, deps)
-    ctx.sendAck([ctx.relayMessageId])
-    return
+    return sealAndSendPollOutcome(ctx.db, record, localDeviceId, envelope.sender_device_id, err, ctx, deps)
   }
 
-  const req = inner as IngestionPollRequestWire
+  const req = inner as unknown as IngestionPollRequestWire
   const receiverDeps: IngestionPollReceiverDeps = {
     db: ctx.db,
     getRecord: (hid) => getRecord(ctx.db, hid),
@@ -295,15 +193,5 @@ export async function handleIngestionPollRelayCapsule(
 
   const ttlMs = deps.idempotencyTtlMs ?? DEFAULT_POLL_IDEMPOTENCY_TTL_MS
   const outcome = await executePollWithIdempotency(req, localDeviceId, receiverDeps, ttlMs)
-  await sealAndSendPollOutcome(ctx.db, record, localDeviceId, envelope.sender_device_id, outcome, ctx, deps)
-  ctx.sendAck([ctx.relayMessageId])
-}
-
-export async function tryHandleIngestionPollRelayCapsule(
-  ctx: IngestionPollRelayCapsuleContext,
-  deps?: IngestionPollRelayHandlerDeps,
-): Promise<boolean> {
-  if (!isSealedServiceRpcRelayCapsule(ctx.capsule)) return false
-  await handleIngestionPollRelayCapsule(ctx, deps ?? handlerDepsOverride ?? {})
-  return true
+  return sealAndSendPollOutcome(ctx.db, record, localDeviceId, envelope.sender_device_id, outcome, ctx, deps)
 }

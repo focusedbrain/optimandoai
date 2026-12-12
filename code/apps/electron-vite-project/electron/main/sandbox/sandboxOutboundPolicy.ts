@@ -37,7 +37,7 @@ export { SANDBOX_OUTBOUND_ALLOWED_TYPES, SEALED_SERVICE_RPC_CAPSULE_TYPE }
 export const SANDBOX_DATA_EGRESS_FORBIDDEN = 'SANDBOX_DATA_EGRESS_FORBIDDEN' as const
 
 /**
- * Inner service-RPC types a sandbox may receive inside a sealed_service_rpc_v1
+ * Inner service-RPC types a sandbox may receive inside a sealed service RPC
  * envelope from the paired host (inbound relay). Host-only triggers only.
  */
 export const SANDBOX_PERMITTED_SEALED_SERVICE_RPC_INBOUND_INNER_TYPES: ReadonlySet<string> = new Set([
@@ -58,7 +58,7 @@ export type SandboxSealedServiceRpcInboundInnerVerdict =
       message: string
     }
 
-/** Gate after openServiceRpcPayload — sandbox may act only on host poll triggers. */
+/** Gate after openServiceRpc — sandbox may act only on host poll triggers. */
 export function assertSandboxMayReceiveSealedServiceRpcInnerType(
   innerType: string,
 ): SandboxSealedServiceRpcInboundInnerVerdict {
@@ -85,7 +85,7 @@ export function assertSandboxMayReceiveSealedServiceRpcInnerType(
 }
 
 /**
- * Inner service-RPC types a sandbox may place inside a sealed_service_rpc_v1
+ * Inner service-RPC types a sandbox may place inside a sealed service RPC
  * envelope before sealing. Enforced at construction time in the app — the relay
  * and ingress classifiers see only the opaque capsule_type (INV-RELAY-BLIND).
  *
@@ -111,7 +111,7 @@ export type SandboxSealedServiceRpcInnerVerdict =
     }
 
 /**
- * Gate before `sealServiceRpcPayload` on sandbox nodes. Plaintext inner types
+ * Gate before `sealServiceRpc` on sandbox nodes. Plaintext inner types
  * like `ingestion_poll_request` remain forbidden even though the outer relay
  * capsule_type is opaque.
  */
@@ -152,7 +152,7 @@ export function assertSandboxMaySealServiceRpcInnerType(innerType: string): Sand
  *     plumbing, NOT messaging — it carries guest-derived safe content to the paired
  *     host inbox only and originates no user-composed message.
  *   - p2p_signal: metadata-only WebRTC signaling (SDP/ICE control, no bodies).
- *   - sealed_service_rpc_v1: opaque E2E envelope; inner type gated before seal.
+ *   - sealed_service_rpc: opaque E2E envelope (v3); inner type gated before seal.
  */
 
 /**

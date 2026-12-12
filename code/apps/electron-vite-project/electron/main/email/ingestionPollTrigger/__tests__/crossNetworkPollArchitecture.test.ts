@@ -23,7 +23,10 @@ describe('cross-network poll architecture (B1 contract)', () => {
     expect(src).not.toMatch(/resolveSandboxPeerDirectBeapIngestEndpoint/)
     expect(src).not.toMatch(/isGenuineTwoDeviceHostSandboxPairForTrigger/)
     expect(src).toContain('sendSealedServiceRpcViaCoordinationRelay')
-    expect(src).toContain('sealServiceRpcForRelay')
+    // Sealed service RPC v3: sealed with the pinned peer keys in the handshake ledger.
+    expect(src).toContain('sealServiceRpc(db,')
+    expect(src).toContain("purpose: 'ingestion_poll_request'")
+    expect(src).not.toMatch(/sealServiceRpcForRelay|sealServiceRpcPayload/)
   })
 
   it('relay send posts to coordination_url only (identity routing, not peer LAN endpoint)', () => {
@@ -39,13 +42,23 @@ describe('cross-network poll architecture (B1 contract)', () => {
     const relayHandler = readModule('relayCapsuleHandler.ts')
     expect(relayHandler).toContain('handleIngestionPollRequest')
     expect(relayHandler).toContain('sendSealedServiceRpcViaCoordinationRelay')
+    expect(relayHandler).toContain("purpose: 'ingestion_poll_result'")
 
     const resultHandler = readModule('relayResultCapsuleHandler.ts')
-    expect(resultHandler).toContain('openServiceRpcPayload')
     expect(resultHandler).toContain('resolveHostIngestionPollPending')
 
     expect(() => readModule('dispatch.ts')).toThrow()
     expect(() => readModule('send.ts')).toThrow()
+  })
+
+  it('one dispatcher opens every sealed capsule; poll handlers never open, claim or ack', () => {
+    const dispatch = readModule('sealedServiceRpcRelayDispatch.ts')
+    expect(dispatch).toContain('openServiceRpc(ctx.db, ctx.capsule')
+    expect(dispatch).toContain('envelope.purpose')
+    for (const handler of ['relayCapsuleHandler.ts', 'relayResultCapsuleHandler.ts']) {
+      const src = readModule(handler)
+      expect(src).not.toMatch(/openServiceRpc\(|claimServiceRpcMessageId|\.sendAck\(/)
+    }
   })
 
   it('direct-LAN p2pServer ingest module removed (sealed relay only)', () => {

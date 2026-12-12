@@ -16,7 +16,7 @@ process.env.COORD_TEST_MODE = '1'
  * data-plane receive-only: native BEAP / non-allowlisted capsules are refused
  * 403 sandbox_data_egress_forbidden; the allowlist (handshake lifecycle,
  * context_sync [capped], inference, sandbox_email_delivery, p2p_signal,
- * sealed_service_rpc_v1) is
+ * sealed_service_rpc) is
  * permitted. Host devices and unknown senders are unaffected. INV-HANDSHAKE:
  * lifecycle capsules from the sandbox are accepted.
  */
@@ -134,16 +134,21 @@ function sealedServiceRpcCapsule(
   receiverDeviceId: string,
 ): string {
   return JSON.stringify({
-    schema_version: 1,
-    capsule_type: 'sealed_service_rpc_v1',
-    envelope_type: 'sealed_service_rpc_v1',
+    schema_version: 3,
+    capsule_type: 'sealed_service_rpc',
+    envelope_type: 'sealed_service_rpc',
     handshake_id: handshakeId,
     sender_device_id: senderDeviceId,
     receiver_device_id: receiverDeviceId,
-    sender_ephemeral_x25519_pub_b64: Buffer.alloc(32, 1).toString('base64'),
-    salt_b64: Buffer.alloc(16, 2).toString('base64'),
-    nonce_b64: Buffer.alloc(12, 3).toString('base64'),
-    ciphertext_b64: Buffer.alloc(32, 4).toString('base64'),
+    message_id: Buffer.alloc(16, 7).toString('base64url'),
+    expires_at: Date.now() + 600_000,
+    purpose: 'host_ai_request',
+    kem: { suite: 'WR-KEM-X25519-MLKEM768-HKDFSHA256-AES256GCM-v1', rkid: 'kid', epk: Buffer.alloc(32, 1).toString('base64url'), ct: Buffer.alloc(1088, 2).toString('base64url') },
+    nonce: Buffer.alloc(12, 3).toString('base64url'),
+    ct: Buffer.alloc(32, 4).toString('base64url'),
+    sig_suite: 'WR-SIG-ED25519-MLDSA65-v1',
+    sig_kid: 'sigkid',
+    sig: { ed25519: Buffer.alloc(64, 5).toString('base64url'), mldsa65: Buffer.alloc(3309, 6).toString('base64url') },
   })
 }
 
@@ -233,7 +238,7 @@ describe('coordination /beap/capsule — sandbox egress backstop (P2)', () => {
     expect(r.status).not.toBe(403)
   })
 
-  test('sealed_service_rpc_v1 from sandbox passes egress backstop (opaque; inner type not inspected)', async () => {
+  test('sealed_service_rpc from sandbox passes egress backstop (opaque; inner type not inspected)', async () => {
     const hs = 'hs-sbx-sealed'
     await registerSandboxHandshake(port, hs, 'dev-host-sealed', 'dev-sand-sealed')
     const r = await request(port, 'POST', '/beap/capsule', {

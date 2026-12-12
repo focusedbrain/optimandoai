@@ -2,8 +2,8 @@
  * Sandbox → host delivery of depackaged mail over the coordination relay (decision D-38).
  *
  * Replaces the retired direct-LAN `/beap/ingest` POST (Schema v71). The sandbox seals the
- * guest-derived result in a sender-authenticated service-RPC envelope (schema_version 2)
- * to the paired host's device key; the relay stores and forwards ciphertext only.
+ * guest-derived result in a sealed service RPC v3 envelope (purpose mail_delivery) to the
+ * paired host's pinned handshake keys; the relay stores and forwards ciphertext only.
  *
  * Delivery is at-least-once with a receipt:
  *   1. The sandbox seals + sends `sandbox_email_delivery` and records the message as `sent`.
@@ -32,10 +32,10 @@ import {
   type SandboxEmailDeliveryWire,
 } from '../../critical-jobs/remote/sandboxEmailDelivery'
 import {
-  claimSealedServiceRpcMessage,
-  openServiceRpcPayloadResolvingLocalKey,
-  sealServiceRpcPayloadAuthenticatedResolvingLocalKey,
+  sealServiceRpc,
+  type OpenedServiceRpc,
   type SealedServiceRpcEnvelope,
+  type ServiceRpcHandlerOutcome,
 } from '../../serviceRpc/sealedServiceRpc'
 import { assertSandboxMaySealServiceRpcInnerType } from '../../sandbox/sandboxOutboundPolicy'
 import { deriveInternalHostAiPeerRoles } from '../../internalInference/policy'
@@ -146,7 +146,7 @@ function forDelivery(result: DepackageEmailResult): DepackageEmailResult {
 }
 
 export interface SealedRelayDeliveryDeps {
-  sealAuthenticated?: typeof sealServiceRpcPayloadAuthenticatedResolvingLocalKey
+  seal?: typeof sealServiceRpc
   sendSealedRelay?: (
     db: unknown,
     record: HandshakeRecord,
@@ -207,16 +207,18 @@ export async function deliverDepackagedMailViaSealedRelay(
     return { delivered: false, error: 'too_large_for_relay' }
   }
 
-  const seal = deps.sealAuthenticated ?? sealServiceRpcPayloadAuthenticatedResolvingLocalKey
-  const sealed = await seal(
-    record,
+  const seal = deps.seal ?? sealServiceRpc
+  const sealed = seal(
+    args.db,
     {
       handshake_id: record.handshake_id,
       sender_device_id: localDeviceId,
       receiver_device_id: roles.peerCoordinationDeviceId,
+      purpose: 'mail_delivery',
       plaintextJson: plaintext,
+      ttlMs: DELIVERY_ENVELOPE_TTL_MS,
     },
-    { ttlMs: DELIVERY_ENVELOPE_TTL_MS },
+    now,
   )
   if (!sealed.ok) {
     console.warn(`[SandboxDelivery] seal failed — no plaintext fallback. delivery_id=${wire.delivery_id} code=${sealed.code}`)
@@ -277,31 +279,12 @@ export function applySandboxEmailDeliveryAck(ack: SandboxEmailDeliveryAckWire, n
 
 type RelayCtx = import('../ingestionPollTrigger/relayCapsuleHandler').IngestionPollRelayCapsuleContext
 
-/** Dispatch-chain handler on the sandbox: takes `sandbox_email_delivery_ack`, declines the rest. */
-export async function tryHandleSandboxEmailDeliveryAckRelayCapsule(
-  ctx: RelayCtx,
-  deps: { getRecord?: (db: unknown, hid: string) => HandshakeRecord | null | undefined } = {},
-): Promise<boolean> {
-  const { parseSealedServiceRpcEnvelopeFromRelayCapsule } = await import('../ingestionPollTrigger/relayCapsuleHandler')
-  const envelope = parseSealedServiceRpcEnvelopeFromRelayCapsule(ctx.capsule)
-  if (!envelope) return false
-  const getRecord = deps.getRecord ?? (await import('../../handshake/db')).getHandshakeRecord
-  const record = getRecord(ctx.db, envelope.handshake_id)
-  if (!record) return false
-
-  const opened = await openServiceRpcPayloadResolvingLocalKey(record, envelope, { requireAuthenticated: true })
-  if (!opened.ok) return false
-  let inner: unknown
-  try {
-    inner = JSON.parse(opened.plaintextJson)
-  } catch {
-    return false
+/** Handle an opened `sandbox_email_delivery_ack` (purpose mail_delivery_ack) on the sandbox. */
+export async function handleSandboxEmailDeliveryAck(_ctx: RelayCtx, opened: OpenedServiceRpc): Promise<ServiceRpcHandlerOutcome> {
+  if (!isSandboxEmailDeliveryAckWire(opened.inner)) {
+    console.warn(`[SandboxDelivery] receipt refused — invalid wire. handshake=${opened.envelope.handshake_id}`)
+    return { ok: false, code: 'E_SANDBOX_DELIVERY_INVALID', message: 'invalid sandbox_email_delivery_ack wire' }
   }
-  if (!isSandboxEmailDeliveryAckWire(inner)) return false
-
-  const claimed = claimSealedServiceRpcMessage(envelope)
-  ctx.sendAck([ctx.relayMessageId])
-  if (!claimed.ok) return true
-  applySandboxEmailDeliveryAck(inner)
-  return true
+  applySandboxEmailDeliveryAck(opened.inner)
+  return { ok: true }
 }

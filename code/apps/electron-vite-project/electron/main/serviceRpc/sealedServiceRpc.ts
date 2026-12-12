@@ -1,657 +1,495 @@
 /**
- * E2E-sealed service-RPC envelopes — Phase A / Prompt A1.
+ * Sealed service RPC v3 (crypto design 3.5, step 11): the one envelope every relay
+ * service flow uses (Host AI request/response/signal, ingestion poll, sandbox mail delivery).
  *
- * Reuses the audited X25519 + HKDF-SHA256 + AES-256-GCM chain from
- * `quarantine-encrypt/index.ts` (`encryptForQuarantine` / `decryptQuarantineBlob`),
- * which mirrors `decryptQBeapPackage.ts`. No new cryptography — domain separation
- * via HKDF info + GCM associated data only.
+ * The relay capsule IS the signed envelope:
+ *   capsule_type = envelope_type = "sealed_service_rpc", schema_version 3,
+ *   handshake_id, sender_device_id, receiver_device_id,
+ *   message_id (16 random bytes, base64url), expires_at (epoch ms), purpose,
+ *   kem   WR-KEM/1 to the peer's pinned KEM set (handshakes.peer_kem_keys), context
+ *         "service-rpc/3|hid|sender|receiver|message_id|expires_at|purpose", label "service-rpc",
+ *   nonce, ct  AES-256-GCM, AAD = canonical JSON of the header (everything except ct and sig),
+ *   sig_suite, sig_kid, sig  WR-SIG/1 by this side's handshake signer over the envelope minus sig
+ *         (type "wr.service-rpc", version 3), so the signature covers the ciphertext.
  *
- * INV-ENCRYPT: inner service-RPC JSON (type, payload) lives ONLY inside ciphertext.
- * Routing metadata on the wire is limited to handshake_id + device ids + envelope marker.
+ * Receiver order (design 3.5): structure → handshake → sig_kid equals the pinned peer kid →
+ * signature → expiry and clock skew → claim message_id in the persistent replay table
+ * (service_rpc_replay, in the handshake ledger) → decapsulate and decrypt → inner type
+ * must match the purpose.
+ *
+ * Both directions use only the v4 pinned keys: peer_kem_keys / peer_sig_kid / peer_sig_keys
+ * for the peer, handshake_key_store seeds for this side. There is no other key source and no
+ * fallback; every failure is a typed E_SEALED_RPC_* result.
  */
 
-import { randomBytes, createCipheriv, createDecipheriv, hkdfSync } from 'crypto'
-import { x25519 } from '@noble/curves/ed25519'
+import { createCipheriv, randomBytes } from 'node:crypto'
+import {
+  SIG_SUITE,
+  b64uDecode,
+  b64uEncode,
+  canonicalJsonBytes,
+  decodeKemPublicKeys,
+  decodeSignerPublicKeys,
+  hybridVerifyBody,
+  kemEncapsulate,
+  type HybridSignatureJson,
+  type KemBlockJson,
+} from '@repo/wr-crypto'
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '@repo/ingestion-core'
+import { getHandshakeRecord } from '../handshake/db'
 import type { HandshakeRecord } from '../handshake/types'
+import { getHandshakePins } from '../handshake/peerKeyPins'
+import {
+  getHandshakeHybridPublicKeys,
+  openItemForHandshake,
+  signBodyForHandshake,
+} from '../handshake/hybridKeyStore'
 
-/** Non-secret marker for relay allowlist / dispatch (A2). Inner RPC type stays in ciphertext. */
-export const SEALED_SERVICE_RPC_ENVELOPE_TYPE = SEALED_SERVICE_RPC_CAPSULE_TYPE
 export { SEALED_SERVICE_RPC_CAPSULE_TYPE }
-export const SEALED_SERVICE_RPC_SCHEMA_VERSION = 1 as const
-/**
- * Roadmap 0.26 — sender-authenticated envelope for the relay service-RPC paths.
- * The key additionally mixes the SENDER's static device X25519 key (static-static DH,
- * as in NaCl `box`), so only the holder of the device key pinned on the handshake can
- * produce an envelope the receiver opens. `expires_at` and `message_id` are bound in
- * the AAD; the receiver refuses expired, too-far-future and replayed envelopes.
- * v1 stays for the in-capsule `context_blocks_sealed` (canonical capsule form).
- */
-export const SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH = 2 as const
+export const SEALED_SERVICE_RPC_ENVELOPE_TYPE = SEALED_SERVICE_RPC_CAPSULE_TYPE
+export const SEALED_SERVICE_RPC_SCHEMA_VERSION = 3 as const
+export const SERVICE_RPC_SIG_TYPE = 'wr.service-rpc'
+export const SERVICE_RPC_KEM_LABEL = 'service-rpc'
 
-/** Domain-separate from quarantine-blob-v1 (quarantine-encrypt/index.ts:42). */
-const HKDF_INFO = 'wrdesk-service-rpc-v1'
-const HKDF_INFO_AUTH = 'wrdesk-service-rpc-v2-auth'
-const SALT_BYTES = 16
-const NONCE_BYTES = 12
-const KEY_BYTES = 32
-
-/** Default lifetime of an authenticated envelope (relay store-and-forward window). */
+/** Default lifetime of an envelope; flows may pass a shorter or longer ttlMs up to the maximum. */
 export const SEALED_RPC_DEFAULT_TTL_MS = 10 * 60 * 1000
-/** Receivers refuse an `expires_at` further away than this (bounds the replay cache). */
+/** Upper bound for ttlMs (mail delivery waits in the relay queue while the host is offline). */
 export const SEALED_RPC_MAX_TTL_MS = 24 * 60 * 60 * 1000
-/** Clock skew tolerated on `expires_at`. */
-const SEALED_RPC_CLOCK_SKEW_MS = 2 * 60 * 1000
+/** Accepted clock difference between the two devices. */
+export const SEALED_RPC_CLOCK_SKEW_MS = 2 * 60 * 1000
 
-export interface SealedServiceRpcEnvelope {
-  readonly envelope_type: typeof SEALED_SERVICE_RPC_ENVELOPE_TYPE
-  readonly schema_version: typeof SEALED_SERVICE_RPC_SCHEMA_VERSION | typeof SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH
-  readonly handshake_id: string
-  readonly sender_device_id: string
-  readonly receiver_device_id: string
-  readonly sender_ephemeral_x25519_pub_b64: string
-  readonly salt_b64: string
-  readonly nonce_b64: string
-  /** AES-256-GCM ciphertext with auth tag appended (matches quarantine convention). */
-  readonly ciphertext_b64: string
-  /** v2 only: epoch ms after which the receiver refuses the envelope. */
-  readonly expires_at?: number
-  /** v2 only: unique id; a receiver opens each id at most once. */
-  readonly message_id?: string
+const MESSAGE_ID_BYTES = 16
+const MAX_ID_CHARS = 128
+
+/** The flows that use this envelope. The receiver routes on it and checks the inner type against it. */
+export const SERVICE_RPC_PURPOSES = [
+  'host_ai_request',
+  'host_ai_response',
+  'host_ai_signal',
+  'ingestion_poll_request',
+  'ingestion_poll_result',
+  'mail_delivery',
+  'mail_delivery_ack',
+] as const
+export type ServiceRpcPurpose = (typeof SERVICE_RPC_PURPOSES)[number]
+
+/** Inner plaintext `type` values allowed for each purpose (seal and open both enforce this). */
+export const SERVICE_RPC_PURPOSE_INNER_TYPES: Readonly<Record<ServiceRpcPurpose, ReadonlySet<string>>> = {
+  host_ai_request: new Set(['host_ai_inference_request_v1']),
+  host_ai_response: new Set(['host_ai_inference_result_v1', 'host_ai_inference_error_v1']),
+  host_ai_signal: new Set(['host_ai_p2p_signal_v1']),
+  ingestion_poll_request: new Set(['ingestion_poll_request']),
+  ingestion_poll_result: new Set(['ingestion_poll_result', 'ingestion_poll_error']),
+  mail_delivery: new Set(['sandbox_email_delivery']),
+  mail_delivery_ack: new Set(['sandbox_email_delivery_ack']),
 }
+
+export function isServiceRpcPurpose(v: unknown): v is ServiceRpcPurpose {
+  return typeof v === 'string' && (SERVICE_RPC_PURPOSES as readonly string[]).includes(v)
+}
+
+export interface SealedServiceRpcHeader {
+  capsule_type: typeof SEALED_SERVICE_RPC_CAPSULE_TYPE
+  envelope_type: typeof SEALED_SERVICE_RPC_CAPSULE_TYPE
+  schema_version: typeof SEALED_SERVICE_RPC_SCHEMA_VERSION
+  handshake_id: string
+  sender_device_id: string
+  receiver_device_id: string
+  message_id: string
+  expires_at: number
+  purpose: ServiceRpcPurpose
+  kem: KemBlockJson
+  nonce: string
+  sig_suite: string
+  sig_kid: string
+}
+
+/** The wire object: also the relay capsule body, unchanged. */
+export interface SealedServiceRpcEnvelope extends SealedServiceRpcHeader {
+  ct: string
+  sig: HybridSignatureJson
+}
+
+const ENVELOPE_KEYS = [
+  'capsule_type',
+  'ct',
+  'envelope_type',
+  'expires_at',
+  'handshake_id',
+  'kem',
+  'message_id',
+  'nonce',
+  'purpose',
+  'receiver_device_id',
+  'schema_version',
+  'sender_device_id',
+  'sig',
+  'sig_kid',
+  'sig_suite',
+].join(',')
+
+/** Typed failure codes. Every failure on this path is one of these. */
+export const SealedRpcErrorCode = {
+  MALFORMED: 'E_SEALED_RPC_MALFORMED',
+  WRONG_RECEIVER: 'E_SEALED_RPC_WRONG_RECEIVER',
+  NO_HANDSHAKE: 'E_SEALED_RPC_NO_HANDSHAKE',
+  NO_PEER_KEYS: 'E_SEALED_RPC_NO_PEER_KEYS',
+  NO_LOCAL_KEYS: 'E_SEALED_RPC_NO_LOCAL_KEYS',
+  SIGNER_MISMATCH: 'E_SEALED_RPC_SIGNER_MISMATCH',
+  BAD_SIGNATURE: 'E_SEALED_RPC_BAD_SIGNATURE',
+  EXPIRED: 'E_SEALED_RPC_EXPIRED',
+  NOT_YET_VALID: 'E_SEALED_RPC_NOT_YET_VALID',
+  REPLAY: 'E_SEALED_RPC_REPLAY',
+  REPLAY_STORE: 'E_SEALED_RPC_REPLAY_STORE_UNAVAILABLE',
+  DECRYPT_FAILED: 'E_SEALED_RPC_DECRYPT_FAILED',
+  PURPOSE_MISMATCH: 'E_SEALED_RPC_PURPOSE_MISMATCH',
+  INVALID_INPUT: 'E_SEALED_RPC_INVALID_INPUT',
+  SEAL_FAILED: 'E_SEALED_RPC_SEAL_FAILED',
+} as const
+export type SealedRpcErrorCodeValue = (typeof SealedRpcErrorCode)[keyof typeof SealedRpcErrorCode]
+
+export type SealedRpcFailure = { readonly ok: false; readonly code: SealedRpcErrorCodeValue; readonly message: string }
 
 export interface SealServiceRpcInput {
   readonly handshake_id: string
   readonly sender_device_id: string
   readonly receiver_device_id: string
-  readonly plaintextJson: string | Record<string, unknown>
+  readonly purpose: ServiceRpcPurpose
+  readonly plaintextJson: string | Record<string, unknown> | object
+  /** Envelope lifetime; default SEALED_RPC_DEFAULT_TTL_MS, at most SEALED_RPC_MAX_TTL_MS. */
+  readonly ttlMs?: number
 }
 
-export type SealServiceRpcResult =
-  | { readonly ok: true; readonly envelope: SealedServiceRpcEnvelope }
-  | { readonly ok: false; readonly code: string; readonly message: string }
+export type SealServiceRpcResult = { readonly ok: true; readonly envelope: SealedServiceRpcEnvelope } | SealedRpcFailure
+
+export type OpenServiceRpcFailure = SealedRpcFailure & {
+  readonly envelope?: SealedServiceRpcEnvelope
+  readonly record?: HandshakeRecord
+}
 
 export type OpenServiceRpcResult =
-  | { readonly ok: true; readonly plaintextJson: string }
-  | { readonly ok: false; readonly code: string; readonly message: string }
+  | {
+      readonly ok: true
+      readonly envelope: SealedServiceRpcEnvelope
+      readonly record: HandshakeRecord
+      readonly plaintextJson: string
+      readonly inner: Record<string, unknown>
+      readonly innerType: string
+    }
+  | OpenServiceRpcFailure
 
-function normalizePlaintextJson(input: string | Record<string, unknown>): string {
-  if (typeof input === 'string') return input
-  return JSON.stringify(input)
+/** A capsule that passed every receiver check (what the dispatcher hands to a flow handler). */
+export type OpenedServiceRpc = Extract<OpenServiceRpcResult, { ok: true }>
+
+/**
+ * What a flow handler reports back to the dispatcher. `ok: false` means the flow refused the
+ * message after opening it; the dispatcher reports `code` to the sender (never a silent drop).
+ */
+export type ServiceRpcHandlerOutcome = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }
+
+function fail(code: SealedRpcErrorCodeValue, message: string): SealedRpcFailure {
+  return { ok: false, code, message }
 }
 
-function trimNonEmpty(v: string | null | undefined): string {
-  return typeof v === 'string' ? v.trim() : ''
+function boundedId(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_CHARS && v.trim() === v && !v.includes('|')
 }
 
-function decodeX25519PubB64(pubB64: string): Buffer | null {
-  try {
-    const b = Buffer.from(pubB64, 'base64')
-    return b.length === 32 ? b : null
-  } catch {
-    return null
-  }
-}
-
-function decodeX25519PrivB64(privB64: string): Buffer | null {
-  try {
-    const b = Buffer.from(privB64, 'base64')
-    return b.length === 32 ? b : null
-  } catch {
-    return null
-  }
-}
-
-/** Canonical AAD binding — must match on seal and open (replay resistance). */
-export function buildSealedServiceRpcAad(input: {
+export function serviceRpcKemContext(h: {
   handshake_id: string
   sender_device_id: string
   receiver_device_id: string
-}): Buffer {
-  const hid = input.handshake_id.trim()
-  const sender = input.sender_device_id.trim()
-  const receiver = input.receiver_device_id.trim()
-  return Buffer.from(`${hid}|${sender}|${receiver}`, 'utf8')
-}
-
-/** v2 AAD: routing plus expiry and message id, so neither can be changed in transit. */
-function buildAuthenticatedAad(input: {
-  handshake_id: string
-  sender_device_id: string
-  receiver_device_id: string
-  expires_at: number
   message_id: string
-}): Buffer {
-  return Buffer.concat([
-    Buffer.from('v2|', 'utf8'),
-    buildSealedServiceRpcAad(input),
-    Buffer.from(`|${input.expires_at}|${input.message_id}`, 'utf8'),
-  ])
+  expires_at: number
+  purpose: string
+}): string {
+  return `service-rpc/3|${h.handshake_id}|${h.sender_device_id}|${h.receiver_device_id}|${h.message_id}|${h.expires_at}|${h.purpose}`
 }
 
-/** v2 key: HKDF over DH(ephemeral, recipient) || DH(sender static, recipient). */
-function deriveAuthenticatedKey(ss1: Uint8Array, ss2: Uint8Array, salt: Buffer): Buffer {
-  const ikm = Buffer.concat([Buffer.from(ss1), Buffer.from(ss2)])
-  const key = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from(HKDF_INFO_AUTH, 'utf-8'), KEY_BYTES))
-  ikm.fill(0)
-  return key
+function headerOf(e: SealedServiceRpcEnvelope): SealedServiceRpcHeader {
+  const { ct: _ct, sig: _sig, ...header } = e
+  return header
 }
 
-// ── Replay guard (v2) ─────────────────────────────────────────────────────────
-// message_id → expires_at. Entries live until their envelope expires; the TTL cap
-// (SEALED_RPC_MAX_TTL_MS) bounds the cache. In-memory: after a restart, an envelope
-// can be opened once more only within its own short lifetime.
-const seenMessageIds = new Map<string, number>()
-
-function pruneSeen(nowMs: number): void {
-  for (const [id, exp] of seenMessageIds) {
-    if (exp + SEALED_RPC_CLOCK_SKEW_MS < nowMs) seenMessageIds.delete(id)
-  }
-}
-
-/** Test-only. */
-export function __resetSealedRpcReplayGuardForTests(): void {
-  seenMessageIds.clear()
-}
-
-/** Key lookups never succeed with an envelope — they fail or yield the key. */
-type KeyLookupFailure = { readonly ok: false; readonly code: string; readonly message: string }
-
-export function resolvePeerX25519PubForSeal(record: HandshakeRecord): KeyLookupFailure | { pubB64: string } {
-  const pubB64 = trimNonEmpty(record.peer_x25519_public_key_b64)
-  if (!pubB64) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_MISSING_PEER_X25519',
-      message: 'peer_x25519_public_key_b64 missing on handshake record — cannot seal (no plaintext fallback)',
-    }
-  }
-  const pub = decodeX25519PubB64(pubB64)
-  if (!pub) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_PEER_X25519',
-      message: 'peer_x25519_public_key_b64 must decode to 32 bytes',
-    }
-  }
-  return { pubB64 }
-}
-
-export function resolveLocalX25519PrivForOpen(
-  record: HandshakeRecord,
-  fallbackPrivB64?: string | null,
-): KeyLookupFailure | { privB64: string } {
-  // Legacy handshakes carry the X25519 private key on the record. Post device-key
-  // migration the private key lives ONLY in the orchestrator-DB device key store, so
-  // the caller resolves it there and passes it as `fallbackPrivB64`. Fail-closed either way.
-  const privB64 = trimNonEmpty(record.local_x25519_private_key_b64) || trimNonEmpty(fallbackPrivB64)
-  if (!privB64) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_MISSING_LOCAL_X25519',
-      message:
-        'local X25519 private key unavailable (handshake record + orchestrator device key store) — cannot open (no plaintext fallback)',
-    }
-  }
-  const priv = decodeX25519PrivB64(privB64)
-  if (!priv) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_LOCAL_X25519',
-      message: 'local_x25519_private_key_b64 must decode to 32 bytes',
-    }
-  }
-  return { privB64 }
-}
-
-function validateSealInput(record: HandshakeRecord, input: SealServiceRpcInput): SealServiceRpcResult | null {
-  const hid = trimNonEmpty(input.handshake_id)
-  const sender = trimNonEmpty(input.sender_device_id)
-  const receiver = trimNonEmpty(input.receiver_device_id)
-  if (!hid || !sender || !receiver) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_ROUTING',
-      message: 'handshake_id, sender_device_id, and receiver_device_id are required',
-    }
-  }
-  const recordHid = trimNonEmpty(record.handshake_id)
-  if (recordHid && recordHid !== hid) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_HANDSHAKE_MISMATCH',
-      message: 'input handshake_id does not match handshake record',
-    }
-  }
-  return null
-}
-
-function validateEnvelopeShape(envelope: SealedServiceRpcEnvelope): OpenServiceRpcResult | null {
-  if (envelope.envelope_type !== SEALED_SERVICE_RPC_ENVELOPE_TYPE) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_ENVELOPE',
-      message: `unsupported envelope_type ${String(envelope.envelope_type)}`,
-    }
-  }
-  if (
-    envelope.schema_version !== SEALED_SERVICE_RPC_SCHEMA_VERSION &&
-    envelope.schema_version !== SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH
-  ) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_ENVELOPE',
-      message: `unsupported schema_version ${String(envelope.schema_version)}`,
-    }
-  }
-  if (
-    envelope.schema_version === SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH &&
-    (typeof envelope.expires_at !== 'number' ||
-      !Number.isFinite(envelope.expires_at) ||
-      !trimNonEmpty(envelope.message_id))
-  ) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_ENVELOPE',
-      message: 'authenticated envelope requires expires_at and message_id',
-    }
-  }
-  if (
-    !trimNonEmpty(envelope.handshake_id) ||
-    !trimNonEmpty(envelope.sender_device_id) ||
-    !trimNonEmpty(envelope.receiver_device_id) ||
-    !trimNonEmpty(envelope.sender_ephemeral_x25519_pub_b64) ||
-    !trimNonEmpty(envelope.salt_b64) ||
-    !trimNonEmpty(envelope.nonce_b64) ||
-    !trimNonEmpty(envelope.ciphertext_b64)
-  ) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_ENVELOPE',
-      message: 'sealed envelope missing required fields',
-    }
-  }
-  return null
-}
-
-/**
- * Seal a service-RPC JSON payload for the peer using `peer_x25519_public_key_b64`.
- * Mirrors `encryptForQuarantine` (quarantine-encrypt/index.ts:69-123).
- */
-export function sealServiceRpcPayload(
-  record: HandshakeRecord,
-  input: SealServiceRpcInput,
-): SealServiceRpcResult {
-  const routingErr = validateSealInput(record, input)
-  if (routingErr) return routingErr
-
-  const peer = resolvePeerX25519PubForSeal(record)
-  if ('ok' in peer) return peer
-
-  const recipientPubBytes = decodeX25519PubB64(peer.pubB64)
-  if (!recipientPubBytes) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_PEER_X25519',
-      message: 'peer_x25519_public_key_b64 must decode to 32 bytes',
-    }
-  }
-
-  const plaintext = Buffer.from(normalizePlaintextJson(input.plaintextJson), 'utf8')
-  const aad = buildSealedServiceRpcAad(input)
-
+function innerTypeOf(plaintextJson: string): { inner: Record<string, unknown>; type: string } | null {
+  let o: unknown
   try {
-    const ephemeralPriv = x25519.utils.randomPrivateKey()
-    const ephemeralPub = x25519.getPublicKey(ephemeralPriv)
-    const sharedSecret = x25519.getSharedSecret(ephemeralPriv, new Uint8Array(recipientPubBytes))
-
-    const salt = randomBytes(SALT_BYTES)
-    const derivedKey = Buffer.from(
-      hkdfSync('sha256', Buffer.from(sharedSecret), salt, Buffer.from(HKDF_INFO, 'utf-8'), KEY_BYTES),
-    )
-
-    const nonce = randomBytes(NONCE_BYTES)
-    const cipher = createCipheriv('aes-256-gcm', derivedKey, nonce)
-    cipher.setAAD(aad)
-    const ct = Buffer.concat([cipher.update(plaintext), cipher.final()])
-    const tag = cipher.getAuthTag()
-
-    derivedKey.fill(0)
-    ;(sharedSecret as Uint8Array).fill(0)
-    ephemeralPriv.fill(0)
-
-    return {
-      ok: true,
-      envelope: {
-        envelope_type: SEALED_SERVICE_RPC_ENVELOPE_TYPE,
-        schema_version: SEALED_SERVICE_RPC_SCHEMA_VERSION,
-        handshake_id: input.handshake_id.trim(),
-        sender_device_id: input.sender_device_id.trim(),
-        receiver_device_id: input.receiver_device_id.trim(),
-        sender_ephemeral_x25519_pub_b64: Buffer.from(ephemeralPub).toString('base64'),
-        salt_b64: salt.toString('base64'),
-        nonce_b64: nonce.toString('base64'),
-        ciphertext_b64: Buffer.concat([ct, tag]).toString('base64'),
-      },
-    }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { ok: false, code: 'E_SEALED_RPC_SEAL_FAILED', message: msg }
-  }
-}
-
-/**
- * Seal a sender-authenticated (v2) envelope. `senderStaticPrivB64` is THIS device's
- * static X25519 private key — the one whose public half the peer has pinned on the
- * handshake as `peer_x25519_public_key_b64`.
- */
-export function sealServiceRpcPayloadAuthenticated(
-  record: HandshakeRecord,
-  input: SealServiceRpcInput,
-  senderStaticPrivB64: string | null | undefined,
-  opts: { ttlMs?: number; nowMs?: number; messageId?: string } = {},
-): SealServiceRpcResult {
-  const routingErr = validateSealInput(record, input)
-  if (routingErr) return routingErr
-
-  const peer = resolvePeerX25519PubForSeal(record)
-  if ('ok' in peer) return peer
-  const recipientPubBytes = decodeX25519PubB64(peer.pubB64)
-  if (!recipientPubBytes) {
-    return { ok: false, code: 'E_SEALED_RPC_INVALID_PEER_X25519', message: 'peer_x25519_public_key_b64 must decode to 32 bytes' }
-  }
-  const senderPriv = decodeX25519PrivB64(trimNonEmpty(senderStaticPrivB64))
-  if (!senderPriv) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_MISSING_LOCAL_X25519',
-      message: 'local static X25519 private key unavailable — cannot seal an authenticated envelope (no unauthenticated fallback)',
-    }
-  }
-
-  const ttlMs = Math.min(Math.max(1, opts.ttlMs ?? SEALED_RPC_DEFAULT_TTL_MS), SEALED_RPC_MAX_TTL_MS)
-  const expiresAt = (opts.nowMs ?? Date.now()) + ttlMs
-  const messageId = trimNonEmpty(opts.messageId) || randomBytes(16).toString('hex')
-  const routing = {
-    handshake_id: input.handshake_id.trim(),
-    sender_device_id: input.sender_device_id.trim(),
-    receiver_device_id: input.receiver_device_id.trim(),
-  }
-  const plaintext = Buffer.from(normalizePlaintextJson(input.plaintextJson), 'utf8')
-  const aad = buildAuthenticatedAad({ ...routing, expires_at: expiresAt, message_id: messageId })
-
-  try {
-    const ephemeralPriv = x25519.utils.randomPrivateKey()
-    const ephemeralPub = x25519.getPublicKey(ephemeralPriv)
-    const ss1 = x25519.getSharedSecret(ephemeralPriv, new Uint8Array(recipientPubBytes))
-    const ss2 = x25519.getSharedSecret(new Uint8Array(senderPriv), new Uint8Array(recipientPubBytes))
-    const salt = randomBytes(SALT_BYTES)
-    const derivedKey = deriveAuthenticatedKey(ss1, ss2, salt)
-
-    const nonce = randomBytes(NONCE_BYTES)
-    const cipher = createCipheriv('aes-256-gcm', derivedKey, nonce)
-    cipher.setAAD(aad)
-    const ct = Buffer.concat([cipher.update(plaintext), cipher.final()])
-    const tag = cipher.getAuthTag()
-
-    derivedKey.fill(0)
-    ss1.fill(0)
-    ss2.fill(0)
-    ephemeralPriv.fill(0)
-    senderPriv.fill(0)
-
-    return {
-      ok: true,
-      envelope: {
-        envelope_type: SEALED_SERVICE_RPC_ENVELOPE_TYPE,
-        schema_version: SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH,
-        ...routing,
-        sender_ephemeral_x25519_pub_b64: Buffer.from(ephemeralPub).toString('base64'),
-        salt_b64: salt.toString('base64'),
-        nonce_b64: nonce.toString('base64'),
-        ciphertext_b64: Buffer.concat([ct, tag]).toString('base64'),
-        expires_at: expiresAt,
-        message_id: messageId,
-      },
-    }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { ok: false, code: 'E_SEALED_RPC_SEAL_FAILED', message: msg }
-  }
-}
-
-/** Resolve this device's static X25519 private key the same way the open path does. */
-async function resolveLocalStaticPrivB64(record: HandshakeRecord): Promise<string> {
-  const onRecord = trimNonEmpty(record.local_x25519_private_key_b64)
-  if (onRecord) return onRecord
-  try {
-    const { getDeviceX25519KeyPair } = await import('../device-keys/deviceKeyStore')
-    const deviceKp = await getDeviceX25519KeyPair()
-    return trimNonEmpty(deviceKp.privateKey)
+    o = JSON.parse(plaintextJson)
   } catch {
-    return ''
+    return null
+  }
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null
+  const t = (o as Record<string, unknown>).type
+  return typeof t === 'string' && t.trim() ? { inner: o as Record<string, unknown>, type: t.trim() } : null
+}
+
+// ── Persistent replay table (handshake ledger) ───────────────────────────────
+
+const replaySchemaReady = new WeakSet<object>()
+
+export function ensureServiceRpcReplaySchema(db: any): void {
+  if (db && typeof db === 'object' && replaySchemaReady.has(db)) return
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS service_rpc_replay (
+       handshake_id TEXT NOT NULL,
+       message_id TEXT NOT NULL,
+       expires_at INTEGER NOT NULL,
+       claimed_at INTEGER NOT NULL,
+       PRIMARY KEY (handshake_id, message_id)
+     );
+     CREATE INDEX IF NOT EXISTS idx_service_rpc_replay_expires ON service_rpc_replay(expires_at);`,
+  )
+  if (db && typeof db === 'object') replaySchemaReady.add(db)
+}
+
+/**
+ * Claim `message_id` once. Rows whose envelope can no longer be accepted (expires_at plus clock
+ * skew in the past) are pruned on the way. Returns false when the id was already claimed.
+ */
+export function claimServiceRpcMessageId(db: any, handshakeId: string, messageId: string, expiresAt: number, now: number): boolean {
+  ensureServiceRpcReplaySchema(db)
+  db.prepare('DELETE FROM service_rpc_replay WHERE expires_at < ?').run(now - SEALED_RPC_CLOCK_SKEW_MS)
+  const r = db
+    .prepare('INSERT OR IGNORE INTO service_rpc_replay (handshake_id, message_id, expires_at, claimed_at) VALUES (?, ?, ?, ?)')
+    .run(handshakeId, messageId, expiresAt, now)
+  return Number(r?.changes ?? 0) === 1
+}
+
+// ── Structure ────────────────────────────────────────────────────────────────
+
+/** True when the capsule declares itself a sealed service RPC (routing only; no validation). */
+export function isSealedServiceRpcCapsule(capsule: unknown): boolean {
+  return (
+    !!capsule &&
+    typeof capsule === 'object' &&
+    (capsule as Record<string, unknown>).capsule_type === SEALED_SERVICE_RPC_CAPSULE_TYPE
+  )
+}
+
+/**
+ * Structural check of a received capsule: exact member set, types, lengths. No key or ledger
+ * access. Returns the typed envelope or a MALFORMED failure.
+ */
+export function parseSealedServiceRpcEnvelope(
+  raw: unknown,
+): { ok: true; envelope: SealedServiceRpcEnvelope } | SealedRpcFailure {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fail(SealedRpcErrorCode.MALFORMED, 'envelope must be an object')
+  const o = raw as Record<string, unknown>
+  if (Object.keys(o).sort().join(',') !== ENVELOPE_KEYS) {
+    return fail(SealedRpcErrorCode.MALFORMED, 'envelope members do not match sealed service RPC v3')
+  }
+  if (o.capsule_type !== SEALED_SERVICE_RPC_CAPSULE_TYPE || o.envelope_type !== SEALED_SERVICE_RPC_CAPSULE_TYPE) {
+    return fail(SealedRpcErrorCode.MALFORMED, 'capsule_type and envelope_type must be sealed_service_rpc')
+  }
+  if (o.schema_version !== SEALED_SERVICE_RPC_SCHEMA_VERSION) {
+    return fail(SealedRpcErrorCode.MALFORMED, `unsupported schema_version ${String(o.schema_version)}`)
+  }
+  if (!boundedId(o.handshake_id) || !boundedId(o.sender_device_id) || !boundedId(o.receiver_device_id)) {
+    return fail(SealedRpcErrorCode.MALFORMED, 'handshake_id, sender_device_id and receiver_device_id must be bounded ids')
+  }
+  if (o.sender_device_id === o.receiver_device_id) {
+    return fail(SealedRpcErrorCode.MALFORMED, 'sender and receiver device ids must differ')
+  }
+  try {
+    b64uDecode(o.message_id, MESSAGE_ID_BYTES)
+    b64uDecode(o.nonce, 12)
+    b64uDecode(o.ct)
+  } catch {
+    return fail(SealedRpcErrorCode.MALFORMED, 'message_id, nonce or ct is not valid base64url')
+  }
+  if (typeof o.expires_at !== 'number' || !Number.isSafeInteger(o.expires_at) || o.expires_at <= 0) {
+    return fail(SealedRpcErrorCode.MALFORMED, 'expires_at must be a positive safe integer (epoch ms)')
+  }
+  if (!isServiceRpcPurpose(o.purpose)) return fail(SealedRpcErrorCode.MALFORMED, 'unknown purpose')
+  const kem = o.kem as Record<string, unknown> | null
+  if (!kem || typeof kem !== 'object' || Array.isArray(kem) || Object.keys(kem).sort().join(',') !== 'ct,epk,rkid,suite') {
+    return fail(SealedRpcErrorCode.MALFORMED, 'kem must be a WR-KEM/1 block')
+  }
+  if (typeof kem.suite !== 'string' || typeof kem.rkid !== 'string' || typeof kem.epk !== 'string' || typeof kem.ct !== 'string') {
+    return fail(SealedRpcErrorCode.MALFORMED, 'kem members must be strings')
+  }
+  if (o.sig_suite !== SIG_SUITE || typeof o.sig_kid !== 'string' || !o.sig_kid || o.sig_kid.length > MAX_ID_CHARS) {
+    return fail(SealedRpcErrorCode.MALFORMED, 'sig_suite / sig_kid invalid')
+  }
+  const sig = o.sig as Record<string, unknown> | null
+  if (!sig || typeof sig !== 'object' || Array.isArray(sig)) return fail(SealedRpcErrorCode.MALFORMED, 'sig must be an object')
+  return { ok: true, envelope: o as unknown as SealedServiceRpcEnvelope }
+}
+
+// ── Seal ─────────────────────────────────────────────────────────────────────
+
+/**
+ * Seal `plaintextJson` for the peer of `handshake_id`: WR-KEM/1 to the pinned peer KEM set,
+ * AES-256-GCM over the canonical header, WR-SIG/1 with this side's handshake signer.
+ */
+export function sealServiceRpc(db: any, input: SealServiceRpcInput, now: number = Date.now()): SealServiceRpcResult {
+  if (!db) return fail(SealedRpcErrorCode.NO_HANDSHAKE, 'handshake ledger is not open')
+  const hid = typeof input.handshake_id === 'string' ? input.handshake_id.trim() : ''
+  const sender = typeof input.sender_device_id === 'string' ? input.sender_device_id.trim() : ''
+  const receiver = typeof input.receiver_device_id === 'string' ? input.receiver_device_id.trim() : ''
+  if (!boundedId(hid) || !boundedId(sender) || !boundedId(receiver) || sender === receiver) {
+    return fail(SealedRpcErrorCode.INVALID_INPUT, 'handshake id and two distinct device ids are required')
+  }
+  if (!isServiceRpcPurpose(input.purpose)) return fail(SealedRpcErrorCode.INVALID_INPUT, 'unknown purpose')
+  const ttl = input.ttlMs ?? SEALED_RPC_DEFAULT_TTL_MS
+  if (!Number.isFinite(ttl) || ttl <= 0 || ttl > SEALED_RPC_MAX_TTL_MS) {
+    return fail(SealedRpcErrorCode.INVALID_INPUT, `ttlMs must be in (0, ${SEALED_RPC_MAX_TTL_MS}]`)
+  }
+
+  const plaintextJson = typeof input.plaintextJson === 'string' ? input.plaintextJson : JSON.stringify(input.plaintextJson)
+  const inner = innerTypeOf(plaintextJson)
+  if (!inner || !SERVICE_RPC_PURPOSE_INNER_TYPES[input.purpose].has(inner.type)) {
+    return fail(SealedRpcErrorCode.PURPOSE_MISMATCH, `inner type does not match purpose ${input.purpose}`)
+  }
+
+  let pins: ReturnType<typeof getHandshakePins>
+  try {
+    pins = getHandshakePins(db, hid)
+  } catch (e: any) {
+    return fail(SealedRpcErrorCode.NO_HANDSHAKE, `handshake ledger unavailable: ${e?.message ?? e}`)
+  }
+  if (!pins) return fail(SealedRpcErrorCode.NO_HANDSHAKE, 'handshake not found')
+  if (!pins.peer_kem_keys) return fail(SealedRpcErrorCode.NO_PEER_KEYS, 'no pinned peer KEM keys on this handshake')
+
+  let localSigKid: string
+  try {
+    const local = getHandshakeHybridPublicKeys(db, hid)
+    if (!local) return fail(SealedRpcErrorCode.NO_LOCAL_KEYS, 'no local signing keys for this handshake')
+    localSigKid = local.sig_kid
+  } catch (e: any) {
+    return fail(SealedRpcErrorCode.NO_LOCAL_KEYS, `local keys unavailable: ${e?.message ?? e}`)
+  }
+
+  try {
+    const routing = {
+      handshake_id: hid,
+      sender_device_id: sender,
+      receiver_device_id: receiver,
+      message_id: b64uEncode(new Uint8Array(randomBytes(MESSAGE_ID_BYTES))),
+      expires_at: Math.floor(now + ttl),
+      purpose: input.purpose,
+    }
+    const { block, schedule } = kemEncapsulate(decodeKemPublicKeys(pins.peer_kem_keys), serviceRpcKemContext(routing))
+    const nonce = randomBytes(12)
+    const header: SealedServiceRpcHeader = {
+      capsule_type: SEALED_SERVICE_RPC_CAPSULE_TYPE,
+      envelope_type: SEALED_SERVICE_RPC_CAPSULE_TYPE,
+      schema_version: SEALED_SERVICE_RPC_SCHEMA_VERSION,
+      ...routing,
+      kem: block,
+      nonce: b64uEncode(new Uint8Array(nonce)),
+      sig_suite: SIG_SUITE,
+      sig_kid: localSigKid,
+    }
+    const cipher = createCipheriv('aes-256-gcm', schedule.key(SERVICE_RPC_KEM_LABEL), nonce, { authTagLength: 16 })
+    cipher.setAAD(canonicalJsonBytes(header as any))
+    const ct = Buffer.concat([cipher.update(Buffer.from(plaintextJson, 'utf8')), cipher.final(), cipher.getAuthTag()])
+    const body = { ...header, ct: b64uEncode(new Uint8Array(ct)) }
+    const sig = signBodyForHandshake(db, hid, SERVICE_RPC_SIG_TYPE, SEALED_SERVICE_RPC_SCHEMA_VERSION, body)
+    return { ok: true, envelope: { ...body, sig } }
+  } catch (e: any) {
+    if (e?.name === 'HybridKeyStoreError') return fail(SealedRpcErrorCode.NO_LOCAL_KEYS, String(e?.message ?? e))
+    return fail(SealedRpcErrorCode.SEAL_FAILED, String(e?.message ?? e))
   }
 }
 
-/** Seal a v2 envelope, resolving this device's static key (record, then device key store). */
-export async function sealServiceRpcPayloadAuthenticatedResolvingLocalKey(
-  record: HandshakeRecord,
-  input: SealServiceRpcInput,
-  opts: { ttlMs?: number } = {},
-): Promise<SealServiceRpcResult> {
-  return sealServiceRpcPayloadAuthenticated(record, input, await resolveLocalStaticPrivB64(record), opts)
-}
+// ── Open ─────────────────────────────────────────────────────────────────────
 
 export interface OpenServiceRpcOptions {
-  /** Refuse v1 (unauthenticated) envelopes — set on every relay service-RPC receiver. */
-  readonly requireAuthenticated?: boolean
-  readonly nowMs?: number
+  /** This device's coordination id; the envelope must be addressed to it. */
+  readonly localDeviceId: string
+  readonly now?: number
 }
 
 /**
- * Replay guard for v2 envelopes. Opening is stateless (relay dispatch lets several
- * handlers open one envelope to decide by inner type); the handler that TAKES the
- * message claims its id once, after its inner-type check. A second claim of the same
- * id is a replay. Receivers that are idempotent themselves (they answer a relay
- * redelivery from their own cache and never repeat the effect) need not claim.
- * v1 envelopes carry no id and always claim successfully.
+ * Verify and open a received envelope in the design order. Never decrypts before the signature
+ * against the pinned peer signer and the replay claim have passed.
  */
-export function claimSealedServiceRpcMessage(
-  envelope: SealedServiceRpcEnvelope,
-  nowMs: number = Date.now(),
-): { readonly ok: true } | { readonly ok: false; readonly code: 'E_SEALED_RPC_REPLAY'; readonly message: string } {
-  if (envelope.schema_version !== SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH) return { ok: true }
-  const messageId = trimNonEmpty(envelope.message_id)
-  if (seenMessageIds.has(messageId)) {
-    return { ok: false, code: 'E_SEALED_RPC_REPLAY', message: 'sealed envelope message_id already handled' }
+export async function openServiceRpc(db: any, raw: unknown, opts: OpenServiceRpcOptions): Promise<OpenServiceRpcResult> {
+  // 1. structure
+  const parsed = parseSealedServiceRpcEnvelope(raw)
+  if (!parsed.ok) return parsed
+  const envelope = parsed.envelope
+  const local = typeof opts.localDeviceId === 'string' ? opts.localDeviceId.trim() : ''
+  if (!local || envelope.receiver_device_id !== local) {
+    return { ...fail(SealedRpcErrorCode.WRONG_RECEIVER, 'envelope is addressed to another device'), envelope }
   }
-  pruneSeen(nowMs)
-  seenMessageIds.set(messageId, envelope.expires_at as number)
-  return { ok: true }
-}
+  if (!db) return { ...fail(SealedRpcErrorCode.NO_HANDSHAKE, 'handshake ledger is not open'), envelope }
 
-/**
- * Open a sealed service-RPC envelope using the local device's X25519 private key.
- *
- * The private key is resolved from the handshake record (legacy) or, when absent there,
- * from `localX25519PrivB64Override` (the orchestrator-DB device key store — see
- * `openServiceRpcPayloadResolvingLocalKey`). Mirrors `decryptQuarantineBlob`
- * (quarantine-encrypt/index.ts:137-180). Pure/synchronous: the async key lookup happens
- * in the resolver wrapper so this stays unit-testable.
- */
-export function openServiceRpcPayload(
-  record: HandshakeRecord,
-  envelope: SealedServiceRpcEnvelope,
-  localX25519PrivB64Override?: string | null,
-  opts: OpenServiceRpcOptions = {},
-): OpenServiceRpcResult {
-  const shapeErr = validateEnvelopeShape(envelope)
-  if (shapeErr) return shapeErr
-
-  const recordHid = trimNonEmpty(record.handshake_id)
-  if (recordHid && recordHid !== envelope.handshake_id.trim()) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_HANDSHAKE_MISMATCH',
-      message: 'envelope handshake_id does not match handshake record',
-    }
-  }
-
-  if (envelope.schema_version === SEALED_SERVICE_RPC_SCHEMA_VERSION_AUTH) {
-    return openAuthenticated(record, envelope, localX25519PrivB64Override, opts.nowMs ?? Date.now())
-  }
-  if (opts.requireAuthenticated) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_UNAUTHENTICATED',
-      message: 'unauthenticated (v1) envelope refused on this path — sender must run a build with authenticated service RPC',
-    }
-  }
-
-  const local = resolveLocalX25519PrivForOpen(record, localX25519PrivB64Override)
-  if ('ok' in local) return local
-
-  const privBytes = decodeX25519PrivB64(local.privB64)
-  const senderPubBytes = decodeX25519PubB64(envelope.sender_ephemeral_x25519_pub_b64)
-  if (!privBytes || !senderPubBytes) {
-    return {
-      ok: false,
-      code: 'E_SEALED_RPC_INVALID_ENVELOPE',
-      message: 'invalid X25519 key material in envelope or record',
-    }
-  }
-
-  const aad = buildSealedServiceRpcAad({
-    handshake_id: envelope.handshake_id,
-    sender_device_id: envelope.sender_device_id,
-    receiver_device_id: envelope.receiver_device_id,
-  })
-
+  // 2. handshake
+  let record: HandshakeRecord | null
+  let pins: ReturnType<typeof getHandshakePins>
   try {
-    const sharedSecret = x25519.getSharedSecret(
-      new Uint8Array(privBytes),
-      new Uint8Array(senderPubBytes),
-    )
-
-    const salt = Buffer.from(envelope.salt_b64, 'base64')
-    const derivedKey = Buffer.from(
-      hkdfSync('sha256', Buffer.from(sharedSecret), salt, Buffer.from(HKDF_INFO, 'utf-8'), KEY_BYTES),
-    )
-
-    const nonce = Buffer.from(envelope.nonce_b64, 'base64')
-    const ciphertextWithTag = Buffer.from(envelope.ciphertext_b64, 'base64')
-    if (ciphertextWithTag.length < 16) {
-      return {
-        ok: false,
-        code: 'E_SEALED_RPC_DECRYPT_FAILED',
-        message: 'ciphertext too short',
-      }
-    }
-    const tag = ciphertextWithTag.subarray(ciphertextWithTag.length - 16)
-    const ciphertext = ciphertextWithTag.subarray(0, ciphertextWithTag.length - 16)
-
-    const decipher = createDecipheriv('aes-256-gcm', derivedKey, nonce)
-    decipher.setAAD(aad)
-    decipher.setAuthTag(tag)
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-
-    derivedKey.fill(0)
-    ;(sharedSecret as Uint8Array).fill(0)
-    privBytes.fill(0)
-
-    return { ok: true, plaintextJson: plaintext.toString('utf8') }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { ok: false, code: 'E_SEALED_RPC_DECRYPT_FAILED', message: msg }
+    record = getHandshakeRecord(db, envelope.handshake_id)
+    pins = record ? getHandshakePins(db, envelope.handshake_id) : null
+  } catch (e: any) {
+    return { ...fail(SealedRpcErrorCode.NO_HANDSHAKE, `handshake ledger unavailable: ${e?.message ?? e}`), envelope }
   }
-}
-
-function openAuthenticated(
-  record: HandshakeRecord,
-  envelope: SealedServiceRpcEnvelope,
-  localX25519PrivB64Override: string | null | undefined,
-  nowMs: number,
-): OpenServiceRpcResult {
-  const expiresAt = envelope.expires_at as number
-  const messageId = (envelope.message_id as string).trim()
-  if (expiresAt + SEALED_RPC_CLOCK_SKEW_MS < nowMs) {
-    return { ok: false, code: 'E_SEALED_RPC_EXPIRED', message: 'sealed envelope expired' }
-  }
-  if (expiresAt > nowMs + SEALED_RPC_MAX_TTL_MS + SEALED_RPC_CLOCK_SKEW_MS) {
-    return { ok: false, code: 'E_SEALED_RPC_EXPIRY_TOO_FAR', message: 'sealed envelope expires_at is too far in the future' }
+  if (!record || !pins) return { ...fail(SealedRpcErrorCode.NO_HANDSHAKE, 'handshake not found'), envelope }
+  if (!pins.peer_sig_kid || !pins.peer_sig_keys) {
+    return { ...fail(SealedRpcErrorCode.NO_PEER_KEYS, 'no pinned peer signer on this handshake'), envelope, record }
   }
 
-  const local = resolveLocalX25519PrivForOpen(record, localX25519PrivB64Override)
-  if ('ok' in local) return local
-  const peer = resolvePeerX25519PubForSeal(record)
-  if ('ok' in peer) {
-    return { ok: false, code: peer.code, message: `${peer.message} (needed to authenticate the sender)` }
+  // 3. signer
+  if (envelope.sig_kid !== pins.peer_sig_kid) {
+    return { ...fail(SealedRpcErrorCode.SIGNER_MISMATCH, 'sig_kid is not the pinned peer signer'), envelope, record }
   }
 
-  const privBytes = decodeX25519PrivB64(local.privB64)
-  const ephPubBytes = decodeX25519PubB64(envelope.sender_ephemeral_x25519_pub_b64)
-  const senderStaticPubBytes = decodeX25519PubB64(peer.pubB64)
-  if (!privBytes || !ephPubBytes || !senderStaticPubBytes) {
-    return { ok: false, code: 'E_SEALED_RPC_INVALID_ENVELOPE', message: 'invalid X25519 key material in envelope or record' }
-  }
-
-  const aad = buildAuthenticatedAad({
-    handshake_id: envelope.handshake_id,
-    sender_device_id: envelope.sender_device_id,
-    receiver_device_id: envelope.receiver_device_id,
-    expires_at: expiresAt,
-    message_id: messageId,
-  })
-
+  // 4. signature (covers header and ct)
   try {
-    const ss1 = x25519.getSharedSecret(new Uint8Array(privBytes), new Uint8Array(ephPubBytes))
-    const ss2 = x25519.getSharedSecret(new Uint8Array(privBytes), new Uint8Array(senderStaticPubBytes))
-    const derivedKey = deriveAuthenticatedKey(ss1, ss2, Buffer.from(envelope.salt_b64, 'base64'))
-    ss1.fill(0)
-    ss2.fill(0)
-    privBytes.fill(0)
-
-    const nonce = Buffer.from(envelope.nonce_b64, 'base64')
-    const ciphertextWithTag = Buffer.from(envelope.ciphertext_b64, 'base64')
-    if (ciphertextWithTag.length < 16) {
-      derivedKey.fill(0)
-      return { ok: false, code: 'E_SEALED_RPC_DECRYPT_FAILED', message: 'ciphertext too short' }
-    }
-    const tag = ciphertextWithTag.subarray(ciphertextWithTag.length - 16)
-    const ciphertext = ciphertextWithTag.subarray(0, ciphertextWithTag.length - 16)
-    const decipher = createDecipheriv('aes-256-gcm', derivedKey, nonce)
-    decipher.setAAD(aad)
-    decipher.setAuthTag(tag)
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-    derivedKey.fill(0)
-    return { ok: true, plaintextJson: plaintext.toString('utf8') }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    // A failed tag here means: wrong recipient key, tampering, or a sender that does not
-    // hold the device key pinned on this handshake.
-    return { ok: false, code: 'E_SEALED_RPC_DECRYPT_FAILED', message: msg }
+    const { sig, ...body } = envelope
+    hybridVerifyBody(
+      SERVICE_RPC_SIG_TYPE,
+      SEALED_SERVICE_RPC_SCHEMA_VERSION,
+      body,
+      sig,
+      decodeSignerPublicKeys(pins.peer_sig_keys),
+      pins.peer_sig_kid,
+    )
+  } catch {
+    return { ...fail(SealedRpcErrorCode.BAD_SIGNATURE, 'signature does not verify against the pinned peer signer'), envelope, record }
   }
-}
 
-/**
- * Open a sealed service-RPC envelope, resolving the local device's X25519 private key from
- * the SAME store the seal path / qBEAP decrypt use (INV-CRYPTO-REUSE):
- *   1. legacy handshakes keep the private key on the record (`local_x25519_private_key_b64`);
- *   2. post device-key migration it lives in the orchestrator-DB device key store
- *      (`getDeviceX25519KeyPair`, key_id `x25519_device_v1`), mirroring
- *      `decryptQBeapPackage.ts`. (Sealed RPC v3 replaces this in step 11.)
- *
- * Works in BOTH directions (sandbox opening the host's request; host opening the sandbox's
- * result) because each device opens with its own static device key. Fail-closed: if neither
- * source yields a 32-byte key, `openServiceRpcPayload` returns `E_SEALED_RPC_MISSING_LOCAL_X25519`
- * — never a plaintext fallback (INV-ENCRYPT).
- */
-export async function openServiceRpcPayloadResolvingLocalKey(
-  record: HandshakeRecord,
-  envelope: SealedServiceRpcEnvelope,
-  opts: OpenServiceRpcOptions = {},
-): Promise<OpenServiceRpcResult> {
-  // Empty → openServiceRpcPayload fails closed with MISSING_LOCAL_X25519 (no plaintext).
-  const localPrivB64 = await resolveLocalStaticPrivB64(record)
-  return openServiceRpcPayload(record, envelope, localPrivB64 || undefined, opts)
+  // 5. expiry and clock skew
+  const now = opts.now ?? Date.now()
+  if (now > envelope.expires_at + SEALED_RPC_CLOCK_SKEW_MS) {
+    return { ...fail(SealedRpcErrorCode.EXPIRED, 'envelope expired'), envelope, record }
+  }
+  if (envelope.expires_at > now + SEALED_RPC_MAX_TTL_MS + SEALED_RPC_CLOCK_SKEW_MS) {
+    return { ...fail(SealedRpcErrorCode.NOT_YET_VALID, 'expires_at is further ahead than the maximum lifetime'), envelope, record }
+  }
+
+  // 6. replay (persistent)
+  let fresh: boolean
+  try {
+    fresh = claimServiceRpcMessageId(db, envelope.handshake_id, envelope.message_id, envelope.expires_at, now)
+  } catch (e: any) {
+    return { ...fail(SealedRpcErrorCode.REPLAY_STORE, `replay table unavailable: ${e?.message ?? e}`), envelope, record }
+  }
+  if (!fresh) return { ...fail(SealedRpcErrorCode.REPLAY, 'message_id already processed'), envelope, record }
+
+  // 7. decapsulate and decrypt
+  let plaintext: Uint8Array
+  try {
+    const opened = await openItemForHandshake(
+      db,
+      envelope.handshake_id,
+      { header: headerOf(envelope), nonce: envelope.nonce, ct: envelope.ct },
+      serviceRpcKemContext(envelope),
+      SERVICE_RPC_KEM_LABEL,
+    )
+    plaintext = opened.plaintext
+  } catch (e: any) {
+    if (e?.name === 'HybridKeyStoreError') {
+      return { ...fail(SealedRpcErrorCode.NO_LOCAL_KEYS, String(e?.message ?? e)), envelope, record }
+    }
+    return { ...fail(SealedRpcErrorCode.DECRYPT_FAILED, `cannot open envelope (${e?.code ?? 'error'})`), envelope, record }
+  }
+
+  const plaintextJson = Buffer.from(plaintext).toString('utf8')
+  const inner = innerTypeOf(plaintextJson)
+  if (!inner || !SERVICE_RPC_PURPOSE_INNER_TYPES[envelope.purpose].has(inner.type)) {
+    return { ...fail(SealedRpcErrorCode.PURPOSE_MISMATCH, `inner type does not match purpose ${envelope.purpose}`), envelope, record }
+  }
+  return { ok: true, envelope, record, plaintextJson, inner: inner.inner, innerType: inner.type }
 }

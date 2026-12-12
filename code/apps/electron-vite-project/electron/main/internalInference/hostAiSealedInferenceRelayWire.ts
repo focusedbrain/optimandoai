@@ -1,6 +1,6 @@
 /**
  * Sealed inner wire types for Host AI inference over the coordination relay.
- * Carried inside sealed_service_rpc_v1 envelopes (X25519+HKDF+AES-256-GCM).
+ * Carried inside sealed service RPC v3 envelopes (WR-KEM/1 + AES-256-GCM, WR-SIG/1 signed).
  * INV-ENCRYPT: prompt/completion lives ONLY inside ciphertext — relay sees routing + opaque blob.
  */
 import type { AiProvenance } from '../../../../../packages/shared/src/aiProvenance'
@@ -156,7 +156,13 @@ export function parseHostAiInferenceResultOrErrorFromPlaintext(
   }
 }
 
-const MAX_SEALED_CAPSULE_PAYLOAD_BYTES = 10 * 1024 * 1024
+/**
+ * Plaintext ceiling for one sealed Host AI message. The relay validator caps the whole capsule at
+ * 10 MiB; the sealed v3 capsule is base64url(plaintext + 16-byte tag) (×4/3) plus ~6.3 KB of KEM,
+ * signature and header, so 6 MiB plaintext (≈ 8 MiB capsule) stays clear of it — the same ceiling
+ * as sandbox mail delivery (MAX_DELIVERY_PLAINTEXT_BYTES).
+ */
+export const MAX_SEALED_CAPSULE_PAYLOAD_BYTES = 6 * 1024 * 1024
 
 export function assertInferencePayloadWithinCapsuleLimit(jsonStr: string): boolean {
   return Buffer.byteLength(jsonStr, 'utf8') <= MAX_SEALED_CAPSULE_PAYLOAD_BYTES

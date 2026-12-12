@@ -17,6 +17,7 @@ import {
   type IngestionOwnership,
 } from '../ingestionOwnership'
 import { INGESTION_POLL_SCHEMA_VERSION, type IngestionPollRequestWire } from './wire'
+import { sealServiceRpc } from '../../serviceRpc/sealedServiceRpc'
 import { recordHostIngestionPollUnreachable } from './hostAckStore'
 import {
   cancelHostIngestionPollPending,
@@ -24,7 +25,6 @@ import {
   registerHostIngestionPollPending,
 } from './hostPendingStore'
 import {
-  sealServiceRpcForRelay,
   sendSealedServiceRpcViaCoordinationRelay,
   type SealedRelayCapsuleSender,
   type SealedRelaySendResult,
@@ -226,11 +226,13 @@ export async function sendDedicatedSandboxIngestionPollTrigger(
       `handshake=${record.handshake_id} receiver=${receiverDeviceId}`,
   )
 
-  const sealed = await sealServiceRpcForRelay(record, {
+  const sealed = sealServiceRpc(db, {
     handshake_id: record.handshake_id,
     sender_device_id: wire.sender_device_id,
     receiver_device_id: receiverDeviceId,
+    purpose: 'ingestion_poll_request',
     plaintextJson: wire,
+    ttlMs: timeoutMs,
   })
   if (!sealed.ok) {
     console.warn(

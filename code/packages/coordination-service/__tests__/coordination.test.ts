@@ -50,16 +50,21 @@ function sealedServiceRpcCapsule(
   receiverDeviceId: string,
 ): string {
   return JSON.stringify({
-    schema_version: 1,
-    capsule_type: 'sealed_service_rpc_v1',
-    envelope_type: 'sealed_service_rpc_v1',
+    schema_version: 3,
+    capsule_type: 'sealed_service_rpc',
+    envelope_type: 'sealed_service_rpc',
     handshake_id: handshakeId,
     sender_device_id: senderDeviceId,
     receiver_device_id: receiverDeviceId,
-    sender_ephemeral_x25519_pub_b64: Buffer.alloc(32, 1).toString('base64'),
-    salt_b64: Buffer.alloc(16, 2).toString('base64'),
-    nonce_b64: Buffer.alloc(12, 3).toString('base64'),
-    ciphertext_b64: Buffer.alloc(32, 4).toString('base64'),
+    message_id: Buffer.alloc(16, 7).toString('base64url'),
+    expires_at: Date.now() + 600_000,
+    purpose: 'host_ai_request',
+    kem: { suite: 'WR-KEM-X25519-MLKEM768-HKDFSHA256-AES256GCM-v1', rkid: 'kid', epk: Buffer.alloc(32, 1).toString('base64url'), ct: Buffer.alloc(1088, 2).toString('base64url') },
+    nonce: Buffer.alloc(12, 3).toString('base64url'),
+    ct: Buffer.alloc(32, 4).toString('base64url'),
+    sig_suite: 'WR-SIG-ED25519-MLDSA65-v1',
+    sig_kid: 'sigkid',
+    sig: { ed25519: Buffer.alloc(64, 5).toString('base64url'), mldsa65: Buffer.alloc(3309, 6).toString('base64url') },
   })
 }
 
@@ -1297,7 +1302,7 @@ describe('coordination-service', () => {
     sbxWs.close()
   })
 
-  test('CS_A2_01: sealed_service_rpc_v1 host → sandbox routes by device id (200 live push)', async () => {
+  test('CS_A2_01: sealed_service_rpc host → sandbox routes by device id (200 live push)', async () => {
     const hsId = 'hs-a2-01'
     const user = 'spuserA2a'
     const devHost = 'dev-host-a2a'
@@ -1327,12 +1332,12 @@ describe('coordination-service', () => {
     expect(r.status).toBe(200)
     await new Promise((res) => setTimeout(res, 200))
     expect(received.length).toBeGreaterThanOrEqual(1)
-    expect(received[0]?.capsule?.capsule_type).toBe('sealed_service_rpc_v1')
+    expect(received[0]?.capsule?.capsule_type).toBe('sealed_service_rpc')
     expect(JSON.stringify(received[0]?.capsule ?? {})).not.toContain('ingestion_poll')
     sbxWs.close()
   })
 
-  test('CS_A2_02: sealed_service_rpc_v1 missing sender_device_id → 400', async () => {
+  test('CS_A2_02: sealed_service_rpc missing sender_device_id → 400', async () => {
     const hsId = 'hs-a2-02'
     const user = 'spuserA2b'
     await request(port, 'POST', '/beap/register-handshake', {
@@ -1356,7 +1361,7 @@ describe('coordination-service', () => {
     expect(r.status).toBe(400)
   })
 
-  test('CS_A2_03: sealed_service_rpc_v1 offline recipient → 202 queued', async () => {
+  test('CS_A2_03: sealed_service_rpc offline recipient → 202 queued', async () => {
     const hsId = 'hs-a2-03'
     const user = 'spuserA2c'
     const devHost = 'dev-host-a2c'

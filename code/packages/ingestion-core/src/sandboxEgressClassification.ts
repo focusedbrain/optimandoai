@@ -22,7 +22,7 @@ import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from './sealedServiceRpcConstants.js'
 /**
  * The ONLY capsule / service-message types a sandbox-role node may emit outward.
  *
- * `sealed_service_rpc_v1` is the opaque relay envelope (A1/A2): the relay and
+ * `sealed_service_rpc` is the opaque relay envelope (v3): the relay and
  * ingress backstop see only this capsule_type. Which inner service-RPC types a
  * sandbox may place inside the ciphertext is enforced at seal-construction time
  * in the app (`assertSandboxMaySealServiceRpcInnerType` in sandboxOutboundPolicy.ts)

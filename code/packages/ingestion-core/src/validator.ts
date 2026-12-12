@@ -18,7 +18,7 @@ import type {
   CapsuleType,
 } from './types.js';
 import { INGESTION_CONSTANTS } from './types.js';
-import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from './sealedServiceRpcConstants.js';
+import { SEALED_SERVICE_RPC_CAPSULE_TYPE, SEALED_SERVICE_RPC_SCHEMA_VERSION } from './sealedServiceRpcConstants.js';
 import { isHandshakeV4Wire, parseHandshakeV4Wire } from './handshakeV4.js';
 import { beapV3HandshakeId, checkBeapV3Structure, isBeapV3Package } from './beapV3Wire.js';
 
@@ -52,10 +52,15 @@ const REQUIRED_FIELDS_BY_TYPE: Record<string, RequiredFieldSpec[]> = {
     { field: 'sender_device_id' },
     { field: 'receiver_device_id' },
     { field: 'envelope_type' },
-    { field: 'sender_ephemeral_x25519_pub_b64' },
-    { field: 'salt_b64' },
-    { field: 'nonce_b64' },
-    { field: 'ciphertext_b64' },
+    { field: 'message_id' },
+    { field: 'expires_at' },
+    { field: 'purpose' },
+    { field: 'kem' },
+    { field: 'nonce' },
+    { field: 'ct' },
+    { field: 'sig_suite' },
+    { field: 'sig_kid' },
+    { field: 'sig' },
   ],
 };
 
@@ -667,7 +672,7 @@ export function validateCapsule(candidate: CandidateCapsuleEnvelope): Validation
   }
 }
 
-const RELAY_HANDSHAKE_CAPSULE_TYPES = new Set(['accept', 'context_sync', 'refresh', 'revoke', 'initiate', 'sealed_service_rpc_v1']);
+const RELAY_HANDSHAKE_CAPSULE_TYPES = new Set(['accept', 'context_sync', 'refresh', 'revoke', 'initiate', SEALED_SERVICE_RPC_CAPSULE_TYPE]);
 
 /** Matches `hasEncryptedMessagePackageBody` in beapDetection — native wire encrypted artefacts. */
 function hasMessagePackageEncryptedBody(obj: Record<string, unknown>): boolean {
@@ -840,7 +845,12 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
   if (!('schema_version' in obj)) {
     return fail('MISSING_REQUIRED_FIELD', 'Missing required field: schema_version');
   }
-  if (!INGESTION_CONSTANTS.SUPPORTED_SCHEMA_VERSIONS.includes(obj.schema_version as number)) {
+  if (obj.capsule_type === SEALED_SERVICE_RPC_CAPSULE_TYPE) {
+    // Sealed service RPC has exactly one version (v3); v1/v2 envelopes are gone.
+    if (obj.schema_version !== SEALED_SERVICE_RPC_SCHEMA_VERSION) {
+      return fail('SCHEMA_VERSION_UNSUPPORTED', `Unsupported sealed service RPC schema_version: ${obj.schema_version}`);
+    }
+  } else if (!INGESTION_CONSTANTS.SUPPORTED_SCHEMA_VERSIONS.includes(obj.schema_version as number)) {
     return fail('SCHEMA_VERSION_UNSUPPORTED', `Unsupported schema_version: ${obj.schema_version}`);
   }
 
@@ -917,7 +927,7 @@ function runValidation(candidate: CandidateCapsuleEnvelope): ValidationResult {
   if (capsuleType === SEALED_SERVICE_RPC_CAPSULE_TYPE) {
     const et = obj.envelope_type;
     if (typeof et !== 'string' || et.trim() !== SEALED_SERVICE_RPC_CAPSULE_TYPE) {
-      return fail('INVALID_ENUM_VALUE', 'envelope_type must equal sealed_service_rpc_v1');
+      return fail('INVALID_ENUM_VALUE', `envelope_type must equal ${SEALED_SERVICE_RPC_CAPSULE_TYPE}`);
     }
   }
 

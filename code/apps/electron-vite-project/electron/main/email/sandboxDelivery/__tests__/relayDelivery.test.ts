@@ -1,76 +1,72 @@
 /**
  * Sandbox → host mail delivery over the sealed coordination relay (decision D-38).
  *
- * Real crypto end to end: the sandbox seals a sender-authenticated envelope, the host
- * opens it, writes the inbox row, deduplicates, and answers with a sealed receipt that
- * the sandbox's ledger applies. Only ciphertext and routing metadata are on the wire.
+ * Real crypto end to end (sealed service RPC v3 with the v4 pinned keys of a sandbox/host
+ * ledger pair): the sandbox seals a `mail_delivery` envelope, the host opens it (the step the
+ * central dispatcher performs), writes the inbox row, deduplicates, and answers with a sealed
+ * `mail_delivery_ack` receipt that the sandbox's ledger applies. Only ciphertext and routing
+ * metadata are on the wire.
  */
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { x25519 } from '@noble/curves/ed25519'
-import { HandshakeState, type HandshakeRecord } from '../../../handshake/types'
-import { buildSealedServiceRpcRelayCapsule } from '../../ingestionPollTrigger/relaySend'
+import type { HandshakeRecord } from '../../../handshake/types'
+import { getHandshakeRecord } from '../../../handshake/db'
 import {
-  __resetSealedRpcReplayGuardForTests,
-  sealServiceRpcPayloadAuthenticated,
+  SealedRpcErrorCode,
+  openServiceRpc,
+  sealServiceRpc,
+  type OpenedServiceRpc,
   type SealedServiceRpcEnvelope,
 } from '../../../serviceRpc/sealedServiceRpc'
+import { HOST_DEVICE, PAIR_HID, SANDBOX_DEVICE, makeServiceRpcV3Pair } from '../../../serviceRpc/__tests__/serviceRpcV3Pair'
+import { InternalInferenceErrorCode } from '../../../internalInference/errors'
 import {
+  DELIVERY_ENVELOPE_TTL_MS,
   MAX_DELIVERY_PLAINTEXT_BYTES,
   RESEND_AFTER_MS,
   __setSandboxDeliveryLedgerPathForTests,
   applySandboxEmailDeliveryAck,
   deliverDepackagedMailViaSealedRelay,
+  handleSandboxEmailDeliveryAck,
   isAlreadyDeliveredToHost,
-  tryHandleSandboxEmailDeliveryAckRelayCapsule,
   type SandboxEmailDeliveryAckWire,
 } from '../relayDelivery'
-import { resolveHostAccountForDelivery, tryHandleSandboxEmailDeliveryRelayCapsule } from '../relayDeliveryHostHandler'
+import { handleSandboxEmailDelivery, resolveHostAccountForDelivery } from '../relayDeliveryHostHandler'
 import type { DepackageEmailResult } from '../../../depackaging-microvm/emailDepackage'
 
-// The pair gate (`assertRecordForServiceRpc`) reads this device's coordination id.
-const instance = vi.hoisted(() => ({ id: 'dev-host' }))
+// The pair gate (`assertRecordForServiceRpc` → isHostSandboxPairEligible) reads this device's
+// coordination id.
+const instance = vi.hoisted(() => ({ id: 'dev-host-1' }))
 vi.mock('../../../orchestrator/orchestratorModeStore', async (io) => ({
   ...(await io<typeof import('../../../orchestrator/orchestratorModeStore')>()),
   getInstanceId: () => instance.id,
 }))
 
-function pair() {
-  const priv = x25519.utils.randomPrivateKey()
-  return {
-    privB64: Buffer.from(priv).toString('base64'),
-    pubB64: Buffer.from(x25519.getPublicKey(priv)).toString('base64'),
-  }
-}
-const party = (uid: string) => ({ email: 'a@test.dev', wrdesk_user_id: uid, iss: 'https://idp', sub: `sub-${uid}` })
-const hostKeys = pair()
-const sandboxKeys = pair()
-const hid = 'hs-delivery'
+// The host's default receipt sender ends in the coordination relay; capture what it would send.
+const relayOut = vi.hoisted(() => ({ sent: [] as Array<{ envelope: unknown; opts: unknown }> }))
+vi.mock('../../ingestionPollTrigger/relaySend', () => ({
+  sendSealedServiceRpcViaCoordinationRelay: async (_db: unknown, _r: unknown, envelope: unknown, opts: unknown) => {
+    relayOut.sent.push({ envelope, opts })
+    return { ok: true }
+  },
+}))
 
-function rec(local: ReturnType<typeof pair>, peer: ReturnType<typeof pair>, localRole: 'initiator' | 'acceptor'): HandshakeRecord {
-  return {
-    handshake_id: hid,
-    handshake_type: 'internal',
-    same_principal: true,
-    state: HandshakeState.ACTIVE,
-    local_role: localRole,
-    initiator: party('u1'),
-    acceptor: party('u1'),
-    internal_coordination_identity_complete: true,
-    internal_coordination_repair_needed: false,
-    initiator_coordination_device_id: 'dev-host',
-    acceptor_coordination_device_id: 'dev-sand',
-    initiator_device_role: 'host',
-    acceptor_device_role: 'sandbox',
-    peer_x25519_public_key_b64: peer.pubB64,
-    local_x25519_private_key_b64: local.privB64,
-    local_x25519_public_key_b64: local.pubB64,
-  } as HandshakeRecord
+/** The pair rows as a completed internal same-principal pairing leaves them. */
+function makePair() {
+  const { sandboxDb, hostDb } = makeServiceRpcV3Pair()
+  for (const db of [sandboxDb, hostDb]) {
+    db.prepare(
+      `UPDATE handshakes SET handshake_type = 'internal', initiator_json = acceptor_json,
+         internal_coordination_identity_complete = 1, internal_coordination_repair_needed = 0
+       WHERE handshake_id = ?`,
+    ).run(PAIR_HID)
+  }
+  const sandboxRecord = getHandshakeRecord(sandboxDb, PAIR_HID) as HandshakeRecord
+  const hostRecord = getHandshakeRecord(hostDb, PAIR_HID) as HandshakeRecord
+  return { sandboxDb, hostDb, sandboxRecord, hostRecord }
 }
-const hostRecord = rec(hostKeys, sandboxKeys, 'initiator')
-const sandboxRecord = rec(sandboxKeys, hostKeys, 'acceptor')
 
 const SECRET_BODY = 'Kontonummer DE00 1234 — streng vertraulich'
 const plainResult: DepackageEmailResult = {
@@ -83,25 +79,35 @@ const plainResult: DepackageEmailResult = {
 }
 const msg = { id: 'prov-1', opaqueBytes: Buffer.from('raw'), receivedAt: '2026-10-30T10:00:00.000Z', folder: 'INBOX' }
 
-function relayCtx(capsule: Record<string, unknown>) {
+function relayCtx(db: unknown) {
   return {
     relayMessageId: `relay-${Math.random()}`,
-    capsule,
-    db: {},
+    capsule: {},
+    db,
     ssoSession: { wrdesk_user_id: 'u1' } as never,
     sendAck: vi.fn(),
     getOidcToken: async () => 'tok',
   }
 }
 
-/** Sandbox side: deliver and capture the envelope the relay would carry. */
+let p: ReturnType<typeof makePair>
+
+/** Sandbox side: deliver with the real sealer and capture the envelope the relay would carry. */
 async function deliverFromSandbox(over: Partial<Parameters<typeof deliverDepackagedMailViaSealedRelay>[0]> = {}) {
   const sent: SealedServiceRpcEnvelope[] = []
   const out = await deliverDepackagedMailViaSealedRelay(
-    { db: {}, record: sandboxRecord, readAccountId: 'sand-acc', triggerAccountId: 'host-acc-2', accountEmail: 'Me@Mail.test', msg, result: plainResult, ...over },
     {
-      localDeviceId: () => 'dev-sand',
-      sealAuthenticated: async (r, input, opts) => sealServiceRpcPayloadAuthenticated(r, input, sandboxKeys.privB64, opts),
+      db: p.sandboxDb,
+      record: p.sandboxRecord,
+      readAccountId: 'sand-acc',
+      triggerAccountId: 'host-acc-2',
+      accountEmail: 'Me@Mail.test',
+      msg,
+      result: plainResult,
+      ...over,
+    },
+    {
+      localDeviceId: () => SANDBOX_DEVICE,
       sendSealedRelay: async (_db, _r, env) => {
         sent.push(env)
         return { ok: true }
@@ -111,12 +117,24 @@ async function deliverFromSandbox(over: Partial<Parameters<typeof deliverDepacka
   return { out, sent }
 }
 
+/** Host side: what the dispatcher does before routing (verify, replay-claim, decrypt). */
+async function openOnHost(env: SealedServiceRpcEnvelope) {
+  return openServiceRpc(p.hostDb, JSON.parse(JSON.stringify(env)), { localDeviceId: HOST_DEVICE })
+}
+
+async function mustOpenOnHost(env: SealedServiceRpcEnvelope): Promise<OpenedServiceRpc> {
+  const o = await openOnHost(env)
+  if (!o.ok) throw new Error(`open failed: ${o.code} ${o.message}`)
+  return o
+}
+
 let tmpDir: string
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdl-'))
   __setSandboxDeliveryLedgerPathForTests(path.join(tmpDir, 'ledger.json'))
-  __resetSealedRpcReplayGuardForTests()
-  instance.id = 'dev-host'
+  instance.id = HOST_DEVICE
+  relayOut.sent = []
+  p = makePair()
 })
 afterEach(() => {
   __setSandboxDeliveryLedgerPathForTests(null)
@@ -124,13 +142,21 @@ afterEach(() => {
 })
 
 describe('sandbox side: sealed delivery', () => {
-  it('sends a sender-authenticated envelope that carries no content in the clear', async () => {
+  it('sends a v3 mail_delivery envelope that carries no content in the clear', async () => {
+    const t0 = Date.now()
     const { out, sent } = await deliverFromSandbox()
     expect(out.delivered).toBe(true)
     expect(sent).toHaveLength(1)
-    const capsule = buildSealedServiceRpcRelayCapsule(sent[0])
-    expect(capsule.schema_version).toBe(2)
-    const onWire = JSON.stringify(capsule)
+    const env = sent[0]
+    expect(env.capsule_type).toBe('sealed_service_rpc')
+    expect(env.schema_version).toBe(3)
+    expect(env.purpose).toBe('mail_delivery')
+    expect(env.handshake_id).toBe(PAIR_HID)
+    expect(env.sender_device_id).toBe(SANDBOX_DEVICE)
+    expect(env.receiver_device_id).toBe(HOST_DEVICE)
+    // Held in the relay queue for up to a day while the host is offline.
+    expect(env.expires_at).toBeGreaterThanOrEqual(t0 + DELIVERY_ENVELOPE_TTL_MS)
+    const onWire = JSON.stringify(env)
     expect(onWire).not.toContain('Kontonummer')
     expect(onWire).not.toContain('billing@shop.test')
     expect(onWire).not.toContain('sandbox_email_delivery')
@@ -141,22 +167,21 @@ describe('sandbox side: sealed delivery', () => {
     const now = Date.now()
     expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1', now)).toBe(true)
     expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1', now + RESEND_AFTER_MS + 1)).toBe(false)
-    applySandboxEmailDeliveryAck({ type: 'sandbox_email_delivery_ack', schema_version: 1, delivery_id: 'd', handshake_id: hid, account_id: 'sand-acc', source_message_id: 'prov-1', status: 'stored' })
+    applySandboxEmailDeliveryAck({ type: 'sandbox_email_delivery_ack', schema_version: 1, delivery_id: 'd', handshake_id: PAIR_HID, account_id: 'sand-acc', source_message_id: 'prov-1', status: 'stored' })
     expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1', now + 10 * RESEND_AFTER_MS)).toBe(true)
   })
 
   it('a failed receipt makes the message eligible again', async () => {
     await deliverFromSandbox()
-    applySandboxEmailDeliveryAck({ type: 'sandbox_email_delivery_ack', schema_version: 1, delivery_id: 'd', handshake_id: hid, account_id: 'sand-acc', source_message_id: 'prov-1', status: 'failed', reason: 'host_write_failed' })
+    applySandboxEmailDeliveryAck({ type: 'sandbox_email_delivery_ack', schema_version: 1, delivery_id: 'd', handshake_id: PAIR_HID, account_id: 'sand-acc', source_message_id: 'prov-1', status: 'failed', reason: 'host_write_failed' })
     expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1')).toBe(false)
   })
 
   it('a relay send failure is not delivered and not recorded', async () => {
     const out = await deliverDepackagedMailViaSealedRelay(
-      { db: {}, record: sandboxRecord, readAccountId: 'sand-acc', msg, result: plainResult },
+      { db: p.sandboxDb, record: p.sandboxRecord, readAccountId: 'sand-acc', msg, result: plainResult },
       {
-        localDeviceId: () => 'dev-sand',
-        sealAuthenticated: async (r, input, opts) => sealServiceRpcPayloadAuthenticated(r, input, sandboxKeys.privB64, opts),
+        localDeviceId: () => SANDBOX_DEVICE,
         sendSealedRelay: async () => ({ ok: false, code: 'E_INGESTION_POLL_LINK_DOWN', message: 'down' }),
       },
     )
@@ -164,23 +189,64 @@ describe('sandbox side: sealed delivery', () => {
     expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1')).toBe(false)
   })
 
+  it('a seal failure sends nothing (no plaintext fallback) and is not recorded', async () => {
+    p.sandboxDb.prepare('UPDATE handshakes SET peer_kem_keys = NULL WHERE handshake_id = ?').run(PAIR_HID)
+    const { out, sent } = await deliverFromSandbox()
+    expect(out).toEqual({ delivered: false, error: SealedRpcErrorCode.NO_PEER_KEYS })
+    expect(sent).toHaveLength(0)
+    expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1')).toBe(false)
+  })
+
+  it('seals through deps.seal with purpose mail_delivery, the delivery ttl and args.db', async () => {
+    const seal = vi.fn(sealServiceRpc)
+    const sent: SealedServiceRpcEnvelope[] = []
+    const out = await deliverDepackagedMailViaSealedRelay(
+      { db: p.sandboxDb, record: p.sandboxRecord, readAccountId: 'sand-acc', msg, result: plainResult },
+      {
+        seal,
+        now: () => 1_000_000,
+        localDeviceId: () => SANDBOX_DEVICE,
+        sendSealedRelay: async (_db, _r, env) => {
+          sent.push(env)
+          return { ok: true }
+        },
+      },
+    )
+    expect(out.delivered).toBe(true)
+    expect(seal).toHaveBeenCalledTimes(1)
+    const [db, input, now] = seal.mock.calls[0]
+    expect(db).toBe(p.sandboxDb)
+    expect(now).toBe(1_000_000)
+    expect(input).toMatchObject({
+      handshake_id: PAIR_HID,
+      sender_device_id: SANDBOX_DEVICE,
+      receiver_device_id: HOST_DEVICE,
+      purpose: 'mail_delivery',
+      ttlMs: DELIVERY_ENVELOPE_TTL_MS,
+    })
+    expect(sent[0].expires_at).toBe(1_000_000 + DELIVERY_ENVELOPE_TTL_MS)
+  })
+
   it('refuses an oversize message loudly instead of truncating', async () => {
     const big: DepackageEmailResult = { ...plainResult, safeText: { subject: 's', body_text: 'x'.repeat(MAX_DELIVERY_PLAINTEXT_BYTES), attachment_refs: [] } as never } as DepackageEmailResult
     const { out, sent } = await deliverFromSandbox({ result: big })
     expect(out).toEqual({ delivered: false, error: 'too_large_for_relay' })
     expect(sent).toHaveLength(0)
+    expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1')).toBe(false)
   })
 
   it('only the sandbox side of the pair may deliver', async () => {
+    const send = vi.fn(async () => ({ ok: true as const }))
     const out = await deliverDepackagedMailViaSealedRelay(
-      { db: {}, record: hostRecord, readAccountId: 'acc', msg, result: plainResult },
-      { localDeviceId: () => 'dev-host', sendSealedRelay: async () => ({ ok: true }) },
+      { db: p.hostDb, record: p.hostRecord, readAccountId: 'acc', msg, result: plainResult },
+      { localDeviceId: () => HOST_DEVICE, sendSealedRelay: send },
     )
-    expect(out.delivered).toBe(false)
+    expect(out).toEqual({ delivered: false, error: 'not_sandbox_to_host' })
+    expect(send).not.toHaveBeenCalled()
   })
 })
 
-describe('host side: open, write, deduplicate, receipt', () => {
+describe('host side: write, deduplicate, receipt', () => {
   function hostDeps(overrides: Record<string, unknown> = {}) {
     const writes: Array<{ accountId: string; result: DepackageEmailResult }> = []
     const acks: SandboxEmailDeliveryAckWire[] = []
@@ -188,8 +254,7 @@ describe('host side: open, write, deduplicate, receipt', () => {
       writes,
       acks,
       deps: {
-        getRecord: () => hostRecord,
-        localDeviceId: () => 'dev-host',
+        localDeviceId: () => HOST_DEVICE,
         listAccounts: async () => [
           { id: 'host-acc-1', email: 'me@mail.test' },
           { id: 'host-acc-2', email: 'other@mail.test' },
@@ -201,6 +266,7 @@ describe('host side: open, write, deduplicate, receipt', () => {
         },
         sendAck: async (_db: unknown, _r: HandshakeRecord, ack: SandboxEmailDeliveryAckWire) => {
           acks.push(ack)
+          return { ok: true as const }
         },
         notifyInbox: () => {},
         ...overrides,
@@ -210,9 +276,10 @@ describe('host side: open, write, deduplicate, receipt', () => {
 
   it('writes the guest-derived content to the mailbox-matched host account and acknowledges', async () => {
     const { sent } = await deliverFromSandbox()
+    const opened = await mustOpenOnHost(sent[0])
+    expect(opened.envelope.purpose).toBe('mail_delivery')
     const h = hostDeps()
-    const taken = await tryHandleSandboxEmailDeliveryRelayCapsule(relayCtx(buildSealedServiceRpcRelayCapsule(sent[0])), h.deps as never)
-    expect(taken).toBe(true)
+    expect(await handleSandboxEmailDelivery(relayCtx(p.hostDb), opened, h.deps as never)).toEqual({ ok: true })
     expect(h.writes).toHaveLength(1)
     expect(h.writes[0].accountId).toBe('host-acc-1')
     expect(h.writes[0].result.ok && h.writes[0].result.type === 'plain' && h.writes[0].result.safeText.body_text).toBe(SECRET_BODY)
@@ -224,56 +291,139 @@ describe('host side: open, write, deduplicate, receipt', () => {
   it('a duplicate is acknowledged without writing again', async () => {
     const { sent } = await deliverFromSandbox()
     const h = hostDeps({ isDuplicate: () => true })
-    await tryHandleSandboxEmailDeliveryRelayCapsule(relayCtx(buildSealedServiceRpcRelayCapsule(sent[0])), h.deps as never)
+    expect(await handleSandboxEmailDelivery(relayCtx(p.hostDb), await mustOpenOnHost(sent[0]), h.deps as never)).toEqual({ ok: true })
     expect(h.writes).toHaveLength(0)
     expect(h.acks.map((a) => a.status)).toEqual(['duplicate'])
   })
 
-  it('a replayed envelope is dropped (claimed once)', async () => {
+  it('a replayed envelope is refused before any handler runs (message_id claimed once)', async () => {
     const { sent } = await deliverFromSandbox()
-    const capsule = buildSealedServiceRpcRelayCapsule(sent[0])
     const h = hostDeps()
-    await tryHandleSandboxEmailDeliveryRelayCapsule(relayCtx(capsule), h.deps as never)
-    await tryHandleSandboxEmailDeliveryRelayCapsule(relayCtx(capsule), h.deps as never)
+    await handleSandboxEmailDelivery(relayCtx(p.hostDb), await mustOpenOnHost(sent[0]), h.deps as never)
+    expect(await openOnHost(sent[0])).toMatchObject({ ok: false, code: SealedRpcErrorCode.REPLAY })
     expect(h.writes).toHaveLength(1)
   })
 
   it('a write failure answers failed so the sandbox resends', async () => {
     const { sent } = await deliverFromSandbox()
     const h = hostDeps({ writer: async () => { throw new Error('db locked') } })
-    await tryHandleSandboxEmailDeliveryRelayCapsule(relayCtx(buildSealedServiceRpcRelayCapsule(sent[0])), h.deps as never)
+    await handleSandboxEmailDelivery(relayCtx(p.hostDb), await mustOpenOnHost(sent[0]), h.deps as never)
+    expect(h.writes).toHaveLength(0)
     expect(h.acks.map((a) => [a.status, a.reason])).toEqual([['failed', 'host_write_failed']])
   })
 
-  it('refuses a delivery when the peer is not this host\'s sandbox', async () => {
+  it('a not-ok depackaged result answers failed without writing', async () => {
     const { sent } = await deliverFromSandbox()
-    // Same keys, but this device is the sandbox of the pair: roles do not fit a host.
-    instance.id = 'dev-sand'
-    const h = hostDeps({ localDeviceId: () => 'dev-sand' })
-    await tryHandleSandboxEmailDeliveryRelayCapsule(relayCtx(buildSealedServiceRpcRelayCapsule(sent[0])), h.deps as never)
+    const opened = await mustOpenOnHost(sent[0])
+    const inner = { ...opened.inner, depackaged_result: { ok: false, code: 'X', message: 'x' } }
+    const h = hostDeps()
+    await handleSandboxEmailDelivery(relayCtx(p.hostDb), { ...opened, inner }, h.deps as never)
+    expect(h.writes).toHaveLength(0)
+    expect(h.acks.map((a) => [a.status, a.reason])).toEqual([['failed', 'depackaged_result_not_ok']])
+  })
+
+  it('the receipt outcome is the handler outcome (a failed receipt send is reported)', async () => {
+    const { sent } = await deliverFromSandbox()
+    const h = hostDeps({ sendAck: async () => ({ ok: false, code: 'E_INGESTION_POLL_LINK_DOWN', message: 'down' }) })
+    expect(await handleSandboxEmailDelivery(relayCtx(p.hostDb), await mustOpenOnHost(sent[0]), h.deps as never)).toMatchObject({
+      ok: false,
+      code: 'E_INGESTION_POLL_LINK_DOWN',
+    })
+  })
+
+  it("refuses a delivery when the peer is not this host's sandbox (typed, no write, no receipt)", async () => {
+    const { sent } = await deliverFromSandbox()
+    const opened = await mustOpenOnHost(sent[0])
+    // Same pair, but this device is the sandbox of the pair: roles do not fit a host.
+    instance.id = SANDBOX_DEVICE
+    const h = hostDeps({ localDeviceId: () => SANDBOX_DEVICE })
+    expect(await handleSandboxEmailDelivery(relayCtx(p.hostDb), opened, h.deps as never)).toMatchObject({
+      ok: false,
+      code: 'E_SANDBOX_DELIVERY_NOT_PAIRED',
+    })
     expect(h.writes).toHaveLength(0)
     expect(h.acks).toHaveLength(0)
   })
 
-  it('declines other inner types so dispatch reaches their handler', async () => {
-    const other = sealServiceRpcPayloadAuthenticated(sandboxRecord, { handshake_id: hid, sender_device_id: 'dev-sand', receiver_device_id: 'dev-host', plaintextJson: { type: 'ingestion_poll_result' } }, sandboxKeys.privB64)
-    if (!other.ok) throw new Error(other.message)
-    const ctx = relayCtx(buildSealedServiceRpcRelayCapsule(other.envelope))
-    expect(await tryHandleSandboxEmailDeliveryRelayCapsule(ctx, hostDeps().deps as never)).toBe(false)
-    expect(ctx.sendAck).not.toHaveBeenCalled()
+  it('refuses a delivery on a pair that fails the service-RPC gate with the gate code', async () => {
+    const { sent } = await deliverFromSandbox()
+    const opened = await mustOpenOnHost(sent[0])
+    const h = hostDeps()
+    const notSamePrincipal = { ...opened, record: { ...opened.record, same_principal: false } }
+    expect(await handleSandboxEmailDelivery(relayCtx(p.hostDb), notSamePrincipal, h.deps as never)).toMatchObject({
+      ok: false,
+      code: InternalInferenceErrorCode.POLICY_FORBIDDEN,
+    })
+    expect(h.writes).toHaveLength(0)
+    expect(h.acks).toHaveLength(0)
+  })
+
+  it('refuses an opened mail_delivery whose inner is not a valid delivery wire', async () => {
+    const sealed = sealServiceRpc(p.sandboxDb, {
+      handshake_id: PAIR_HID,
+      sender_device_id: SANDBOX_DEVICE,
+      receiver_device_id: HOST_DEVICE,
+      purpose: 'mail_delivery',
+      plaintextJson: { type: 'sandbox_email_delivery' },
+    })
+    if (!sealed.ok) throw new Error(sealed.message)
+    const h = hostDeps()
+    expect(await handleSandboxEmailDelivery(relayCtx(p.hostDb), await mustOpenOnHost(sealed.envelope), h.deps as never)).toMatchObject({
+      ok: false,
+      code: 'E_SANDBOX_DELIVERY_INVALID',
+    })
+    expect(h.writes).toHaveLength(0)
+    expect(h.acks).toHaveLength(0)
   })
 })
 
 describe('receipt back to the sandbox', () => {
-  it('the sandbox ack handler applies a sealed receipt from its host', async () => {
-    await deliverFromSandbox()
-    const ack: SandboxEmailDeliveryAckWire = { type: 'sandbox_email_delivery_ack', schema_version: 1, delivery_id: 'd1', handshake_id: hid, account_id: 'sand-acc', source_message_id: 'prov-1', status: 'stored' }
-    const sealed = sealServiceRpcPayloadAuthenticated(hostRecord, { handshake_id: hid, sender_device_id: 'dev-host', receiver_device_id: 'dev-sand', plaintextJson: ack as never }, hostKeys.privB64)
-    if (!sealed.ok) throw new Error(sealed.message)
-    const ctx = relayCtx(buildSealedServiceRpcRelayCapsule(sealed.envelope))
-    expect(await tryHandleSandboxEmailDeliveryAckRelayCapsule(ctx, { getRecord: () => sandboxRecord })).toBe(true)
-    expect(ctx.sendAck).toHaveBeenCalled()
+  it('the host seals its receipt as mail_delivery_ack and the sandbox ledger applies it', async () => {
+    const { sent } = await deliverFromSandbox()
+    const opened = await mustOpenOnHost(sent[0])
+    // Default sendAck: real seal with the host ledger, relay send captured by the mock.
+    const out = await handleSandboxEmailDelivery(relayCtx(p.hostDb), opened, {
+      localDeviceId: () => HOST_DEVICE,
+      listAccounts: async () => [{ id: 'host-acc-1', email: 'me@mail.test' }],
+      isDuplicate: () => false,
+      writer: async () => ({ inboxRowId: 'row-1' }),
+      notifyInbox: () => {},
+    })
+    expect(out).toEqual({ ok: true })
+    expect(relayOut.sent).toHaveLength(1)
+    const receipt = relayOut.sent[0].envelope as SealedServiceRpcEnvelope
+    expect(receipt.purpose).toBe('mail_delivery_ack')
+    expect(receipt.sender_device_id).toBe(HOST_DEVICE)
+    expect(receipt.receiver_device_id).toBe(SANDBOX_DEVICE)
+    expect(JSON.stringify(receipt)).not.toContain('sandbox_email_delivery_ack')
+
+    instance.id = SANDBOX_DEVICE
+    const back = await openServiceRpc(p.sandboxDb, JSON.parse(JSON.stringify(receipt)), { localDeviceId: SANDBOX_DEVICE })
+    if (!back.ok) throw new Error(`${back.code} ${back.message}`)
+    expect(back.innerType).toBe('sandbox_email_delivery_ack')
+    expect(back.inner).toMatchObject({ account_id: 'sand-acc', source_message_id: 'prov-1', status: 'stored' })
+    expect(await handleSandboxEmailDeliveryAck(relayCtx(p.sandboxDb), back)).toEqual({ ok: true })
     expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1', Date.now() + 10 * RESEND_AFTER_MS)).toBe(true)
+  })
+
+  it('the sandbox ack handler refuses an invalid receipt wire and leaves the ledger alone', async () => {
+    await deliverFromSandbox()
+    const sealed = sealServiceRpc(p.hostDb, {
+      handshake_id: PAIR_HID,
+      sender_device_id: HOST_DEVICE,
+      receiver_device_id: SANDBOX_DEVICE,
+      purpose: 'mail_delivery_ack',
+      plaintextJson: { type: 'sandbox_email_delivery_ack', status: 'stored' },
+    })
+    if (!sealed.ok) throw new Error(sealed.message)
+    const back = await openServiceRpc(p.sandboxDb, sealed.envelope, { localDeviceId: SANDBOX_DEVICE })
+    if (!back.ok) throw new Error(`${back.code} ${back.message}`)
+    expect(await handleSandboxEmailDeliveryAck(relayCtx(p.sandboxDb), back)).toMatchObject({
+      ok: false,
+      code: 'E_SANDBOX_DELIVERY_INVALID',
+    })
+    // Still only `sent`: eligible again after the resend window.
+    expect(isAlreadyDeliveredToHost('sand-acc', 'prov-1', Date.now() + RESEND_AFTER_MS + 1)).toBe(false)
   })
 })
 

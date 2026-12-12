@@ -1,68 +1,85 @@
 /**
- * Coordination WS dispatch for sealed_service_rpc_v1 — Host AI inference result first on sandbox,
- * then ingestion poll result (host-only), unified relay, inference request, sandbox mail
- * delivery (host) and its receipt (sandbox), poll request.
+ * Coordination WS dispatch for sealed service RPC v3 capsules (capsule_type "sealed_service_rpc").
+ *
+ * One place opens every capsule (sealedServiceRpc.openServiceRpc: structure → handshake → pinned
+ * signer → signature → expiry → persistent replay claim → decrypt → inner type matches purpose),
+ * acknowledges it to the relay, and routes it by its signed `purpose` to exactly one flow handler.
+ * No handler opens or claims a capsule itself.
  */
 
-import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '@repo/ingestion-core'
-import { isIngestionPollServiceRpcShape } from './wire'
+import { getInstanceId } from '../../orchestrator/orchestratorModeStore'
 import {
-  isSealedServiceRpcRelayCapsule,
-  tryHandleIngestionPollRelayCapsule,
-  type IngestionPollRelayCapsuleContext,
-} from './relayCapsuleHandler'
-import { tryHandleIngestionPollResultRelayCapsule } from './relayResultCapsuleHandler'
+  isSealedServiceRpcCapsule,
+  openServiceRpc,
+  type OpenedServiceRpc,
+  type ServiceRpcHandlerOutcome,
+  type ServiceRpcPurpose,
+} from '../../serviceRpc/sealedServiceRpc'
+import { isIngestionPollServiceRpcShape } from './wire'
+import { handleIngestionPollRelayRequest, type IngestionPollRelayCapsuleContext } from './relayCapsuleHandler'
+import { handleIngestionPollRelayResult } from './relayResultCapsuleHandler'
+
+const L = '[SEALED_RPC_IN]'
 
 export function isPlaintextIngestionPollRelayCapsule(capsule: Record<string, unknown>): boolean {
-  if (isSealedServiceRpcRelayCapsule(capsule)) return false
+  if (isSealedServiceRpcCapsule(capsule)) return false
   return isIngestionPollServiceRpcShape(capsule)
 }
 
-export async function tryHandleSealedServiceRpcRelayCapsule(
-  ctx: IngestionPollRelayCapsuleContext,
-): Promise<void> {
+type FlowHandler = (ctx: IngestionPollRelayCapsuleContext, opened: OpenedServiceRpc) => Promise<ServiceRpcHandlerOutcome>
+
+const HANDLERS: Readonly<Record<ServiceRpcPurpose, () => Promise<FlowHandler>>> = {
+  host_ai_request: async () =>
+    (await import('../../internalInference/hostAiSealedInferenceRelayHandler')).handleHostAiSealedInferenceRequest,
+  host_ai_response: async () =>
+    (await import('../../internalInference/hostAiSealedInferenceRelayResultHandler')).handleHostAiSealedInferenceResult,
+  host_ai_signal: async () =>
+    (await import('../../internalInference/hostAiUnifiedServiceRpcRelayHandler')).handleHostAiUnifiedServiceRpc,
+  ingestion_poll_request: async () => (ctx, opened) => handleIngestionPollRelayRequest(ctx, opened),
+  ingestion_poll_result: async () => (ctx, opened) => handleIngestionPollRelayResult(ctx, opened),
+  mail_delivery: async () => {
+    const m = await import('../sandboxDelivery/relayDeliveryHostHandler')
+    return (ctx, opened) => m.handleSandboxEmailDelivery(ctx, opened)
+  },
+  mail_delivery_ack: async () => (await import('../sandboxDelivery/relayDelivery')).handleSandboxEmailDeliveryAck,
+}
+
+export async function tryHandleSealedServiceRpcRelayCapsule(ctx: IngestionPollRelayCapsuleContext): Promise<void> {
   if (isPlaintextIngestionPollRelayCapsule(ctx.capsule)) {
-    console.warn(
-      '[IngestionPollTrigger] rejected plaintext ingestion_poll_* on relay — INV-ENCRYPT requires sealed_service_rpc_v1',
-    )
+    console.warn(`${L} rejected plaintext ingestion_poll_* on relay — INV-ENCRYPT requires a sealed service RPC`)
     ctx.sendAck([ctx.relayMessageId])
     return
   }
+  if (!isSealedServiceRpcCapsule(ctx.capsule)) return
 
-  if (!isSealedServiceRpcRelayCapsule(ctx.capsule)) return
-
-  const ct =
-    typeof ctx.capsule.capsule_type === 'string' ? ctx.capsule.capsule_type.trim() : ''
-  if (ct !== SEALED_SERVICE_RPC_CAPSULE_TYPE) return
-
-  const { tryHandleHostAiSealedInferenceResultRelayCapsule } = await import(
-    '../../internalInference/hostAiSealedInferenceRelayResultHandler'
-  )
-  if (await tryHandleHostAiSealedInferenceResultRelayCapsule(ctx)) return
-
-  if (await tryHandleIngestionPollResultRelayCapsule(ctx)) return
-  const { isUnifiedServiceRpcRelayEnabled } = await import('../../internalInference/unifiedServiceRpcRelayFlags')
-  if (isUnifiedServiceRpcRelayEnabled()) {
-    const { tryHandleHostAiUnifiedServiceRpcRelayCapsule } = await import(
-      '../../internalInference/hostAiUnifiedServiceRpcRelayHandler'
+  let localDeviceId = ''
+  try {
+    localDeviceId = getInstanceId().trim()
+  } catch {
+    localDeviceId = ''
+  }
+  const opened = await openServiceRpc(ctx.db, ctx.capsule, { localDeviceId })
+  ctx.sendAck([ctx.relayMessageId])
+  if (!opened.ok) {
+    const e = opened.envelope
+    console.warn(
+      `${L} reject code=${opened.code} purpose=${e?.purpose ?? '?'} handshake=${e?.handshake_id ?? '?'} ` +
+        `message_id=${e?.message_id ?? '?'} relay_message_id=${ctx.relayMessageId} reason=${opened.message}`,
     )
-    if (await tryHandleHostAiUnifiedServiceRpcRelayCapsule(ctx)) return
+    return
   }
 
-  const { tryHandleHostAiSealedInferenceRequestRelayCapsule } = await import(
-    '../../internalInference/hostAiSealedInferenceRelayHandler'
-  )
-  if (await tryHandleHostAiSealedInferenceRequestRelayCapsule(ctx)) return
-
-  // Sandbox → host mail delivery (host side) and its receipt (sandbox side) — D-38.
-  // Before the poll-request handler, which answers any other inner type with an error.
-  const { tryHandleSandboxEmailDeliveryRelayCapsule } = await import('../sandboxDelivery/relayDeliveryHostHandler')
-  if (await tryHandleSandboxEmailDeliveryRelayCapsule(ctx)) return
-  const { tryHandleSandboxEmailDeliveryAckRelayCapsule } = await import('../sandboxDelivery/relayDelivery')
-  if (await tryHandleSandboxEmailDeliveryAckRelayCapsule(ctx)) return
-
-  if (await tryHandleIngestionPollRelayCapsule(ctx)) return
-
-  console.warn('[IngestionPollTrigger] sealed_service_rpc_v1 not handled on this node — ack to avoid relay retry')
-  ctx.sendAck([ctx.relayMessageId])
+  const { envelope } = opened
+  const tag = `purpose=${envelope.purpose} handshake=${envelope.handshake_id} message_id=${envelope.message_id}`
+  console.log(`${L} opened ${tag} inner=${opened.innerType}`)
+  let outcome: ServiceRpcHandlerOutcome
+  try {
+    const handler = await HANDLERS[envelope.purpose]()
+    outcome = await handler(ctx, opened)
+  } catch (err) {
+    outcome = { ok: false, code: 'E_SEALED_RPC_HANDLER_FAILED', message: err instanceof Error ? err.message : String(err) }
+  }
+  if (!outcome.ok) {
+    console.warn(`${L} refused code=${outcome.code} ${tag} reason=${outcome.message}`)
+  }
 }

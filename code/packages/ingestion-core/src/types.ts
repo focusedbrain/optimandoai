@@ -89,7 +89,7 @@ export type CapsuleType =
   | 'revoke'
   | 'context_sync'
   | 'internal_draft'
-  | 'sealed_service_rpc_v1'
+  | 'sealed_service_rpc'
   | 'message_package';
 
 /**

@@ -1,23 +1,24 @@
 /**
  * Host side of sandbox → host mail delivery over the coordination relay (decision D-38).
  *
- * Takes a sealed, sender-authenticated `sandbox_email_delivery` from the paired sandbox,
- * writes the guest-derived content to this host's inbox (the host never sees raw MIME),
- * deduplicates per account + provider message id (delivery is at-least-once), and answers
- * with a sealed `sandbox_email_delivery_ack` so the sandbox stops resending.
+ * Takes a sealed `sandbox_email_delivery` (sealed service RPC v3, purpose mail_delivery) from
+ * the paired sandbox, writes the guest-derived content to this host's inbox (the host never
+ * sees raw MIME), deduplicates per account + provider message id (delivery is at-least-once),
+ * and answers with a sealed `sandbox_email_delivery_ack` (purpose mail_delivery_ack) so the
+ * sandbox stops resending. The dispatcher has verified, replay-claimed, decrypted and
+ * acknowledged the envelope before this runs.
  *
  * INV-5: ids and codes in logs; never message content.
  */
 
 import type { HandshakeRecord } from '../../handshake/types'
 import {
-  claimSealedServiceRpcMessage,
-  openServiceRpcPayloadResolvingLocalKey,
-  sealServiceRpcPayloadAuthenticatedResolvingLocalKey,
+  sealServiceRpc,
+  type OpenedServiceRpc,
+  type ServiceRpcHandlerOutcome,
 } from '../../serviceRpc/sealedServiceRpc'
 import {
   SANDBOX_EMAIL_DELIVERY_SCHEMA_VERSION,
-  SANDBOX_EMAIL_DELIVERY_TYPE,
   isSandboxEmailDeliveryShape,
   writeSandboxDeliveryToHostInbox,
   type SandboxDeliveryHostWriter,
@@ -31,12 +32,16 @@ import type { IngestionPollRelayCapsuleContext } from '../ingestionPollTrigger/r
 type DeliveryWire = SandboxEmailDeliveryWire & { trigger_account_id?: string; account_email?: string }
 
 export interface SandboxDeliveryRelayHostDeps {
-  getRecord?: (db: unknown, handshakeId: string) => HandshakeRecord | null | undefined
   writer?: SandboxDeliveryHostWriter
   /** Host account ids with their mailbox address. */
   listAccounts?: () => Promise<Array<{ id: string; email: string }>>
   isDuplicate?: (db: unknown, accountId: string, sourceMessageId: string) => boolean
-  sendAck?: (db: unknown, record: HandshakeRecord, ack: SandboxEmailDeliveryAckWire, ctx: IngestionPollRelayCapsuleContext) => Promise<void>
+  sendAck?: (
+    db: unknown,
+    record: HandshakeRecord,
+    ack: SandboxEmailDeliveryAckWire,
+    ctx: IngestionPollRelayCapsuleContext,
+  ) => Promise<ServiceRpcHandlerOutcome>
   notifyInbox?: () => void
   localDeviceId?: () => string
 }
@@ -84,52 +89,34 @@ async function defaultSendAck(
   ctx: IngestionPollRelayCapsuleContext,
   senderDeviceId: string,
   receiverDeviceId: string,
-): Promise<void> {
-  const sealed = await sealServiceRpcPayloadAuthenticatedResolvingLocalKey(record, {
+): Promise<ServiceRpcHandlerOutcome> {
+  const sealed = sealServiceRpc(db, {
     handshake_id: record.handshake_id,
     sender_device_id: senderDeviceId,
     receiver_device_id: receiverDeviceId,
-    plaintextJson: ack as unknown as Record<string, unknown>,
+    purpose: 'mail_delivery_ack',
+    plaintextJson: ack,
   })
   if (!sealed.ok) {
-    console.warn(`[SandboxDelivery] receipt seal failed. delivery_id=${ack.delivery_id} code=${sealed.code}`)
-    return
+    console.error(`[SandboxDelivery] receipt seal failed. delivery_id=${ack.delivery_id} code=${sealed.code}`)
+    return sealed
   }
   const { sendSealedServiceRpcViaCoordinationRelay } = await import('../ingestionPollTrigger/relaySend')
   const sent = await sendSealedServiceRpcViaCoordinationRelay(db, record, sealed.envelope, { getOidcToken: ctx.getOidcToken })
-  if (!sent.ok) console.warn(`[SandboxDelivery] receipt send failed. delivery_id=${ack.delivery_id} code=${sent.code}`)
+  if (!sent.ok) {
+    console.error(`[SandboxDelivery] receipt send failed. delivery_id=${ack.delivery_id} code=${sent.code}`)
+    return sent
+  }
+  return { ok: true }
 }
 
-/** Dispatch-chain handler on the host: takes `sandbox_email_delivery`, declines the rest. */
-export async function tryHandleSandboxEmailDeliveryRelayCapsule(
+/** Handle an opened `sandbox_email_delivery` on the host. */
+export async function handleSandboxEmailDelivery(
   ctx: IngestionPollRelayCapsuleContext,
+  opened: OpenedServiceRpc,
   deps: SandboxDeliveryRelayHostDeps = {},
-): Promise<boolean> {
-  const { parseSealedServiceRpcEnvelopeFromRelayCapsule } = await import('../ingestionPollTrigger/relayCapsuleHandler')
-  const envelope = parseSealedServiceRpcEnvelopeFromRelayCapsule(ctx.capsule)
-  if (!envelope) return false
-  const getRecord = deps.getRecord ?? (await import('../../handshake/db')).getHandshakeRecord
-  const record = getRecord(ctx.db, envelope.handshake_id)
-  if (!record) return false
-
-  const opened = await openServiceRpcPayloadResolvingLocalKey(record, envelope, { requireAuthenticated: true })
-  if (!opened.ok) return false
-  let inner: unknown
-  try {
-    inner = JSON.parse(opened.plaintextJson)
-  } catch {
-    return false
-  }
-  if (!inner || typeof inner !== 'object' || (inner as { type?: unknown }).type !== SANDBOX_EMAIL_DELIVERY_TYPE) {
-    return false
-  }
-
-  const claimed = claimSealedServiceRpcMessage(envelope)
-  ctx.sendAck([ctx.relayMessageId])
-  if (!claimed.ok) {
-    console.warn(`[SandboxDelivery] replayed delivery envelope dropped. handshake=${envelope.handshake_id}`)
-    return true
-  }
+): Promise<ServiceRpcHandlerOutcome> {
+  const { envelope, record, inner } = opened
 
   // Only an internal, same-principal, ACTIVE pair where the PEER is the sandbox may deliver.
   const gate = assertRecordForServiceRpc(record)
@@ -137,18 +124,22 @@ export async function tryHandleSandboxEmailDeliveryRelayCapsule(
   const roles = deriveInternalHostAiPeerRoles(record, localDeviceId)
   if (!gate.ok || !roles.ok || roles.localRole !== 'host' || roles.peerRole !== 'sandbox') {
     console.warn(`[SandboxDelivery] delivery refused — not from this host's paired sandbox. handshake=${envelope.handshake_id}`)
-    return true
+    return {
+      ok: false,
+      code: gate.ok ? 'E_SANDBOX_DELIVERY_NOT_PAIRED' : gate.code,
+      message: "delivery is accepted only by this sandbox's paired host",
+    }
   }
   if (!isSandboxEmailDeliveryShape(inner) || inner.schema_version !== SANDBOX_EMAIL_DELIVERY_SCHEMA_VERSION) {
     console.warn(`[SandboxDelivery] delivery refused — invalid wire. handshake=${envelope.handshake_id}`)
-    return true
+    return { ok: false, code: 'E_SANDBOX_DELIVERY_INVALID', message: 'invalid sandbox_email_delivery wire' }
   }
   const wire = inner as DeliveryWire
   const pairRecord = gate.record
   const hostDeviceId = roles.localCoordinationDeviceId
   const sandboxDeviceId = roles.peerCoordinationDeviceId
 
-  const reply = async (status: SandboxEmailDeliveryAckWire['status'], reason?: string) => {
+  const reply = async (status: SandboxEmailDeliveryAckWire['status'], reason?: string): Promise<ServiceRpcHandlerOutcome> => {
     const ack: SandboxEmailDeliveryAckWire = {
       type: SANDBOX_EMAIL_DELIVERY_ACK_TYPE,
       schema_version: 1,
@@ -164,8 +155,7 @@ export async function tryHandleSandboxEmailDeliveryRelayCapsule(
   }
 
   if (!wire.depackaged_result?.ok) {
-    await reply('failed', 'depackaged_result_not_ok')
-    return true
+    return reply('failed', 'depackaged_result_not_ok')
   }
 
   let hostAccounts: Array<{ id: string; email: string }> = []
@@ -181,8 +171,7 @@ export async function tryHandleSandboxEmailDeliveryRelayCapsule(
 
   if ((deps.isDuplicate ?? defaultIsDuplicate)(ctx.db, target.accountId, wire.source_message_id)) {
     console.log(`[SandboxDelivery] duplicate delivery — already in inbox. delivery_id=${wire.delivery_id}`)
-    await reply('duplicate')
-    return true
+    return reply('duplicate')
   }
 
   try {
@@ -193,14 +182,14 @@ export async function tryHandleSandboxEmailDeliveryRelayCapsule(
       handshakeId: wire.handshake_id,
     })
     console.log(`[SandboxDelivery] stored via relay. delivery_id=${wire.delivery_id} inbox_row_id=${r.inboxRowId ?? 'null'}`)
-    await reply('stored')
+    const out = await reply('stored')
     ;(deps.notifyInbox ?? defaultNotifyInbox)()
+    return out
   } catch (err) {
     const code = err instanceof Error ? err.message.slice(0, 80) : 'host_write_failed'
     console.warn(`[SandboxDelivery] host write failed. delivery_id=${wire.delivery_id} err=${code}`)
-    await reply('failed', 'host_write_failed')
+    return reply('failed', 'host_write_failed')
   }
-  return true
 }
 
 function defaultNotifyInbox(): void {

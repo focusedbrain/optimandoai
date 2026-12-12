@@ -1,11 +1,11 @@
 /**
- * A3 — sealed relay host poll trigger + pending correlation.
+ * A3 — sealed relay host poll trigger + pending correlation (sealed service RPC v3).
+ *
+ * Real ledgers (serviceRpcV3Pair): the host seals with its handshake ledger, the relay POST is
+ * mocked, and the sandbox ledger opens what was posted.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { x25519 } from '@noble/curves/ed25519'
-import type { HandshakeRecord, PartyIdentity } from '../../../handshake/types'
-import { SEALED_SERVICE_RPC_CAPSULE_TYPE } from '@repo/ingestion-core'
 import {
   sendDedicatedSandboxIngestionPollTrigger,
   DEFAULT_INGESTION_POLL_TRIGGER_TIMEOUT_MS,
@@ -17,17 +17,28 @@ import {
 import {
   _resetHostIngestionPollAcksForTests,
   getLastHostIngestionPollAck,
+  getLastHostIngestionPollAcks,
 } from '../hostAckStore'
-import { openServiceRpcPayload } from '../../../serviceRpc/sealedServiceRpc'
-import { buildSealedServiceRpcRelayCapsule } from '../relaySend'
+import {
+  SEALED_SERVICE_RPC_CAPSULE_TYPE,
+  SealedRpcErrorCode,
+  openServiceRpc,
+  parseSealedServiceRpcEnvelope,
+} from '../../../serviceRpc/sealedServiceRpc'
+import {
+  HOST_DEVICE,
+  PAIR_HID,
+  SAME_PRINCIPAL_PAIR_OVERRIDES,
+  SANDBOX_DEVICE,
+  makeServiceRpcV3Pair,
+} from '../../../serviceRpc/__tests__/serviceRpcV3Pair'
 
 const topologyKind = vi.hoisted(() => ({ value: 'dedicated' as 'single_machine' | 'dedicated' | 'none' }))
 const ownershipState = vi.hoisted(() => ({
   thisNodeRole: 'host' as 'host' | 'sandbox',
   hostShouldReadPoll: false,
 }))
-const listHandshakeRecords = vi.hoisted(() => vi.fn(() => [] as HandshakeRecord[]))
-const getInstanceId = vi.hoisted(() => vi.fn(() => 'dev-ws-1'))
+const getInstanceId = vi.hoisted(() => vi.fn(() => 'dev-host-1'))
 const sendCapsuleViaCoordination = vi.hoisted(() => vi.fn())
 
 vi.mock('../../../handshake/p2pTransport', () => ({
@@ -39,6 +50,8 @@ vi.mock('../../../p2p/p2pConfig', () => ({
     use_coordination: true,
     coordination_url: 'https://relay.test.invalid',
   }),
+  // Read by p2p/coordinationUrlLocalDial on the relay send path; its absence failed every send-path test.
+  isP2pPublishedHostLoopback: () => false,
 }))
 
 vi.mock('../../../handshake/ipc', () => ({
@@ -56,10 +69,6 @@ vi.mock('../../../handshake/sandboxTopologyKind', async (importOriginal) => {
     resolveSandboxTopologyKind: () => topologyKind.value,
   }
 })
-
-vi.mock('../../../handshake/db', () => ({
-  listHandshakeRecords: (...args: unknown[]) => listHandshakeRecords(...args),
-}))
 
 vi.mock('../../../orchestrator/orchestratorModeStore', () => ({
   getInstanceId: () => getInstanceId(),
@@ -80,53 +89,25 @@ vi.mock('../../ingestionOwnership', () => ({
     }),
 }))
 
-function makeX25519Pair() {
-  const priv = x25519.utils.randomPrivateKey()
-  const pub = x25519.getPublicKey(priv)
-  return {
-    privB64: Buffer.from(priv).toString('base64'),
-    pubB64: Buffer.from(pub).toString('base64'),
-  }
-}
-
-const hostKeys = makeX25519Pair()
-const sandboxKeys = makeX25519Pair()
-
-function party(uid: string): PartyIdentity {
-  return { email: 'a@test.dev', wrdesk_user_id: uid, iss: 'https://idp', sub: `sub-${uid}` }
-}
-
-function hostToSandboxRecord(over: Partial<HandshakeRecord> = {}): HandshakeRecord {
-  return {
-    handshake_id: 'hs-dedicated-1',
-    relationship_id: 'rel-1',
-    state: 'ACTIVE',
-    initiator: party('u1'),
-    acceptor: party('u1'),
-    local_role: 'initiator',
-    same_principal: true,
-    internal_coordination_identity_complete: true,
-    internal_coordination_repair_needed: false,
-    initiator_coordination_device_id: 'dev-ws-1',
-    acceptor_coordination_device_id: 'dev-sand-1',
-    initiator_device_role: 'host',
-    acceptor_device_role: 'sandbox',
-    p2p_endpoint: 'http://10.0.0.2:51249/beap/ingest',
-    local_p2p_auth_token: 'host-bearer',
-    counterparty_p2p_token: 'peer-bearer',
-    peer_x25519_public_key_b64: sandboxKeys.pubB64,
-    local_x25519_private_key_b64: hostKeys.privB64,
-    local_x25519_public_key_b64: hostKeys.pubB64,
-    ...over,
-  } as unknown as HandshakeRecord
-}
-
 describe('sendDedicatedSandboxIngestionPollTrigger — sealed relay (A3)', () => {
+  let sandboxDb: any
+  let hostDb: any
+
+  /** Open the capsule posted to the relay on the sandbox ledger. */
+  async function openPostedOnSandbox(callIndex = 0) {
+    const [capsule] = sendCapsuleViaCoordination.mock.calls[callIndex] as [Record<string, unknown>]
+    const opened = await openServiceRpc(sandboxDb, JSON.parse(JSON.stringify(capsule)), { localDeviceId: SANDBOX_DEVICE })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) throw new Error(opened.code)
+    return opened
+  }
+
   beforeEach(() => {
+    ;({ sandboxDb, hostDb } = makeServiceRpcV3Pair(SAME_PRINCIPAL_PAIR_OVERRIDES))
     topologyKind.value = 'dedicated'
+    ownershipState.thisNodeRole = 'host'
     ownershipState.hostShouldReadPoll = false
-    getInstanceId.mockReturnValue('dev-ws-1')
-    listHandshakeRecords.mockReturnValue([hostToSandboxRecord()])
+    getInstanceId.mockReturnValue(HOST_DEVICE)
     sendCapsuleViaCoordination.mockReset()
     sendCapsuleViaCoordination.mockResolvedValue({ success: true, statusCode: 200 })
     _resetHostIngestionPollPendingForTests()
@@ -139,64 +120,66 @@ describe('sendDedicatedSandboxIngestionPollTrigger — sealed relay (A3)', () =>
     _resetHostIngestionPollPendingForTests()
   })
 
-  it('seals ingestion_poll_request and sends opaque relay capsule (not direct HTTP POST)', async () => {
-    const out = await sendDedicatedSandboxIngestionPollTrigger({}, { accountId: 'acc-1' })
+  it('seals ingestion_poll_request and posts the v3 envelope itself as the opaque relay capsule', async () => {
+    const before = Date.now()
+    const out = await sendDedicatedSandboxIngestionPollTrigger(hostDb, { accountId: 'acc-1', timeoutMs: 30_000 })
     expect(out.ok).toBe(true)
     if (!out.ok) return
     expect(out.trigger.pollStatus).toBe('pending')
     expect(out.trigger.fetched).toBe(0)
 
     expect(sendCapsuleViaCoordination).toHaveBeenCalledTimes(1)
-    const [capsule, coordUrl, token, handshakeId] = sendCapsuleViaCoordination.mock.calls[0] as [
+    const [capsule, coordUrl, token, handshakeId, db] = sendCapsuleViaCoordination.mock.calls[0] as [
       Record<string, unknown>,
       string,
       string,
       string,
+      unknown,
     ]
     expect(coordUrl).toBe('https://relay.test.invalid')
     expect(token).toBe('oidc-test-token')
-    expect(handshakeId).toBe('hs-dedicated-1')
-    expect(capsule.capsule_type).toBe(SEALED_SERVICE_RPC_CAPSULE_TYPE)
-    expect(capsule.sender_device_id).toBe('dev-ws-1')
-    expect(capsule.receiver_device_id).toBe('dev-sand-1')
-    expect(capsule).not.toHaveProperty('type', 'ingestion_poll_request')
+    expect(handshakeId).toBe(PAIR_HID)
+    expect(db).toBe(hostDb)
 
-    const sandboxRecord = hostToSandboxRecord({
-      local_x25519_private_key_b64: sandboxKeys.privB64,
-      peer_x25519_public_key_b64: hostKeys.pubB64,
+    // The capsule is exactly a v3 envelope: routing + ciphertext, no inner service type, no plaintext.
+    expect(parseSealedServiceRpcEnvelope(capsule).ok).toBe(true)
+    expect(capsule.capsule_type).toBe(SEALED_SERVICE_RPC_CAPSULE_TYPE)
+    expect(capsule.schema_version).toBe(3)
+    expect(capsule.purpose).toBe('ingestion_poll_request')
+    expect(capsule.sender_device_id).toBe(HOST_DEVICE)
+    expect(capsule.receiver_device_id).toBe(SANDBOX_DEVICE)
+    expect(capsule).not.toHaveProperty('type')
+    const wire = JSON.stringify(capsule)
+    expect(wire).not.toContain('acc-1')
+    expect(wire).not.toContain(out.trigger.requestId)
+    // ttlMs = the trigger timeout.
+    expect(capsule.expires_at as number).toBeGreaterThanOrEqual(before + 30_000)
+    expect(capsule.expires_at as number).toBeLessThanOrEqual(Date.now() + 30_000)
+
+    const opened = await openPostedOnSandbox()
+    expect(opened.innerType).toBe('ingestion_poll_request')
+    expect(opened.inner).toMatchObject({
+      type: 'ingestion_poll_request',
+      account_id: 'acc-1',
+      request_id: out.trigger.requestId,
+      handshake_id: PAIR_HID,
+      sender_device_id: HOST_DEVICE,
+      target_device_id: SANDBOX_DEVICE,
     })
-    const opened = openServiceRpcPayload(sandboxRecord, {
-      envelope_type: SEALED_SERVICE_RPC_CAPSULE_TYPE,
-      schema_version: 1,
-      handshake_id: String(capsule.handshake_id),
-      sender_device_id: String(capsule.sender_device_id),
-      receiver_device_id: String(capsule.receiver_device_id),
-      sender_ephemeral_x25519_pub_b64: String(capsule.sender_ephemeral_x25519_pub_b64),
-      salt_b64: String(capsule.salt_b64),
-      nonce_b64: String(capsule.nonce_b64),
-      ciphertext_b64: String(capsule.ciphertext_b64),
-    })
-    expect(opened.ok).toBe(true)
-    if (!opened.ok) return
-    const inner = JSON.parse(opened.plaintextJson) as Record<string, unknown>
-    expect(inner.type).toBe('ingestion_poll_request')
-    expect(inner.account_id).toBe('acc-1')
-    expect(inner.request_id).toBe(out.trigger.requestId)
 
     const pending = getHostIngestionPollPending(out.trigger.requestId)
     expect(pending?.accountId).toBe('acc-1')
     expect(pending?.startedAt).toBeGreaterThan(0)
   })
 
-  it('sealing failure fails loud — no relay send, no direct fallback', async () => {
-    listHandshakeRecords.mockReturnValue([
-      hostToSandboxRecord({ peer_x25519_public_key_b64: undefined }),
-    ])
-    const out = await sendDedicatedSandboxIngestionPollTrigger({}, { accountId: 'acc-1' })
+  it('sealing failure fails loud — no relay send, no plaintext or direct fallback', async () => {
+    hostDb.prepare('UPDATE handshakes SET peer_kem_keys = NULL WHERE handshake_id = ?').run(PAIR_HID)
+    const out = await sendDedicatedSandboxIngestionPollTrigger(hostDb, { accountId: 'acc-1' })
     expect(out.ok).toBe(false)
     if (out.ok) return
-    expect(out.code).toBe('E_SEALED_RPC_MISSING_PEER_X25519')
+    expect(out.code).toBe(SealedRpcErrorCode.NO_PEER_KEYS)
     expect(sendCapsuleViaCoordination).not.toHaveBeenCalled()
+    expect(getLastHostIngestionPollAcks().size).toBe(0)
   })
 
   it('relay send failure cancels pending and records unreachable on link-down', async () => {
@@ -205,7 +188,7 @@ describe('sendDedicatedSandboxIngestionPollTrigger — sealed relay (A3)', () =>
       error: 'HTTP 503',
       statusCode: 503,
     })
-    const out = await sendDedicatedSandboxIngestionPollTrigger({}, { accountId: 'acc-1' })
+    const out = await sendDedicatedSandboxIngestionPollTrigger(hostDb, { accountId: 'acc-1' })
     expect(out.ok).toBe(false)
     if (out.ok) return
     expect(out.code).toBe('E_INGESTION_POLL_LINK_DOWN')
@@ -213,12 +196,22 @@ describe('sendDedicatedSandboxIngestionPollTrigger — sealed relay (A3)', () =>
     expect(ack?.pollStatus).toBe('trigger_unreachable')
     expect(ack?.requestId).toBeTruthy()
     expect(getHostIngestionPollPending(ack!.requestId)).toBeUndefined()
+    expect((await openPostedOnSandbox()).inner.request_id).toBe(ack!.requestId)
+  })
+
+  it('relay auth rejection cancels pending without recording unreachable', async () => {
+    sendCapsuleViaCoordination.mockResolvedValueOnce({ success: false, error: 'HTTP 401', statusCode: 401 })
+    const out = await sendDedicatedSandboxIngestionPollTrigger(hostDb, { accountId: 'acc-auth' })
+    expect(out).toMatchObject({ ok: false, code: 'E_INGESTION_POLL_AUTH' })
+    const requestId = String((await openPostedOnSandbox()).inner.request_id)
+    expect(getHostIngestionPollPending(requestId)).toBeUndefined()
+    expect(getLastHostIngestionPollAck('acc-auth')).toBeUndefined()
   })
 
   it('pending timeout records unreachable via hostAckStore', async () => {
     vi.useFakeTimers()
     const out = await sendDedicatedSandboxIngestionPollTrigger(
-      {},
+      hostDb,
       { accountId: 'acc-timeout', timeoutMs: 5_000 },
     )
     expect(out.ok).toBe(true)
@@ -229,23 +222,12 @@ describe('sendDedicatedSandboxIngestionPollTrigger — sealed relay (A3)', () =>
     expect(getHostIngestionPollPending(out.trigger.requestId)).toBeUndefined()
     expect(getLastHostIngestionPollAck('acc-timeout')?.pollStatus).toBe('trigger_unreachable')
   })
-})
 
-describe('buildSealedServiceRpcRelayCapsule', () => {
-  it('sets capsule_type for relay routing without exposing inner service type', () => {
-    const capsule = buildSealedServiceRpcRelayCapsule({
-      envelope_type: SEALED_SERVICE_RPC_CAPSULE_TYPE,
-      schema_version: 1,
-      handshake_id: 'hs-1',
-      sender_device_id: 'a',
-      receiver_device_id: 'b',
-      sender_ephemeral_x25519_pub_b64: 'ephemeral',
-      salt_b64: 'salt',
-      nonce_b64: 'nonce',
-      ciphertext_b64: 'cipher',
-    })
-    expect(capsule.capsule_type).toBe(SEALED_SERVICE_RPC_CAPSULE_TYPE)
-    expect(capsule).not.toHaveProperty('type')
+  it('does not trigger when this host reads the mailbox itself', async () => {
+    ownershipState.hostShouldReadPoll = true
+    const out = await sendDedicatedSandboxIngestionPollTrigger(hostDb, { accountId: 'acc-1' })
+    expect(out).toMatchObject({ ok: false, code: 'E_INGESTION_POLL_NOT_APPLICABLE' })
+    expect(sendCapsuleViaCoordination).not.toHaveBeenCalled()
   })
 })
 

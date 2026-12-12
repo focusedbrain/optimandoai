@@ -1,140 +1,96 @@
 /**
- * Host-side handler for inbound sealed Host AI inference REQUEST capsules.
+ * Host-side handler for inbound sealed Host AI inference REQUESTs (purpose host_ai_request).
  *
- * Open (A1) → validate inner type → run local LLM via llama.cpp (hostInferenceExecute.ts) → seal result (A1) → relay send.
+ * The dispatcher (sealedServiceRpcRelayDispatch) has verified, replay-claimed, decrypted and
+ * acknowledged the v3 envelope. Here: policy and role gates → run the local LLM
+ * (hostInferenceExecute.ts) → seal the result with purpose host_ai_response → relay send.
+ * Every refusal is answered: with a sealed host_ai_inference_error_v1 when the request id is
+ * known, otherwise as a typed outcome the dispatcher reports to the sandbox.
  * INV-ENCRYPT: prompt/completion only inside ciphertext; relay never sees plaintext.
- * INV-HOSTAI-FROZEN: trust/role/policy unchanged — only transport swapped.
  */
 
-import { getHandshakeRecord } from '../handshake/db'
 import type { HandshakeRecord } from '../handshake/types'
 import { getInstanceId, isHostMode } from '../orchestrator/orchestratorModeStore'
 import {
-  claimSealedServiceRpcMessage,
-  openServiceRpcPayloadResolvingLocalKey,
-  sealServiceRpcPayloadAuthenticatedResolvingLocalKey,
-  type SealedServiceRpcEnvelope,
+  sealServiceRpc,
+  type OpenedServiceRpc,
+  type ServiceRpcHandlerOutcome,
 } from '../serviceRpc/sealedServiceRpc'
-import {
-  parseSealedServiceRpcEnvelopeFromRelayCapsule,
-  type IngestionPollRelayCapsuleContext,
-} from '../email/ingestionPollTrigger/relayCapsuleHandler'
-import {
-  sendSealedServiceRpcViaCoordinationRelay,
-} from '../email/ingestionPollTrigger/relaySend'
+import type { IngestionPollRelayCapsuleContext } from '../email/ingestionPollTrigger/relayCapsuleHandler'
+import { sendSealedServiceRpcViaCoordinationRelay } from '../email/ingestionPollTrigger/relaySend'
 import { assertRecordForServiceRpc, deriveInternalHostAiPeerRoles } from './policy'
-import { runHostInternalInference, buildHostInferenceErrorWire } from './hostInferenceExecute'
+import { runHostInternalInference } from './hostInferenceExecute'
 import { InternalInferenceErrorCode } from './errors'
 import {
-  HOST_AI_INFERENCE_REQUEST_INNER_TYPE,
   HOST_AI_INFERENCE_RESULT_INNER_TYPE,
   HOST_AI_INFERENCE_ERROR_INNER_TYPE,
   HOST_AI_INFERENCE_RELAY_SCHEMA_VERSION,
   parseHostAiInferenceRequestFromPlaintext,
   assertInferencePayloadWithinCapsuleLimit,
-  isHostAiInferenceRequestRelayInnerType,
   type HostAiInferenceResultRelayWire,
   type HostAiInferenceErrorRelayWire,
 } from './hostAiSealedInferenceRelayWire'
 
 const L = '[HOST_AI_SEALED_INFERENCE_RELAY]'
 
-function innerTypeFromPlaintext(plaintextJson: string): string | null {
-  try {
-    const o = JSON.parse(plaintextJson) as { type?: unknown }
-    return typeof o.type === 'string' ? o.type.trim() : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * Handle one inbound sealed_service_rpc_v1 capsule containing host_ai_inference_request_v1.
- * Host-only. Returns true if consumed (including drops with ack).
- */
-export async function tryHandleHostAiSealedInferenceRequestRelayCapsule(
+export async function handleHostAiSealedInferenceRequest(
   ctx: IngestionPollRelayCapsuleContext,
-): Promise<boolean> {
-  if (!isHostMode()) return false
-
-  const envelope = parseSealedServiceRpcEnvelopeFromRelayCapsule(ctx.capsule)
-  if (!envelope) return false
-
+  opened: OpenedServiceRpc,
+): Promise<ServiceRpcHandlerOutcome> {
+  const { envelope, record } = opened
   const localDeviceId = getInstanceId().trim()
-  if (envelope.receiver_device_id !== localDeviceId) return false
-
-  const record = getHandshakeRecord(ctx.db as any, envelope.handshake_id)
-  if (!record) {
-    console.warn(`${L} drop reason=no_handshake handshake=${envelope.handshake_id}`)
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  const opened = await openServiceRpcPayloadResolvingLocalKey(record, envelope, { requireAuthenticated: true })
-  if (!opened.ok) {
-    console.warn(`${L} drop reason=open_failed code=${opened.code} handshake=${envelope.handshake_id}`)
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  const innerType = innerTypeFromPlaintext(opened.plaintextJson)
-  if (!innerType || !isHostAiInferenceRequestRelayInnerType(innerType)) {
-    return false
-  }
-
-  const claimed = claimSealedServiceRpcMessage(envelope)
-  if (!claimed.ok) {
-    console.warn(`${L} drop reason=replay code=${claimed.code} handshake=${envelope.handshake_id}`)
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  ctx.sendAck([ctx.relayMessageId])
-
-  const ar = assertRecordForServiceRpc(record)
-  if (!ar.ok) {
-    console.warn(`${L} drop reason=policy code=${ar.code} handshake=${envelope.handshake_id}`)
-    return true
-  }
+  const hid = envelope.handshake_id
 
   const parsed = parseHostAiInferenceRequestFromPlaintext(opened.plaintextJson)
   if (!parsed.ok) {
-    console.warn(`${L} drop reason=wire_invalid handshake=${envelope.handshake_id}`)
-    return true
+    console.warn(`${L} refuse reason=wire_invalid handshake=${hid} message_id=${envelope.message_id}`)
+    return { ok: false, code: InternalInferenceErrorCode.MALFORMED_SERVICE_MESSAGE, message: parsed.message }
   }
-
   const req = parsed.wire
   const t0 = Date.now()
 
+  const refuse = async (code: string, message: string, reason: string): Promise<ServiceRpcHandlerOutcome> => {
+    console.warn(`${L} refuse reason=${reason} code=${code} request_id=${req.request_id} handshake=${hid}`)
+    const sent = await sealAndSendInferenceOutcome(ctx, record, localDeviceId, envelope.sender_device_id, {
+      type: HOST_AI_INFERENCE_ERROR_INNER_TYPE,
+      schema_version: HOST_AI_INFERENCE_RELAY_SCHEMA_VERSION,
+      request_id: req.request_id,
+      handshake_id: hid,
+      sender_device_id: localDeviceId,
+      receiver_device_id: envelope.sender_device_id,
+      code,
+      message,
+      retryable: false,
+      duration_ms: Date.now() - t0,
+    })
+    return sent.ok ? { ok: true } : sent
+  }
+
+  // The inner routing must repeat the signed envelope's routing.
+  if (req.handshake_id !== hid || req.sender_device_id !== envelope.sender_device_id || req.receiver_device_id !== localDeviceId) {
+    return refuse(InternalInferenceErrorCode.MALFORMED_SERVICE_MESSAGE, 'inner routing does not match the envelope', 'routing_mismatch')
+  }
+  if (!isHostMode()) {
+    return refuse(InternalInferenceErrorCode.INVALID_INTERNAL_ROLE, 'this device is not in host mode', 'not_host_mode')
+  }
+  const ar = assertRecordForServiceRpc(record)
+  if (!ar.ok) {
+    return refuse(ar.code, 'handshake is not an active, eligible host/sandbox pair', 'policy')
+  }
   if (req.expires_at) {
     const exp = Date.parse(req.expires_at)
     if (!Number.isNaN(exp) && t0 > exp) {
-      console.log(`${L} drop reason=expired request_id=${req.request_id} handshake=${req.handshake_id}`)
-      await sealAndSendInferenceOutcome(ctx.db, ar.record, localDeviceId, envelope.sender_device_id, {
-        type: HOST_AI_INFERENCE_ERROR_INNER_TYPE,
-        schema_version: HOST_AI_INFERENCE_RELAY_SCHEMA_VERSION,
-        request_id: req.request_id,
-        handshake_id: req.handshake_id,
-        sender_device_id: localDeviceId,
-        receiver_device_id: envelope.sender_device_id,
-        code: InternalInferenceErrorCode.REQUEST_EXPIRED,
-        message: 'expired',
-        retryable: false,
-        duration_ms: Date.now() - t0,
-      }, ctx)
-      return true
+      return refuse(InternalInferenceErrorCode.REQUEST_EXPIRED, 'request expired before the host received it', 'expired')
     }
   }
-
   const roles = deriveInternalHostAiPeerRoles(ar.record, localDeviceId)
   if (!roles.ok || roles.localRole !== 'host') {
-    console.warn(`${L} drop reason=role_mismatch handshake=${req.handshake_id}`)
-    return true
+    return refuse(InternalInferenceErrorCode.INVALID_INTERNAL_ROLE, 'this device is not the host of the handshake', 'role_mismatch')
   }
 
-  console.log(`${L} request_received request_id=${req.request_id} handshake=${req.handshake_id}`)
+  console.log(`${L} request_received request_id=${req.request_id} handshake=${hid} message_id=${envelope.message_id}`)
   console.log(
-    `[PHASE3_SEALED_BOUNDARY] host_relay_request_received request_id=${req.request_id} handshake=${req.handshake_id} (sealed relay — not HOST_AI_SESSION_ENSURE)`,
+    `[PHASE3_SEALED_BOUNDARY] host_relay_request_received request_id=${req.request_id} handshake=${hid} (sealed relay — not HOST_AI_SESSION_ENSURE)`,
   )
 
   const inferResult = await runHostInternalInference({
@@ -205,37 +161,40 @@ export async function tryHandleHostAiSealedInferenceRequestRelayCapsule(
     }
   }
 
-  await sealAndSendInferenceOutcome(ctx.db, ar.record, localDeviceId, envelope.sender_device_id, outcome, ctx)
-  console.log(`${L} response_sent request_id=${req.request_id} type=${outcome.type} handshake=${req.handshake_id}`)
+  const sent = await sealAndSendInferenceOutcome(ctx, ar.record, localDeviceId, envelope.sender_device_id, outcome)
+  if (!sent.ok) return sent
+  console.log(`${L} response_sent request_id=${req.request_id} type=${outcome.type} handshake=${hid}`)
   console.log(
     `[PHASE3_SEALED_BOUNDARY] host_inference_complete request_id=${req.request_id} outcome=${outcome.type} duration_ms=${outcome.duration_ms ?? 'n/a'}`,
   )
-  return true
+  return { ok: true }
 }
 
+/** Seal the outcome for the sandbox (purpose host_ai_response) and post it. Failures are typed and logged. */
 async function sealAndSendInferenceOutcome(
-  db: unknown,
+  ctx: IngestionPollRelayCapsuleContext,
   record: HandshakeRecord,
   localDeviceId: string,
   peerDeviceId: string,
   outcome: HostAiInferenceResultRelayWire | HostAiInferenceErrorRelayWire,
-  ctx: IngestionPollRelayCapsuleContext,
-): Promise<void> {
-  const sealed = await sealServiceRpcPayloadAuthenticatedResolvingLocalKey(record, {
+): Promise<ServiceRpcHandlerOutcome> {
+  const sealed = sealServiceRpc(ctx.db, {
     handshake_id: record.handshake_id,
     sender_device_id: localDeviceId,
     receiver_device_id: peerDeviceId,
-    plaintextJson: outcome as unknown as Record<string, unknown>,
+    purpose: 'host_ai_response',
+    plaintextJson: outcome,
   })
   if (!sealed.ok) {
-    console.warn(`${L} seal_failed code=${sealed.code} request_id=${outcome.request_id}`)
-    return
+    console.error(`${L} response_seal_failed code=${sealed.code} request_id=${outcome.request_id} message=${sealed.message}`)
+    return sealed
   }
-
-  const sent = await sendSealedServiceRpcViaCoordinationRelay(db, record, sealed.envelope, {
+  const sent = await sendSealedServiceRpcViaCoordinationRelay(ctx.db, record, sealed.envelope, {
     getOidcToken: ctx.getOidcToken,
   })
   if (!sent.ok) {
-    console.warn(`${L} relay_send_failed code=${sent.code} request_id=${outcome.request_id}`)
+    console.error(`${L} response_relay_send_failed code=${sent.code} request_id=${outcome.request_id} message=${sent.message}`)
+    return sent
   }
+  return { ok: true }
 }

@@ -33,7 +33,7 @@ describe('sandbox egress classification (shared P1/P2 source of truth)', () => {
         'refresh',
         'revoke',
         'sandbox_email_delivery',
-        'sealed_service_rpc_v1',
+        'sealed_service_rpc',
       ].sort(),
     );
   });
@@ -92,21 +92,26 @@ describe('sandbox egress classification (shared P1/P2 source of truth)', () => {
     }
   });
 
-  test('opaque sealed_service_rpc_v1 capsule is allowlisted at relay egress (inner type not visible)', () => {
+  test('opaque sealed_service_rpc capsule is allowlisted at relay egress (inner type not visible)', () => {
     const cls = classifySandboxOutboundCapsule({
-      schema_version: 1,
-      capsule_type: 'sealed_service_rpc_v1',
-      envelope_type: 'sealed_service_rpc_v1',
+      schema_version: 3,
+      capsule_type: 'sealed_service_rpc',
+      envelope_type: 'sealed_service_rpc',
       handshake_id: 'hs-1',
       sender_device_id: 'dev-sand',
       receiver_device_id: 'dev-host',
-      sender_ephemeral_x25519_pub_b64: Buffer.alloc(32, 1).toString('base64'),
-      salt_b64: Buffer.alloc(16, 2).toString('base64'),
-      nonce_b64: Buffer.alloc(12, 3).toString('base64'),
-      ciphertext_b64: Buffer.alloc(32, 4).toString('base64'),
+      message_id: Buffer.alloc(16, 7).toString('base64url'),
+      expires_at: Date.now() + 600_000,
+      purpose: 'host_ai_request',
+      kem: { suite: 'WR-KEM-X25519-MLKEM768-HKDFSHA256-AES256GCM-v1', rkid: 'kid', epk: Buffer.alloc(32, 1).toString('base64url'), ct: Buffer.alloc(1088, 2).toString('base64url') },
+      nonce: Buffer.alloc(12, 3).toString('base64url'),
+      ct: Buffer.alloc(32, 4).toString('base64url'),
+      sig_suite: 'WR-SIG-ED25519-MLDSA65-v1',
+      sig_kid: 'sigkid',
+      sig: { ed25519: Buffer.alloc(64, 5).toString('base64url'), mldsa65: Buffer.alloc(3309, 6).toString('base64url') },
     });
     expect(cls.allowed).toBe(true);
-    expect(cls.type).toBe('sealed_service_rpc_v1');
+    expect(cls.type).toBe('sealed_service_rpc');
   });
 
   test('type-less message-package-shaped body classifies as message_package', () => {

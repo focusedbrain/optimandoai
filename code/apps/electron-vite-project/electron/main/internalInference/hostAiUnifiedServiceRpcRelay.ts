@@ -1,12 +1,12 @@
 /**
- * Outbound Host AI control-plane via sealed_service_rpc_v1 relay (Phase C, flag-gated).
+ * Outbound Host AI control-plane via sealed service RPC v3 relay (purpose host_ai_signal) (Phase C, flag-gated).
  * Replaces POST /beap/p2p-signal only when WRDESK_UNIFIED_SERVICE_RPC_RELAY=1.
  */
 
 import { getHandshakeRecord } from '../handshake/db'
 import type { HandshakeRecord } from '../handshake/types'
+import { sealServiceRpc } from '../serviceRpc/sealedServiceRpc'
 import {
-  sealServiceRpcForRelay,
   sendSealedServiceRpcViaCoordinationRelay,
   type SealedRelayCapsuleSender,
   type SealedRelaySendResult,
@@ -44,7 +44,7 @@ export function isHostAiUnifiedServiceRpcRelayActive(): boolean {
 }
 
 /**
- * Seal p2p_signal_body and POST sealed_service_rpc_v1 to coordination relay.
+ * Seal p2p_signal_body and POST it as a sealed service RPC to the coordination relay.
  * Returns null when unified relay flag is OFF (caller must use legacy /beap/p2p-signal).
  */
 export async function trySendHostAiP2pSignalViaUnifiedRelay(params: {
@@ -78,7 +78,7 @@ export async function trySendHostAiP2pSignalViaUnifiedRelay(params: {
       ok: false,
       status: 0,
       code: ar.code,
-      message: ar.message,
+      message: 'handshake is not an active, eligible host/sandbox pair',
     }
   }
 
@@ -101,10 +101,11 @@ export async function trySendHostAiP2pSignalViaUnifiedRelay(params: {
     }
   }
 
-  const sealed = await sealServiceRpcForRelay(ar.record, {
+  const sealed = sealServiceRpc(params.db, {
     handshake_id: hid,
     sender_device_id: sender,
     receiver_device_id: receiver,
+    purpose: 'host_ai_signal',
     plaintextJson: inner,
   })
   if (!sealed.ok) {

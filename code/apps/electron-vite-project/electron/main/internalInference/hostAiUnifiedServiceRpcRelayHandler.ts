@@ -1,16 +1,12 @@
 /**
- * Inbound sealed_service_rpc_v1 Host AI control-plane (Phase C, flag-gated).
- * Open → validate inner type → dispatch to existing p2p_signal consumer.
+ * Inbound Host AI control-plane over sealed service RPC v3 (purpose host_ai_signal, flag-gated).
+ * The dispatcher has verified, replay-claimed, decrypted and acknowledged the envelope.
+ * Here: pair policy → inner-type gate → inner routing equals the signed envelope's routing →
+ * dispatch to the existing p2p_signal consumer.
  */
 
-import { getHandshakeRecord } from '../handshake/db'
-import type { HandshakeRecord } from '../handshake/types'
-import { getInstanceId } from '../orchestrator/orchestratorModeStore'
-import { claimSealedServiceRpcMessage, openServiceRpcPayloadResolvingLocalKey } from '../serviceRpc/sealedServiceRpc'
-import {
-  parseSealedServiceRpcEnvelopeFromRelayCapsule,
-  type IngestionPollRelayCapsuleContext,
-} from '../email/ingestionPollTrigger/relayCapsuleHandler'
+import type { OpenedServiceRpc, ServiceRpcHandlerOutcome } from '../serviceRpc/sealedServiceRpc'
+import type { IngestionPollRelayCapsuleContext } from '../email/ingestionPollTrigger/relayCapsuleHandler'
 import {
   assertSandboxMayReceiveSealedServiceRpcInnerType,
   isEffectiveSandboxNode,
@@ -20,6 +16,7 @@ import {
   parseHostAiP2pSignalUnifiedRelayWire,
   parseP2pSignalPayloadFromUnifiedRelayBody,
 } from './hostAiUnifiedServiceRpcRelayWire'
+import { assertRecordForServiceRpc } from './policy'
 
 export const HOST_PERMITTED_HOST_AI_UNIFIED_RELAY_INNER_TYPES: ReadonlySet<string> = new Set([
   HOST_AI_P2P_SIGNAL_UNIFIED_RELAY_INNER_TYPE,
@@ -56,17 +53,7 @@ function assertLocalMayReceiveHostAiUnifiedRelayInner(
   return { ok: true }
 }
 
-function parseInnerTypeFromPlaintext(plaintextJson: string): string | null {
-  try {
-    const o = JSON.parse(plaintextJson) as { type?: unknown }
-    return typeof o.type === 'string' ? o.type.trim() : null
-  } catch {
-    return null
-  }
-}
-
 export type HostAiUnifiedRelayHandlerDeps = {
-  getRecord?: (db: unknown, handshakeId: string) => HandshakeRecord | null | undefined
   dispatchP2pSignal?: (
     msg: Record<string, unknown>,
     relayMessageId: string,
@@ -80,94 +67,58 @@ export function _setHostAiUnifiedRelayHandlerDepsForTests(deps: HostAiUnifiedRel
   handlerDepsOverride = deps
 }
 
-/**
- * Handle inbound sealed Host AI control envelope. No-op when unified flag is OFF.
- * @returns true if consumed (including drops with ack)
- */
-export async function tryHandleHostAiUnifiedServiceRpcRelayCapsule(
+const L = '[HOST_AI_UNIFIED_RELAY_IN]'
+
+/** Handle an opened host_ai_signal envelope. Refused while the unified relay flag is off. */
+export async function handleHostAiUnifiedServiceRpc(
   ctx: IngestionPollRelayCapsuleContext,
-): Promise<boolean> {
+  opened: OpenedServiceRpc,
+): Promise<ServiceRpcHandlerOutcome> {
+  const { envelope } = opened
+  const tag = `handshake=${envelope.handshake_id} message_id=${envelope.message_id}`
   const { isUnifiedServiceRpcRelayEnabled } = await import('./unifiedServiceRpcRelayFlags')
   if (!isUnifiedServiceRpcRelayEnabled()) {
-    return false
+    console.warn(`${L} refuse reason=unified_relay_disabled ${tag}`)
+    return { ok: false, code: 'E_HOST_AI_UNIFIED_RELAY_DISABLED', message: 'unified Host AI relay is off on the receiver' }
   }
 
-  const envelope = parseSealedServiceRpcEnvelopeFromRelayCapsule(ctx.capsule)
-  if (!envelope) return false
-
-  const localId = getInstanceId().trim()
-  if (envelope.receiver_device_id !== localId) {
-    return false
+  const ar = assertRecordForServiceRpc(opened.record)
+  if (!ar.ok) {
+    console.warn(`${L} refuse reason=policy code=${ar.code} ${tag}`)
+    return { ok: false, code: ar.code, message: 'handshake is not an active, eligible host/sandbox pair' }
   }
 
-  const getRecord = handlerDepsOverride?.getRecord ?? getHandshakeRecord
-  const record = getRecord(ctx.db, envelope.handshake_id)
-  if (!record) {
-    console.warn(
-      `[HOST_AI_UNIFIED_RELAY_IN] drop reason=no_handshake handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  const opened = await openServiceRpcPayloadResolvingLocalKey(record, envelope, { requireAuthenticated: true })
-  if (!opened.ok) {
-    console.warn(
-      `[HOST_AI_UNIFIED_RELAY_IN] drop reason=open_failed code=${opened.code} handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  const innerType = parseInnerTypeFromPlaintext(opened.plaintextJson)
-  if (!innerType) {
-    console.warn(
-      `[HOST_AI_UNIFIED_RELAY_IN] drop reason=inner_type_missing handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  const gate = assertLocalMayReceiveHostAiUnifiedRelayInner(ctx.db, innerType)
+  const gate = assertLocalMayReceiveHostAiUnifiedRelayInner(ctx.db, opened.innerType)
   if (!gate.ok) {
-    console.warn(
-      `[HOST_AI_UNIFIED_RELAY_IN] drop reason=inner_forbidden inner=${innerType} handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return true
+    console.warn(`${L} refuse reason=inner_forbidden inner=${opened.innerType} ${tag}`)
+    return { ok: false, code: 'E_HOST_AI_UNIFIED_RELAY_FORBIDDEN', message: gate.message }
   }
 
-  const claimed = claimSealedServiceRpcMessage(envelope)
-  if (!claimed.ok) {
-    console.warn(`[HOST_AI_UNIFIED_RELAY_IN] drop reason=replay code=${claimed.code} handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`)
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  let innerParsed: unknown
-  try {
-    innerParsed = JSON.parse(opened.plaintextJson)
-  } catch {
-    ctx.sendAck([ctx.relayMessageId])
-    return true
-  }
-
-  const wire = parseHostAiP2pSignalUnifiedRelayWire(innerParsed)
+  const wire = parseHostAiP2pSignalUnifiedRelayWire(opened.inner)
   if (!wire.ok) {
-    console.warn(
-      `[HOST_AI_UNIFIED_RELAY_IN] drop reason=wire_invalid handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return true
+    console.warn(`${L} refuse reason=wire_invalid ${tag}`)
+    return { ok: false, code: 'E_HOST_AI_UNIFIED_RELAY_INVALID', message: 'p2p signal wire invalid' }
+  }
+
+  // The inner routing (and the handshake named in the p2p body) must repeat the signed envelope's.
+  if (
+    wire.wire.handshake_id !== envelope.handshake_id ||
+    wire.wire.sender_device_id !== envelope.sender_device_id ||
+    wire.wire.receiver_device_id !== envelope.receiver_device_id
+  ) {
+    console.warn(`${L} refuse reason=routing_mismatch ${tag}`)
+    return { ok: false, code: 'E_HOST_AI_UNIFIED_RELAY_INVALID', message: 'inner routing does not match the envelope' }
   }
 
   const payloadParse = parseP2pSignalPayloadFromUnifiedRelayBody(wire.wire.p2p_signal_body)
   if (!payloadParse.ok) {
-    console.warn(
-      `[HOST_AI_UNIFIED_RELAY_IN] drop reason=p2p_body_invalid handshake=${envelope.handshake_id} relay_message_id=${ctx.relayMessageId}`,
-    )
-    ctx.sendAck([ctx.relayMessageId])
-    return true
+    console.warn(`${L} refuse reason=p2p_body_invalid ${tag}`)
+    return { ok: false, code: 'E_HOST_AI_UNIFIED_RELAY_INVALID', message: 'p2p signal body invalid' }
+  }
+  const bodyHid = payloadParse.payload.handshake_id
+  if (bodyHid !== undefined && bodyHid !== envelope.handshake_id) {
+    console.warn(`${L} refuse reason=p2p_body_handshake_mismatch ${tag}`)
+    return { ok: false, code: 'E_HOST_AI_UNIFIED_RELAY_INVALID', message: 'p2p signal names another handshake' }
   }
 
   const dispatch =
@@ -179,9 +130,8 @@ export async function tryHandleHostAiUnifiedServiceRpcRelayCapsule(
     payload: payloadParse.payload,
   }
   console.log(
-    `[HOST_AI_UNIFIED_RELAY_IN] dispatch signal_type=${String(payloadParse.payload.signal_type ?? '?')} handshake=${wire.wire.handshake_id} relay_message_id=${ctx.relayMessageId}`,
+    `${L} dispatch signal_type=${String(payloadParse.payload.signal_type ?? '?')} handshake=${wire.wire.handshake_id} relay_message_id=${ctx.relayMessageId}`,
   )
   dispatch(msg, ctx.relayMessageId, () => ctx.db)
-  ctx.sendAck([ctx.relayMessageId])
-  return true
+  return { ok: true }
 }

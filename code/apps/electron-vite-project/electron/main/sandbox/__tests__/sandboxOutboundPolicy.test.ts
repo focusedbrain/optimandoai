@@ -52,7 +52,7 @@ describe('allowlist (capsule_enqueue) — permitted control-plane / plumbing typ
     'internal_inference_capabilities_request',
     'sandbox_email_delivery',
     'p2p_signal',
-    'sealed_service_rpc_v1',
+    'sealed_service_rpc',
   ]
   test.each(allowed)('permits %s', (capsuleType) => {
     expect(assertSandboxDataEgressAllowed({ operation: 'capsule_enqueue', capsuleType }).ok).toBe(true)
@@ -119,7 +119,7 @@ describe('sealed service-RPC inner type gate (construction-time egress)', () => 
     expect(
       assertSandboxDataEgressAllowed({
         operation: 'capsule_enqueue',
-        capsuleType: 'sealed_service_rpc_v1',
+        capsuleType: 'sealed_service_rpc',
       }).ok,
     ).toBe(true)
   })
