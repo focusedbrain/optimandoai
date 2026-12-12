@@ -145,6 +145,8 @@ export const SealedRpcErrorCode = {
   PURPOSE_MISMATCH: 'E_SEALED_RPC_PURPOSE_MISMATCH',
   INVALID_INPUT: 'E_SEALED_RPC_INVALID_INPUT',
   SEAL_FAILED: 'E_SEALED_RPC_SEAL_FAILED',
+  /** The handshake ledger on this device is not open (vault locked / signed out). */
+  VAULT_LOCKED: 'E_SEALED_RPC_VAULT_LOCKED',
 } as const
 export type SealedRpcErrorCodeValue = (typeof SealedRpcErrorCode)[keyof typeof SealedRpcErrorCode]
 
@@ -323,7 +325,7 @@ export function parseSealedServiceRpcEnvelope(
  * AES-256-GCM over the canonical header, WR-SIG/1 with this side's handshake signer.
  */
 export function sealServiceRpc(db: any, input: SealServiceRpcInput, now: number = Date.now()): SealServiceRpcResult {
-  if (!db) return fail(SealedRpcErrorCode.NO_HANDSHAKE, 'handshake ledger is not open')
+  if (!db) return fail(SealedRpcErrorCode.VAULT_LOCKED, 'vault locked: the handshake ledger is not open')
   const hid = typeof input.handshake_id === 'string' ? input.handshake_id.trim() : ''
   const sender = typeof input.sender_device_id === 'string' ? input.sender_device_id.trim() : ''
   const receiver = typeof input.receiver_device_id === 'string' ? input.receiver_device_id.trim() : ''
@@ -414,7 +416,7 @@ export async function openServiceRpc(db: any, raw: unknown, opts: OpenServiceRpc
   if (!local || envelope.receiver_device_id !== local) {
     return { ...fail(SealedRpcErrorCode.WRONG_RECEIVER, 'envelope is addressed to another device'), envelope }
   }
-  if (!db) return { ...fail(SealedRpcErrorCode.NO_HANDSHAKE, 'handshake ledger is not open'), envelope }
+  if (!db) return { ...fail(SealedRpcErrorCode.VAULT_LOCKED, 'vault locked: the handshake ledger is not open'), envelope }
 
   // 2. handshake
   let record: HandshakeRecord | null

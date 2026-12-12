@@ -7,6 +7,14 @@
 import { getCachedUserInfo } from '../../../src/auth/session'
 import { getCurrentSession } from '../handshake/ipc'
 import { buildLedgerSessionToken, getLedgerDb, openLedger } from '../handshake/ledger'
+import { InternalInferenceErrorCode } from './errors'
+
+/** Typed result for a ledger that is not open: callers report "vault locked", never "no Host paired". */
+export const LEDGER_LOCKED_FAILURE = {
+  ok: false as const,
+  code: InternalInferenceErrorCode.VAULT_LOCKED,
+  message: 'vault locked: the handshake ledger on this device is not open',
+}
 
 export async function getHandshakeDbForInternalInference(): Promise<any | null> {
   let db = getLedgerDb()
@@ -17,8 +25,8 @@ export async function getHandshakeDbForInternalInference(): Promise<any | null> 
         const tok = buildLedgerSessionToken(userInfo.wrdesk_user_id || userInfo.sub, userInfo.iss)
         db = await openLedger(tok)
       }
-    } catch {
-      /* try SSO session */
+    } catch (e) {
+      console.warn(`[HOST_AI_LEDGER] open_from_cached_user_failed reason=${e instanceof Error ? e.message : String(e)}`)
     }
   }
   if (!db) {
@@ -28,10 +36,11 @@ export async function getHandshakeDbForInternalInference(): Promise<any | null> 
         const tok = buildLedgerSessionToken(sess.wrdesk_user_id, sess.iss)
         db = await openLedger(tok)
       }
-    } catch {
-      /* no ledger */
+    } catch (e) {
+      console.warn(`[HOST_AI_LEDGER] open_from_sso_session_failed reason=${e instanceof Error ? e.message : String(e)}`)
     }
   }
+  if (!db) console.warn('[HOST_AI_LEDGER] ledger_not_open (vault locked or signed out)')
   return db ?? null
 }
 

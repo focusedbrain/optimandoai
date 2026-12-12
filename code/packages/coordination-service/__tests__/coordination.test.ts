@@ -1337,6 +1337,54 @@ describe('coordination-service', () => {
     sbxWs.close()
   })
 
+  test('CS_A2_04: a typed error ack for a sealed capsule reaches the sender device; another handshake is refused', async () => {
+    const hsId = 'hs-a2-04'
+    const user = 'spuserA2d'
+    const devHost = 'dev-host-a2d'
+    const devSbx = 'dev-sbx-a2d'
+    await request(port, 'POST', '/beap/register-handshake', {
+      body: JSON.stringify({
+        handshake_id: hsId,
+        initiator_user_id: user,
+        acceptor_user_id: user,
+        initiator_device_id: devHost,
+        acceptor_device_id: devSbx,
+      }),
+      auth: `test-${user}-pro`,
+      contentType: 'application/json',
+    })
+    const hostAcks: Array<Record<string, unknown>> = []
+    const hostWs = await wsConnectWithDevice(port, `test-${user}-pro`, devHost, (data) => {
+      const msg = JSON.parse(data.toString()) as Record<string, unknown>
+      if (msg.type === 'beap_ingest_ack') hostAcks.push(msg)
+    })
+    const relayIds: string[] = []
+    const sbxWs = await wsConnectWithDevice(port, `test-${user}-pro`, devSbx, (data) => {
+      const msg = JSON.parse(data.toString()) as { type?: string; id?: string }
+      if (msg.type === 'capsule' && msg.id) relayIds.push(msg.id)
+    })
+    await new Promise((r) => setTimeout(r, 100))
+    const capsule = sealedServiceRpcCapsule(hsId, devHost, devSbx)
+    const r = await request(port, 'POST', '/beap/capsule', { body: capsule, auth: `test-${user}-pro`, contentType: 'application/json' })
+    expect(r.status).toBe(200)
+    await new Promise((res) => setTimeout(res, 200))
+    expect(relayIds).toHaveLength(1)
+    const messageId = (JSON.parse(capsule) as { message_id: string }).message_id
+
+    // An error ack that names another handshake is dropped by the relay.
+    sbxWs.send(JSON.stringify({ type: 'beap_ingest_ack', relay_id: relayIds[0], handshake_id: 'hs-other', row_id: messageId, status: 'error', reason_code: 'E_SEALED_RPC_BAD_SIGNATURE' }))
+    await new Promise((res) => setTimeout(res, 150))
+    expect(hostAcks).toHaveLength(0)
+
+    sbxWs.send(JSON.stringify({ type: 'beap_ingest_ack', relay_id: relayIds[0], handshake_id: hsId, row_id: messageId, status: 'error', reason_code: 'E_SEALED_RPC_BAD_SIGNATURE' }))
+    sbxWs.send(JSON.stringify({ type: 'ack', ids: [relayIds[0]] }))
+    await new Promise((res) => setTimeout(res, 200))
+    expect(hostAcks).toHaveLength(1)
+    expect(hostAcks[0]).toMatchObject({ handshake_id: hsId, row_id: messageId, status: 'error', reason_code: 'E_SEALED_RPC_BAD_SIGNATURE' })
+    hostWs.close()
+    sbxWs.close()
+  })
+
   test('CS_A2_02: sealed_service_rpc missing sender_device_id → 400', async () => {
     const hsId = 'hs-a2-02'
     const user = 'spuserA2b'

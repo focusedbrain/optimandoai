@@ -5,12 +5,17 @@
  * signer → signature → expiry → persistent replay claim → decrypt → inner type matches purpose),
  * acknowledges it to the relay, and routes it by its signed `purpose` to exactly one flow handler.
  * No handler opens or claims a capsule itself.
+ *
+ * No silent drop: a capsule that cannot be opened, or that a handler refuses without a sealed
+ * answer, is answered to the sender through the relay (`beap_ingest_ack`, status "error", typed
+ * code, row_id = message_id). Only a replayed capsule (already processed once) is acked quietly.
  */
 
 import { getInstanceId } from '../../orchestrator/orchestratorModeStore'
 import {
   isSealedServiceRpcCapsule,
   openServiceRpc,
+  SealedRpcErrorCode,
   type OpenedServiceRpc,
   type ServiceRpcHandlerOutcome,
   type ServiceRpcPurpose,
@@ -47,6 +52,7 @@ const HANDLERS: Readonly<Record<ServiceRpcPurpose, () => Promise<FlowHandler>>> 
 export async function tryHandleSealedServiceRpcRelayCapsule(ctx: IngestionPollRelayCapsuleContext): Promise<void> {
   if (isPlaintextIngestionPollRelayCapsule(ctx.capsule)) {
     console.warn(`${L} rejected plaintext ingestion_poll_* on relay — INV-ENCRYPT requires a sealed service RPC`)
+    rejectToSender(ctx, undefined, 'E_SEALED_RPC_PLAINTEXT_REFUSED')
     ctx.sendAck([ctx.relayMessageId])
     return
   }
@@ -59,15 +65,18 @@ export async function tryHandleSealedServiceRpcRelayCapsule(ctx: IngestionPollRe
     localDeviceId = ''
   }
   const opened = await openServiceRpc(ctx.db, ctx.capsule, { localDeviceId })
-  ctx.sendAck([ctx.relayMessageId])
   if (!opened.ok) {
     const e = opened.envelope
     console.warn(
       `${L} reject code=${opened.code} purpose=${e?.purpose ?? '?'} handshake=${e?.handshake_id ?? '?'} ` +
         `message_id=${e?.message_id ?? '?'} relay_message_id=${ctx.relayMessageId} reason=${opened.message}`,
     )
+    // A replay is a redelivery of a capsule already processed: the sender got its answer then.
+    if (opened.code !== SealedRpcErrorCode.REPLAY) rejectToSender(ctx, e, opened.code)
+    ctx.sendAck([ctx.relayMessageId])
     return
   }
+  ctx.sendAck([ctx.relayMessageId])
 
   const { envelope } = opened
   const tag = `purpose=${envelope.purpose} handshake=${envelope.handshake_id} message_id=${envelope.message_id}`
@@ -81,5 +90,36 @@ export async function tryHandleSealedServiceRpcRelayCapsule(ctx: IngestionPollRe
   }
   if (!outcome.ok) {
     console.warn(`${L} refused code=${outcome.code} ${tag} reason=${outcome.message}`)
+    rejectToSender(ctx, envelope, outcome.code)
   }
+}
+
+const MAX_ROUTING_ID = 128
+
+function routingString(v: unknown): string {
+  return typeof v === 'string' && v.length > 0 && v.length <= MAX_ROUTING_ID ? v : ''
+}
+
+/**
+ * Send the typed negative result to the sender. When the envelope did not parse, its raw
+ * handshake_id / message_id are used; the relay forwards the ack only if the handshake matches
+ * the capsule it routed and the acking identity is the capsule's recipient.
+ */
+function rejectToSender(
+  ctx: IngestionPollRelayCapsuleContext,
+  envelope: { handshake_id: string; message_id: string } | undefined,
+  code: string,
+): void {
+  const handshakeId = envelope?.handshake_id ?? routingString(ctx.capsule.handshake_id)
+  const messageId = envelope?.message_id ?? routingString(ctx.capsule.message_id)
+  if (!handshakeId || !messageId) {
+    console.error(`${L} reject_unroutable code=${code} relay_message_id=${ctx.relayMessageId} (no handshake_id / message_id)`)
+    return
+  }
+  if (!ctx.rejectToSender) {
+    console.error(`${L} reject_not_sent code=${code} message_id=${messageId} (no relay channel)`)
+    return
+  }
+  ctx.rejectToSender({ handshakeId, messageId, code })
+  console.warn(`${L} reject_sent code=${code} handshake=${handshakeId} message_id=${messageId} relay_message_id=${ctx.relayMessageId}`)
 }

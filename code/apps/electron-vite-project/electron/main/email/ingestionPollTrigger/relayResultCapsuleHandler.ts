@@ -17,6 +17,7 @@ import { resolveHostIngestionPollCompletion } from './hostIngestionPollCompletio
 import { resolveHostIngestionPollPending } from './hostPendingStore'
 import type { IngestionPollRelayCapsuleContext } from './relayCapsuleHandler'
 import {
+  INGESTION_POLL_SCHEMA_VERSION,
   isValidIngestionPollBaseEnvelope,
   type IngestionPollErrorWire,
   type IngestionPollResultWire,
@@ -54,6 +55,27 @@ export function mapIngestionPollWireToHostAck(
     held: 0,
     at: Date.now(),
   }
+}
+
+/**
+ * The sandbox rejected the sealed trigger with a typed code (relay error ack): finish the pending
+ * poll as that error, exactly as a sealed `ingestion_poll_error` result would.
+ */
+export function completeHostIngestionPollAsRejected(requestId: string, code: string): boolean {
+  const pending = resolveHostIngestionPollPending(requestId)
+  if (!pending) return false
+  const ack = mapIngestionPollWireToHostAck(pending.accountId, {
+    type: 'ingestion_poll_error',
+    schema_version: INGESTION_POLL_SCHEMA_VERSION,
+    request_id: requestId,
+    code,
+    message: `the sandbox rejected the sealed poll trigger (${code})`,
+  } as IngestionPollErrorWire)
+  recordHostIngestionPollAck(ack)
+  resolveHostIngestionPollCompletion(ack)
+  notifyHostIngestionPollAsyncComplete(ack)
+  console.warn(`[IngestionPollTrigger] host trigger rejected by sandbox. request_id=${requestId} code=${code}`)
+  return true
 }
 
 export type IngestionPollResultRelayHandlerDeps = {

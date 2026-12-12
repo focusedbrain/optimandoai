@@ -1279,6 +1279,15 @@ export async function createServer(config: CoordinationConfig): Promise<{
           if (!relayId || !handshakeId || !rowId || !ackIdentity) return
           const route = store.getCapsuleRelayRoute(relayId)
           if (!route || route.recipientUserId !== ackIdentity.userId) return
+          // The ack must name the handshake of the capsule it answers (a recipient cannot attribute
+          // a typed error to another handshake's sender).
+          if (route.handshakeId !== handshakeId) {
+            console.log(
+              '[RELAY-QUEUE] beap_ingest_ack_rejected',
+              JSON.stringify({ relay_id: relayId, handshake_id: handshakeId, reason: 'handshake_mismatch' }),
+            )
+            return
+          }
           /**
            * Full-claim ack binding [VII.3.8/3.10]: when the registry row for this
            * handshake still exists, the acking connection's (sub, iss) must match a

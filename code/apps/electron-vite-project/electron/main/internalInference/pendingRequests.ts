@@ -47,6 +47,14 @@ export function rejectInternalInferenceByRequestId(requestId: string, err: Error
   return true
 }
 
+/**
+ * Drop a request whose send failed before it left this device; the caller returns the send error
+ * itself. The promise is settled (as an error) so nothing waits on it until the timeout.
+ */
+export function discardInternalInferenceRequest(requestId: string, code: string, message: string): boolean {
+  return resolveInternalInferenceByRequestId(requestId, { kind: 'error', code, message })
+}
+
 /** For tests: clear without resolving */
 export function _resetPendingForTests(): void {
   for (const [, v] of pending) {

@@ -2,6 +2,8 @@
 
 export const InternalInferenceErrorCode = {
   NO_ACTIVE_INTERNAL_HOST_HANDSHAKE: 'NO_ACTIVE_INTERNAL_HOST_HANDSHAKE',
+  /** The handshake ledger on this device is not open (locked / signed out): never reported as "no Host paired". */
+  VAULT_LOCKED: 'VAULT_LOCKED',
   HOST_DIRECT_P2P_UNAVAILABLE: 'HOST_DIRECT_P2P_UNAVAILABLE',
   INVALID_INTERNAL_ROLE: 'INVALID_INTERNAL_ROLE',
   POLICY_FORBIDDEN: 'POLICY_FORBIDDEN',

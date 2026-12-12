@@ -11,6 +11,11 @@ import { getCoordinationOidcToken } from '../../handshake/ipc'
 import { getP2PConfig } from '../../p2p/p2pConfig'
 import { normalizeCoordinationUrlForLocalDial } from '../../p2p/coordinationUrlLocalDial'
 import type { SealedServiceRpcEnvelope } from '../../serviceRpc/sealedServiceRpc'
+import {
+  trackSealedServiceRpcSend,
+  untrackSealedServiceRpcSend,
+  type SealedServiceRpcRejection,
+} from '../../serviceRpc/sealedServiceRpcOutbox'
 
 export type SealedRelaySendResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }
 
@@ -31,6 +36,8 @@ export async function sendSealedServiceRpcViaCoordinationRelay(
   deps: {
     sendCapsule?: SealedRelayCapsuleSender
     getOidcToken?: CoordinationOidcTokenProvider
+    /** Runs if the receiver rejects the capsule with a typed code (relay `beap_ingest_ack`, status error). */
+    onRejected?: (r: SealedServiceRpcRejection) => void
   } = {},
 ): Promise<SealedRelaySendResult> {
   const sendCapsule = deps.sendCapsule ?? sendCapsuleViaCoordination
@@ -55,7 +62,20 @@ export async function sendSealedServiceRpcViaCoordinationRelay(
     }
   }
 
-  const result = await sendCapsule(envelope, coordUrl, token.trim(), record.handshake_id, db)
+  // Tracked before the POST: the receiver's rejection may arrive while the POST is in flight.
+  trackSealedServiceRpcSend(envelope, deps.onRejected)
+  let result: SendCapsuleResult
+  try {
+    result = await sendCapsule(envelope, coordUrl, token.trim(), record.handshake_id, db)
+  } catch (e) {
+    untrackSealedServiceRpcSend(envelope.message_id)
+    return {
+      ok: false,
+      code: 'E_INGESTION_POLL_LINK_DOWN',
+      message: `relay POST failed for sealed service RPC: ${e instanceof Error ? e.message : String(e)}`,
+    }
+  }
+  if (result.localRelayValidationFailed || !result.success) untrackSealedServiceRpcSend(envelope.message_id)
 
   if (result.localRelayValidationFailed) {
     return {

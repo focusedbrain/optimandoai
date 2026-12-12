@@ -62,7 +62,7 @@ export interface SealedRelayPollTriggerDeps {
     db: unknown,
     record: HandshakeRecord,
     envelope: Parameters<typeof sendSealedServiceRpcViaCoordinationRelay>[2],
-    deps?: { sendCapsule?: SealedRelayCapsuleSender },
+    deps?: Parameters<typeof sendSealedServiceRpcViaCoordinationRelay>[3],
   ) => Promise<SealedRelaySendResult>
 }
 
@@ -249,7 +249,13 @@ export async function sendDedicatedSandboxIngestionPollTrigger(
   })
 
   const sendSealedRelay = opts.relayDeps?.sendSealedRelay ?? sendSealedServiceRpcViaCoordinationRelay
-  const sent = await sendSealedRelay(db, record, sealed.envelope, opts.relayDeps)
+  const sent = await sendSealedRelay(db, record, sealed.envelope, {
+    ...opts.relayDeps,
+    // The sandbox could not open or refused the trigger: finish the poll with its typed code now.
+    onRejected: (r) => {
+      void import('./relayResultCapsuleHandler').then((m) => m.completeHostIngestionPollAsRejected(wire.request_id, r.code))
+    },
+  })
   if (!sent.ok) {
     cancelHostIngestionPollPending(wire.request_id)
     const outcome = classifySendFailureOutcome(sent.code)

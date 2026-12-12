@@ -6,7 +6,7 @@
 
 import type { AiProvenance } from '../../../../../packages/shared/src/aiProvenance'
 import { getHandshakeRecord } from '../handshake/db'
-import { getHandshakeDbForInternalInference } from './dbAccess'
+import { getHandshakeDbForInternalInference, LEDGER_LOCKED_FAILURE } from './dbAccess'
 import { InternalInferenceErrorCode } from './errors'
 import {
   assertRecordForServiceRpc,
@@ -43,9 +43,7 @@ export async function runSandboxHostInferenceChat(params: {
   timeoutMs?: number
 }): Promise<SandboxHostChatResult> {
   const db = await getHandshakeDbForInternalInference()
-  if (!db) {
-    return { ok: false, code: InternalInferenceErrorCode.NO_ACTIVE_INTERNAL_HOST_HANDSHAKE, message: 'no db' }
-  }
+  if (!db) return LEDGER_LOCKED_FAILURE
   const hid = String(params.handshakeId ?? '').trim()
   if (!hid) {
     return { ok: false, code: InternalInferenceErrorCode.MALFORMED_SERVICE_MESSAGE, message: 'handshakeId' }

@@ -61,7 +61,8 @@ function mapLocalLlmError(e: unknown): { code: string; message: string } {
     c === 'MODEL_UNAVAILABLE' ||
     c === 'OLLAMA_UNAVAILABLE' ||
     c === 'LOCAL_LLM_UNAVAILABLE' ||
-    c === 'HOST_NO_ACTIVE_LOCAL_LLM'
+    c === 'HOST_NO_ACTIVE_LOCAL_LLM' ||
+    c === 'PAYLOAD_TOO_LARGE'
   ) {
     return { code: c, message: c }
   }
@@ -149,8 +150,28 @@ export async function runHostInternalInference(
     let eff: string | null = null
     try {
       eff = await localLlmManager.getEffectiveChatModelName()
-    } catch {
-      eff = null
+    } catch (e) {
+      // The model lookup itself failed: the local LLM is not reachable (not "no active model").
+      const reason = e instanceof Error ? e.message : String(e)
+      console.warn(`[AI_REQUEST_ERROR] host_effective_model_lookup_failed request_id=${ctx.requestId} reason=${reason}`)
+      return {
+        wire: buildHostInferenceErrorWire(
+          {
+            requestId: ctx.requestId,
+            handshakeId: ctx.handshakeId,
+            hostDeviceId: ctx.hostDeviceId,
+            peerDeviceId: ctx.peerDeviceId,
+          },
+          InternalInferenceErrorCode.LOCAL_LLM_UNAVAILABLE,
+          'local LLM not reachable',
+          t0,
+        ),
+        log: {
+          ...baseLog,
+          duration_ms: Date.now() - t0,
+          error_code: InternalInferenceErrorCode.LOCAL_LLM_UNAVAILABLE,
+        },
+      }
     }
     if (!eff) {
       console.log(

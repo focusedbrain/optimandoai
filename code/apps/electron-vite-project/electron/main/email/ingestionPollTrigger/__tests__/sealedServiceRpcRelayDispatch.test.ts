@@ -100,6 +100,7 @@ describe('tryHandleSealedServiceRpcRelayCapsule (v3 dispatch)', () => {
       ssoSession: { wrdesk_user_id: 'u1' } as never,
       sendAck: vi.fn(),
       getOidcToken: async () => 'tok',
+      rejectToSender: vi.fn(),
     }
   }
 
@@ -185,6 +186,13 @@ describe('tryHandleSealedServiceRpcRelayCapsule (v3 dispatch)', () => {
     expect(ctx.sendAck).toHaveBeenCalledTimes(1)
     expect(ctx.sendAck).toHaveBeenCalledWith(['relay-tampered'])
     expect(totalHandlerCalls()).toBe(0)
+    // Never ack-and-drop: the sender gets the typed code for its message_id.
+    expect(ctx.rejectToSender).toHaveBeenCalledTimes(1)
+    expect(ctx.rejectToSender).toHaveBeenCalledWith({
+      handshakeId: PAIR_HID,
+      messageId: env.message_id,
+      code: 'E_SEALED_RPC_BAD_SIGNATURE',
+    })
   })
 
   it('a changed purpose (re-routing attempt) fails the signature: no handler runs', async () => {
@@ -207,6 +215,9 @@ describe('tryHandleSealedServiceRpcRelayCapsule (v3 dispatch)', () => {
     expect(first.sendAck).toHaveBeenCalledWith(['relay-replay-1'])
     expect(second.sendAck).toHaveBeenCalledTimes(1)
     expect(second.sendAck).toHaveBeenCalledWith(['relay-replay-2'])
+    // A redelivery is not reported to the sender as a failure: the first delivery was processed.
+    expect(first.rejectToSender).not.toHaveBeenCalled()
+    expect(second.rejectToSender).not.toHaveBeenCalled()
   })
 
   it('a capsule addressed to another device reaches no handler', async () => {
@@ -239,6 +250,8 @@ describe('tryHandleSealedServiceRpcRelayCapsule (v3 dispatch)', () => {
     expect(ctx.sendAck).toHaveBeenCalledTimes(1)
     expect(ctx.sendAck).toHaveBeenCalledWith(['relay-legacy'])
     expect(totalHandlerCalls()).toBe(0)
+    // Unparsed envelope: the raw handshake_id is used, but there is no message_id to answer.
+    expect(ctx.rejectToSender).not.toHaveBeenCalled()
   })
 
   it('a handler refusal or exception is contained: one ack, no rethrow', async () => {
@@ -246,11 +259,26 @@ describe('tryHandleSealedServiceRpcRelayCapsule (v3 dispatch)', () => {
     const refused = ctxOn('host', seal('sandbox', 'ingestion_poll_result', { type: 'ingestion_poll_result' }), 'relay-refused')
     await expect(tryHandleSealedServiceRpcRelayCapsule(refused)).resolves.toBeUndefined()
     expect(refused.sendAck).toHaveBeenCalledTimes(1)
+    expect(refused.rejectToSender).toHaveBeenCalledWith(expect.objectContaining({ handshakeId: PAIR_HID, code: 'E_X' }))
 
     handlers.ingestion_poll_result.mockRejectedValueOnce(new Error('boom'))
     const thrown = ctxOn('host', seal('sandbox', 'ingestion_poll_result', { type: 'ingestion_poll_result' }), 'relay-thrown')
     await expect(tryHandleSealedServiceRpcRelayCapsule(thrown)).resolves.toBeUndefined()
     expect(thrown.sendAck).toHaveBeenCalledTimes(1)
+    expect(thrown.rejectToSender).toHaveBeenCalledWith(expect.objectContaining({ code: 'E_SEALED_RPC_HANDLER_FAILED' }))
     expect(handlers.ingestion_poll_result).toHaveBeenCalledTimes(2)
+  })
+
+  it('a capsule that cannot be opened because the ledger is not open answers vault locked', async () => {
+    const env = seal('sandbox', 'ingestion_poll_result', { type: 'ingestion_poll_result', request_id: 'req-locked' })
+    const ctx = { ...ctxOn('host', env, 'relay-locked'), db: null }
+    await tryHandleSealedServiceRpcRelayCapsule(ctx)
+    expect(ctx.sendAck).toHaveBeenCalledWith(['relay-locked'])
+    expect(ctx.rejectToSender).toHaveBeenCalledWith({
+      handshakeId: PAIR_HID,
+      messageId: env.message_id,
+      code: 'E_SEALED_RPC_VAULT_LOCKED',
+    })
+    expect(totalHandlerCalls()).toBe(0)
   })
 })

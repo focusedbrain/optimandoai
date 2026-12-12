@@ -43,6 +43,11 @@ export type IngestionPollRelayCapsuleContext = {
   ssoSession: SSOSession
   sendAck: (ids: string[]) => void
   getOidcToken: () => Promise<string | null>
+  /**
+   * Tell the sender, through the relay, that its capsule was not processed: WS `beap_ingest_ack`
+   * with status "error", the typed code, and row_id = the envelope's message_id.
+   */
+  rejectToSender?: (r: { handshakeId: string; messageId: string; code: string }) => void
 }
 
 export type IngestionPollRelayHandlerDeps = {

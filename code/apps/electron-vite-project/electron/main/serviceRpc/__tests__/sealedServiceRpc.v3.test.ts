@@ -232,9 +232,17 @@ describe('sealed service RPC v3 — open (receiver order)', () => {
     })
   })
 
-  it('rejects when the ledger is not open', async () => {
+  it('a ledger that is not open is reported as vault locked (never as a missing handshake)', async () => {
     const { sandboxDb } = makeServiceRpcV3Pair()
     const r = await openServiceRpc(null, sealRequest(sandboxDb), { localDeviceId: HOST_DEVICE })
-    expect(r.ok).toBe(false)
+    expect(r).toMatchObject({ ok: false, code: SealedRpcErrorCode.VAULT_LOCKED })
+    const s = sealServiceRpc(null, {
+      handshake_id: PAIR_HID,
+      sender_device_id: SANDBOX_DEVICE,
+      receiver_device_id: HOST_DEVICE,
+      purpose: 'host_ai_request',
+      plaintextJson: hostAiRequestInner('req-locked'),
+    })
+    expect(s).toMatchObject({ ok: false, code: SealedRpcErrorCode.VAULT_LOCKED })
   })
 })

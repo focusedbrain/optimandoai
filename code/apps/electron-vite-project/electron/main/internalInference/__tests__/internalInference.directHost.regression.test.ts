@@ -479,7 +479,7 @@ describe('runSandboxHostInferenceChat (Sandbox entry)', () => {
     isHostModeMock.mockReturnValue(false)
   })
 
-  it('stale or unavailable DB: no ledger returns no-active handshake / no db', async () => {
+  it('ledger not open: returns VAULT_LOCKED (never "no Host paired")', async () => {
     dbGet.mockImplementationOnce(() => Promise.resolve(null))
     const { runSandboxHostInferenceChat } = await import('../sandboxHostChat')
     const r = await runSandboxHostInferenceChat({
@@ -488,7 +488,7 @@ describe('runSandboxHostInferenceChat (Sandbox entry)', () => {
     })
     expect(r.ok).toBe(false)
     if (!r.ok) {
-      expect(r.code).toBe(InternalInferenceErrorCode.NO_ACTIVE_INTERNAL_HOST_HANDSHAKE)
+      expect(r.code).toBe(InternalInferenceErrorCode.VAULT_LOCKED)
     }
   })
 })

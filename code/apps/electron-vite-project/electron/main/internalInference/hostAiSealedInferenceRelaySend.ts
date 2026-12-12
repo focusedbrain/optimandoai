@@ -9,7 +9,7 @@ import { randomUUID } from 'crypto'
 import { getHandshakeRecord } from '../handshake/db'
 import { sealServiceRpc } from '../serviceRpc/sealedServiceRpc'
 import { sendSealedServiceRpcViaCoordinationRelay } from '../email/ingestionPollTrigger/relaySend'
-import { getHandshakeDbForInternalInference } from './dbAccess'
+import { getHandshakeDbForInternalInference, LEDGER_LOCKED_FAILURE } from './dbAccess'
 import { getInstanceId } from '../orchestrator/orchestratorModeStore'
 import {
   assertRecordForServiceRpc,
@@ -17,7 +17,9 @@ import {
 } from './policy'
 import { InternalInferenceErrorCode } from './errors'
 import {
+  discardInternalInferenceRequest,
   registerInternalInferenceRequest,
+  resolveInternalInferenceByRequestId,
   type PendingResult,
 } from './pendingRequests'
 import { assertSandboxMaySealServiceRpcInnerType } from '../sandbox/sandboxOutboundPolicy'
@@ -48,9 +50,7 @@ export async function sendSealedHostAiInferenceRequest(params: {
   }
 
   const db = await getHandshakeDbForInternalInference()
-  if (!db) {
-    return { ok: false, code: InternalInferenceErrorCode.NO_ACTIVE_INTERNAL_HOST_HANDSHAKE, message: 'no db' }
-  }
+  if (!db) return LEDGER_LOCKED_FAILURE
 
   const record = getHandshakeRecord(db, hid)
   const ar = assertRecordForServiceRpc(record)
@@ -120,11 +120,23 @@ export async function sendSealedHostAiInferenceRequest(params: {
 
   const promise = registerInternalInferenceRequest(requestId, params.timeoutMs)
 
-  const sent = await sendSealedServiceRpcViaCoordinationRelay(db, ar.record, sealed.envelope, {})
+  const sent = await sendSealedServiceRpcViaCoordinationRelay(db, ar.record, sealed.envelope, {
+    // The Host could not open or refused the request without a sealed answer: fail the request
+    // with the Host's typed code now instead of waiting for the timeout.
+    onRejected: (r) => {
+      console.error(`${L} rejected_by_host request_id=${requestId} code=${r.code} handshake=${hid} message_id=${r.messageId}`)
+      resolveInternalInferenceByRequestId(requestId, {
+        kind: 'error',
+        code: r.code,
+        message: `the Host rejected the sealed request (${r.code})`,
+      })
+    },
+  })
   if (!sent.ok) {
-    console.log(
+    console.error(
       `[PHASE3_SEALED_BOUNDARY] sandbox_relay_post_failed handshake=${hid} request_id=${requestId} code=${sent.code}`,
     )
+    discardInternalInferenceRequest(requestId, sent.code, sent.message)
     return { ok: false, code: sent.code, message: sent.message }
   }
 

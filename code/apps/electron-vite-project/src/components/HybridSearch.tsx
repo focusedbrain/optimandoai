@@ -701,6 +701,8 @@ export default function HybridSearch({
   const lastAccountKeyForOrchRef = useRef(accountKeyFromSession())
   const isFirstOrchListRef = useRef(true)
   const lastInferenceTargetFetchAtRef = useRef(0)
+  /** Main reported the handshake ledger closed: Host targets are unknown, not absent (vault locked). */
+  const hostLedgerLockedRef = useRef(false)
   const hostRefreshFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [hostRefreshFeedback, setHostRefreshFeedback] = useState<HostRefreshFeedback | null>(null)
   const [inferenceSelectionPersistError, setInferenceSelectionPersistError] = useState<string | null>(null)
@@ -860,6 +862,7 @@ export default function HybridSearch({
               }))
       const { local, host, final } = countMergedModelList(models)
       const hadMeta = Boolean(withHost.inferenceRefreshMeta?.hadCapabilitiesProbed)
+      hostLedgerLockedRef.current = withHost.inferenceRefreshMeta?.ledgerLocked === true
       const hadCap = path === 'list_fallback' ? true : hadMeta
       logInferenceTargetRefreshFromLoad(reason, hadCap, local, host, final)
       lastInferenceTargetFetchAtRef.current = Date.now()
@@ -1428,6 +1431,15 @@ export default function HybridSearch({
     const hasLocal = availableModels.some((m) => m.type === 'local')
     const hostActivePreferred =
       getHostActiveModelIdFromModels(availableModels) ?? getHostActiveModelIdFromTargets(hostInf.inferenceTargets)
+    if (stored && stored.kind === 'host_internal' && hostLedgerLockedRef.current) {
+      // Never "Host unavailable" / cleared while the ledger is closed: keep the saved Host model and
+      // restore it once the ledger is open again (the next model load re-runs this effect).
+      console.log('[ORCH_MODEL_RESTORE] host_selection_kept reason=vault_locked')
+      setInferenceSelectionPersistError(
+        'Vault locked. The handshake ledger on this device is not open, so the Host model cannot be used yet. Sign in and unlock the vault.',
+      )
+      return
+    }
     if (stored && stored.selectionSource === 'user') {
       const v = validateStoredSelectionForOrchestratorWithDiagnostics(
         stored,

@@ -36,6 +36,38 @@ export function resolveChatInferenceKind(
 const HOST_AI_ENCRYPTED_ONLY_TEXT =
   'Host AI · this model route is not available. Host AI between devices runs only over the encrypted connection; use Refresh (↻) in the model menu or pick another model.'
 
+/** Typed codes for a sealed request the peer could not open or refused (relay error ack). */
+const SEALED_RPC_PEER_TEXT: Readonly<Record<string, string>> = (() => {
+  const keys =
+    'The Host could not verify this encrypted request: the pairing keys do not match. Pair the Host again, then select a Host model again here.'
+  const clock =
+    'The encrypted request was outside its valid time window on the Host. Check that the clocks of both devices are correct, then try again.'
+  const broken = 'The Host could not read this encrypted request. Try again; if it keeps failing, update both devices to the same build.'
+  return {
+    E_SEALED_RPC_NO_HANDSHAKE: 'The Host does not have this pairing. Pair the Host again, then select a Host model again here.',
+    E_SEALED_RPC_NO_PEER_KEYS: keys,
+    E_SEALED_RPC_NO_LOCAL_KEYS: keys,
+    E_SEALED_RPC_SIGNER_MISMATCH: keys,
+    E_SEALED_RPC_BAD_SIGNATURE: keys,
+    E_SEALED_RPC_DECRYPT_FAILED: keys,
+    E_SEALED_RPC_WRONG_RECEIVER: 'The encrypted request reached a device that is not its Host. Pair the Host again, then try again.',
+    E_SEALED_RPC_EXPIRED: clock,
+    E_SEALED_RPC_NOT_YET_VALID: clock,
+    E_SEALED_RPC_MALFORMED: broken,
+    E_SEALED_RPC_PURPOSE_MISMATCH: broken,
+    E_SEALED_RPC_INVALID_INPUT: broken,
+    E_SEALED_RPC_PLAINTEXT_REFUSED: broken,
+    E_SEALED_RPC_REJECTED_BY_PEER: broken,
+    E_SEALED_RPC_SEAL_FAILED: 'This request could not be encrypted for the Host. Try again; if it keeps failing, pair the Host again.',
+    E_SEALED_RPC_REPLAY_STORE_UNAVAILABLE: 'The Host could not record this request (its handshake ledger is busy or unavailable). Try again.',
+    E_SEALED_RPC_HANDLER_FAILED: 'The Host failed while handling this request. Try again.',
+    E_INGESTION_POLL_RELAY_UNAVAILABLE: 'The coordination relay is not configured on this device, so the Host cannot be reached. Check the relay settings.',
+    E_INGESTION_POLL_AUTH: 'The coordination relay refused this device (sign-in expired or not allowed). Sign in again, then try again.',
+    E_INGESTION_POLL_PROTOCOL: 'The encrypted request was refused before sending. Update both devices to the same build, then try again.',
+    E_INGESTION_POLL_LINK_DOWN: 'The coordination relay could not be reached. Check the network connection, then try again.',
+  }
+})()
+
 export function formatInternalInferenceErrorCode(
   code: string | undefined,
   messageFallback?: string,
@@ -74,6 +106,11 @@ export function formatInternalInferenceErrorCode(
     REQUEST_EXPIRED: 'The request expired. Try again.',
     PROVIDER_BUSY: 'The model on your Host is busy. Try again in a few seconds.',
     NO_ACTIVE_INTERNAL_HOST_HANDSHAKE: 'No Host is paired for this account. In Settings, pair a Host, then select a Host model again here.',
+    /** This device's handshake ledger is not open — never shown as "no Host paired". */
+    VAULT_LOCKED: 'Vault locked. The handshake ledger on this device is not open. Sign in and unlock the vault, then try again.',
+    E_SEALED_RPC_VAULT_LOCKED:
+      'Vault locked on the Host. The Host could not open your encrypted request because its handshake ledger is not open. Unlock the vault on the Host, then try again.',
+    ...SEALED_RPC_PEER_TEXT,
     /** Former direct LAN lane (`ollama_direct`, plain HTTP): permanently off; any stale code gets one neutral text. */
     OLLAMA_DIRECT_INVALID_ENDPOINT: HOST_AI_ENCRYPTED_ONLY_TEXT,
     OLLAMA_DIRECT_CHAT_UNREACHABLE: HOST_AI_ENCRYPTED_ONLY_TEXT,

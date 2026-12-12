@@ -80,7 +80,7 @@ export type ComputeHandshakeAvailableModelsResult =
       models: HandshakeUiModelRow[]
       ledgerProvesInternalSandboxToHost: boolean
       hostInferenceTargets?: unknown[]
-      inferenceRefreshMeta?: { hadCapabilitiesProbed: boolean }
+      inferenceRefreshMeta?: { hadCapabilitiesProbed: boolean; ledgerLocked?: true }
     }
   | { success: false; error: string; models: [] }
 
@@ -146,7 +146,7 @@ export async function computeHandshakeAvailableModels(
 
     const hostForChat: Extract<HandshakeUiModelRow, { type: 'host_internal' }>[] = []
     let hostInferenceTargetsOut: unknown[] | undefined
-    let inferenceRefreshMeta: { hadCapabilitiesProbed: boolean } | undefined
+    let inferenceRefreshMeta: { hadCapabilitiesProbed: boolean; ledgerLocked?: true } | undefined
     if (mergeHostInternalInference) {
       try {
         const h = await listSandboxHostInternalInferenceTargets()
@@ -325,7 +325,7 @@ export async function computeHandshakeAvailableModels(
 /** Attach unified WR Chat registry rows to Ollama status (extension + HTTP GET `/api/llm/status`). */
 export async function augmentOllamaStatusWithWrChatModels(
   status: LocalLlmStatus,
-): Promise<LocalLlmStatus & { wrChatAvailableModels?: WrChatAvailableModelRow[] }> {
+): Promise<LocalLlmStatus & { wrChatAvailableModels?: WrChatAvailableModelRow[]; hostLedgerLocked?: true }> {
   try {
     const gav = await computeHandshakeAvailableModels({
       reuseLocalModels: status.modelsInstalled,
@@ -339,7 +339,13 @@ export async function augmentOllamaStatusWithWrChatModels(
     console.log(
       `[LLM_STATUS_WR_CHAT_REGISTRY] local_ollama=${locals} host_cross=${hosts} cloud=${clouds} active_local=${status.activeModel ?? ''}`,
     )
-    return { ...status, wrChatAvailableModels }
+    // Host rows are unknown (not absent) while the handshake ledger is closed: surfaces keep a Host
+    // selection and the send path reports "vault locked".
+    const hostLedgerLocked =
+      gav.inferenceRefreshMeta?.ledgerLocked === true ||
+      !(await (await import('../internalInference/dbAccess')).getHandshakeDbForInternalInference())
+    if (hostLedgerLocked) console.warn('[LLM_STATUS_WR_CHAT_REGISTRY] host_rows_unknown reason=vault_locked')
+    return { ...status, wrChatAvailableModels, ...(hostLedgerLocked ? { hostLedgerLocked: true as const } : {}) }
   } catch (e: unknown) {
     console.warn('[LLM_STATUS_WR_CHAT_REGISTRY] merge_failed', (e as Error)?.message ?? e)
     return status

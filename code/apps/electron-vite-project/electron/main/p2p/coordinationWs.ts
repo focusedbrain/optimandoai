@@ -45,6 +45,7 @@ import { notifyBeapDeliveryAck } from './beapDeliveryAck'
 import { postPeerDeliveryAckToSender } from './peerDeliveryAck'
 import { SEALED_SERVICE_RPC_CAPSULE_TYPE, handshakeRoutingView } from '@repo/ingestion-core'
 import { tryHandleSealedServiceRpcRelayCapsule } from '../email/ingestionPollTrigger/sealedServiceRpcRelayDispatch'
+import { handleSealedServiceRpcRejection } from '../serviceRpc/sealedServiceRpcOutbox'
 
 /** Send JSON on the open coordination WS (recipient → relay → sender ingest ack). */
 let _coordinationWsJsonSender: ((payload: Record<string, unknown>) => boolean) | null = null
@@ -54,10 +55,16 @@ export function publishBeapIngestAckOverCoordinationRelay(opts: {
   handshakeId: string
   rowId: string
   status?: 'ok' | 'error'
-  reasonCode?: ReasonCode
+  /** A capability-broker ReasonCode, or a typed sealed service RPC code (E_SEALED_RPC_*, flow codes). */
+  reasonCode?: ReasonCode | string
   retryable?: boolean
 }): void {
-  if (!_coordinationWsJsonSender) return
+  if (!_coordinationWsJsonSender) {
+    console.error(
+      `[BEAP_DELIVERY] coordination_ingest_ack_not_sent (no open coordination socket) relayId=${opts.relayId} handshake=${opts.handshakeId} rowId=${opts.rowId} status=${opts.status ?? 'ok'}`,
+    )
+    return
+  }
   const ok = _coordinationWsJsonSender({
     type: 'beap_ingest_ack',
     relay_id: opts.relayId,
@@ -955,6 +962,10 @@ export function createCoordinationWsClient(
             }
             const hid = typeof ackMsg.handshake_id === 'string' ? ackMsg.handshake_id.trim() : ''
             const rowId = typeof ackMsg.row_id === 'string' ? ackMsg.row_id.trim() : ''
+            // A peer rejected one of our sealed service RPC capsules (row_id = its message_id).
+            if (hid && rowId && ackMsg.status === 'error' && handleSealedServiceRpcRejection(hid, rowId, ackMsg.reason_code)) {
+              return
+            }
             if (hid && rowId) {
               const ackStatus = ackMsg.status === 'error' ? 'error' : 'ok'
               const reasonCode =
@@ -1083,6 +1094,14 @@ export function createCoordinationWsClient(
                 ssoSession,
                 sendAck,
                 getOidcToken,
+                rejectToSender: (r) =>
+                  publishBeapIngestAckOverCoordinationRelay({
+                    relayId: String(msg.id),
+                    handshakeId: r.handshakeId,
+                    rowId: r.messageId,
+                    status: 'error',
+                    reasonCode: r.code,
+                  }),
               }).catch((err) => {
                 console.error(
                   '[Coordination] Sealed service-RPC handler failed:',

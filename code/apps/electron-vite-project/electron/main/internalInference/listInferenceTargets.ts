@@ -1655,7 +1655,7 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
   ok: true
   targets: HostInternalInferenceListItem[]
   /** Set when at least one target row called Host (direct P2P capabilities) this run. */
-  refreshMeta: { hadCapabilitiesProbed: boolean }
+  refreshMeta: { hadCapabilitiesProbed: boolean; ledgerLocked?: true }
 }> {
   const mainMode = getOrchestratorMode().mode
   console.log(
@@ -1686,7 +1686,8 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
     console.log(`${L} rejected reason=DB_UNAVAILABLE (ledger not open; check SSO / session)`)
     console.log(`${L} list_empty reason=handshake_db_unavailable`)
     console.log(`${L} list_done count=0`)
-    return { ok: true, targets: [], refreshMeta: { hadCapabilitiesProbed: false } }
+    // Not "no Host paired": the list is unknown while the ledger is closed (vault locked).
+    return { ok: true, targets: [], refreshMeta: { hadCapabilitiesProbed: false, ledgerLocked: true } }
   }
 
   const currentSession = getCurrentSession()

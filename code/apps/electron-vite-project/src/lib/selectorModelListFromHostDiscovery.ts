@@ -52,7 +52,7 @@ export type FetchSelectorModelListResult = {
     success?: boolean
     models?: unknown[]
     hostInferenceTargets?: HostInferenceTargetRow[]
-    inferenceRefreshMeta?: { hadCapabilitiesProbed?: boolean }
+    inferenceRefreshMeta?: { hadCapabilitiesProbed?: boolean; ledgerLocked?: boolean }
   }
   models: SelectorAvailableModel[]
   /** What to pass to `useSandboxHostInference` gav (same as HybridSearch `gavHostTargets`). */

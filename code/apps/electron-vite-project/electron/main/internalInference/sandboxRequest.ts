@@ -5,7 +5,7 @@
 
 import { isSandboxMode } from '../orchestrator/orchestratorModeStore'
 import { getHandshakeRecord } from '../handshake/db'
-import { getHandshakeDbForInternalInference } from './dbAccess'
+import { getHandshakeDbForInternalInference, LEDGER_LOCKED_FAILURE } from './dbAccess'
 import { InternalInferenceErrorCode } from './errors'
 import {
   assertRecordForServiceRpc,
@@ -18,9 +18,7 @@ export type SandboxPongTestResult =
 
 export async function runSandboxPongTestFromHostHandshake(handshakeId: string): Promise<SandboxPongTestResult> {
   const db = await getHandshakeDbForInternalInference()
-  if (!db) {
-    return { ok: false, code: InternalInferenceErrorCode.NO_ACTIVE_INTERNAL_HOST_HANDSHAKE, message: 'no db' }
-  }
+  if (!db) return LEDGER_LOCKED_FAILURE
   const hid = typeof handshakeId === 'string' ? handshakeId.trim() : ''
   if (!hid) {
     return { ok: false, code: InternalInferenceErrorCode.MALFORMED_SERVICE_MESSAGE, message: 'handshakeId' }

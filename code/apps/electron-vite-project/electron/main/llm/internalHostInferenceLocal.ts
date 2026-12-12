@@ -153,7 +153,18 @@ export async function runInternalHostLocalLlmInference(
       signal: ac.signal,
     })
     if (!response.ok) {
-      throw new Error(`Local LLM HTTP ${response.status}`)
+      // Typed by status: a too-long prompt (400/413, context overflow) is not "LLM unavailable".
+      const detail = (await response.text().catch(() => '')).slice(0, 300)
+      const code =
+        response.status === 400 || response.status === 413
+          ? 'PAYLOAD_TOO_LARGE'
+          : response.status === 502 || response.status === 503 || response.status === 504
+            ? 'LOCAL_LLM_UNAVAILABLE'
+            : 'INTERNAL_INFERENCE_FAILED'
+      console.warn(`[HOST_LOCAL_LLM] http_error status=${response.status} code=${code} detail=${JSON.stringify(detail)}`)
+      const err = new Error(`Local LLM HTTP ${response.status}`)
+      ;(err as any).code = code
+      throw err
     }
     const data = (await response.json()) as {
       model?: string
@@ -193,8 +204,12 @@ export async function runInternalHostLocalLlmInference(
     if (params.signal.aborted || (e as Error)?.name === 'AbortError') {
       throw new InboxLlmTimeoutError(`internal inference exceeded ${params.timeoutMs}ms`)
     }
+    const typed = (e as { code?: unknown })?.code
+    if (typed === 'PAYLOAD_TOO_LARGE' || typed === 'LOCAL_LLM_UNAVAILABLE' || typed === 'INTERNAL_INFERENCE_FAILED') {
+      throw e
+    }
     const msg = (e as Error)?.message ?? String(e)
-    if (/fetch|ECONNREFUSED|Failed to fetch|network|HTTP/i.test(msg)) {
+    if (/fetch|ECONNREFUSED|Failed to fetch|network/i.test(msg)) {
       const err = new Error('LOCAL_LLM_UNAVAILABLE')
       ;(err as any).code = 'LOCAL_LLM_UNAVAILABLE'
       throw err

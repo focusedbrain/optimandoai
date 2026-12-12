@@ -25,6 +25,7 @@ import { randomUUID } from 'crypto'
 import { app } from 'electron'
 import { getInstanceId } from '../../orchestrator/orchestratorModeStore'
 import type { HandshakeRecord } from '../../handshake/types'
+import type { SealedServiceRpcRejection } from '../../serviceRpc/sealedServiceRpcOutbox'
 import type { DepackageEmailResult } from '../../depackaging-microvm/emailDepackage'
 import {
   SANDBOX_EMAIL_DELIVERY_SCHEMA_VERSION,
@@ -151,6 +152,7 @@ export interface SealedRelayDeliveryDeps {
     db: unknown,
     record: HandshakeRecord,
     envelope: SealedServiceRpcEnvelope,
+    opts?: { onRejected?: (r: SealedServiceRpcRejection) => void },
   ) => Promise<{ ok: true } | { ok: false; code: string; message: string }>
   localDeviceId?: () => string
   now?: () => number
@@ -226,7 +228,20 @@ export async function deliverDepackagedMailViaSealedRelay(
   }
 
   const send = deps.sendSealedRelay ?? defaultSendSealedRelay
-  const sent = await send(args.db, record, sealed.envelope)
+  const sent = await send(args.db, record, sealed.envelope, {
+    // The host could not open or refused the delivery: keep the message eligible for resend.
+    onRejected: (r) =>
+      applySandboxEmailDeliveryAck({
+        type: SANDBOX_EMAIL_DELIVERY_ACK_TYPE,
+        schema_version: 1,
+        delivery_id: wire.delivery_id,
+        handshake_id: record.handshake_id,
+        account_id: args.readAccountId,
+        source_message_id: msg.id,
+        status: 'failed',
+        reason: r.code,
+      }),
+  })
   if (!sent.ok) {
     console.warn(`[SandboxDelivery] relay send failed. delivery_id=${wire.delivery_id} code=${sent.code}`)
     return { delivered: false, error: sent.code }
@@ -245,9 +260,10 @@ async function defaultSendSealedRelay(
   db: unknown,
   record: HandshakeRecord,
   envelope: SealedServiceRpcEnvelope,
+  opts: { onRejected?: (r: SealedServiceRpcRejection) => void } = {},
 ): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
   const { sendSealedServiceRpcViaCoordinationRelay } = await import('../ingestionPollTrigger/relaySend')
-  return sendSealedServiceRpcViaCoordinationRelay(db, record, envelope)
+  return sendSealedServiceRpcViaCoordinationRelay(db, record, envelope, { onRejected: opts.onRejected })
 }
 
 // ── Receipt handler (sandbox) ─────────────────────────────────────────────────
