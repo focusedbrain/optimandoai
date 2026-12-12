@@ -410,10 +410,10 @@ Setup:
 | 12 | Host AI: sandbox B asks host A. | Answer arrives; tampering gives a typed error, not a timeout | `[HOST_AI_ROUTE_SELECT]`, `[SEALED_RPC_OUT]` |
 | 13 | Restart host A, then replay a captured sealed RPC envelope within its expiry. | **Today: accepted again (R5).** After the fix: refused as a replay | `E_SEALED_RPC_REPLAY` (expected after fix) |
 | 14 | Refresh with key rotation; drop B's network during the refresh. | Today: peers fall out of step (R16) | `[HANDSHAKE]` |
-| 15 | Revoke on A. | B shows revoked; later capsules refused | `[INGESTION] Handshake rejected` |
+| 15 | Revoke on A. | B shows revoked; later capsules refused. Relay (wire contract 5): the registration is removed when the revoke is stored; later sends and registrations get 403 `handshake_closed`, reason `revoked` | `[INGESTION] Handshake rejected`; relay removal log rule `revoked` |
 | 16 | Lock and reopen a standard vault on B with a deferred context sync. | Today: the sync stays pending until the next unlock from a window (R11) | `[Coordination] Replaying buffered context_sync` absent |
 | 17 | Stop the relay for 2 minutes. | Badge red, queue holds, drains once after restart | `[RELAY_WS_LIFECYCLE] close`, `relayFailureMode` behaviour |
-| 18 | Wait 7 days with an unmatched fingerprint (or set the clock). | Row removed and logged with the rule `email_route_unmatched` | relay removal log |
+| 18 | Wait 30 days with an unmatched fingerprint (or set the clock). | Wire contract 5: the row stays, closed; accepting is refused with 403 `invitation_expired`; renewal is `renew_invitation` by the initiator (no app action yet). Removed 365 days after it closed, its id then closed | relay 403 `invitation_expired`; removal log rule `invitation_closed_365d` |
 
 ### 6.3 Proposed minimal end-to-end tests for pre-commit
 

@@ -8,7 +8,7 @@ import { startRelay, get, connect, token, uid, crossHandshake, postCapsule, v4Ca
 // 2: decision D-A (e-mail fingerprints; see emailRoute.contract.test.ts).
 // 3: decision D-B (login token only in the Authorization header; see delivery.contract.test.ts).
 // 4: delete on acknowledgement (typed beap_ingest_ack_refused; see ingestAckStub.contract.test.ts).
-const PINNED_WIRE_CONTRACT_VERSION = 4
+const PINNED_WIRE_CONTRACT_VERSION = 5
 
 let relay: Relay
 beforeAll(async () => {

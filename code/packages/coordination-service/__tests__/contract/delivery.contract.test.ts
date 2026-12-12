@@ -247,10 +247,11 @@ describe('live push and queue', () => {
   test('order: queued capsules of several handshakes keep per-handshake order and come before later live pushes', async () => {
     const a = await crossHandshake(relay)
     const b = await crossHandshake(relay)
-    // Same recipient for both: register b with a's acceptor.
+    // Same recipient for both: a second handshake of b's initiator with a's acceptor (a new id: a
+    // registration never replaces the other side of an existing one).
     const recipient = a.acceptor
-    const bb = { ...b, acceptor: recipient }
-    const { registerHandshake } = await import('./harness')
+    const { registerHandshake, hsId } = await import('./harness')
+    const bb = { ...b, id: hsId(), acceptor: recipient }
     await registerHandshake(relay, bb.initiator, bb)
     for (let i = 0; i < 10; i++) {
       await postCapsule(relay, token(a.initiator), v4Capsule(a.id, 'context_sync', { n: i, from: 'a' }))
@@ -272,9 +273,10 @@ describe('devices', () => {
   test('a capsule routed to a device is drained only to that device; device-less capsules go to any device', async () => {
     const h = await crossHandshake(relay, { withDevices: true })
     const plain = await crossHandshake(relay)
-    // plain: same acceptor account, no device ids
-    const { registerHandshake } = await import('./harness')
-    const p2 = { ...plain, acceptor: h.acceptor }
+    // plain: same acceptor account, no device ids (a new id: a registration never replaces the
+    // other side of an existing one)
+    const { registerHandshake, hsId } = await import('./harness')
+    const p2 = { ...plain, id: hsId(), acceptor: h.acceptor }
     await registerHandshake(relay, p2.initiator, p2)
     await postCapsule(relay, token(h.initiator), v4Capsule(h.id, 'context_sync', { to: 'device' }))
     await postCapsule(relay, token(p2.initiator), v4Capsule(p2.id, 'context_sync', { to: 'any' }))

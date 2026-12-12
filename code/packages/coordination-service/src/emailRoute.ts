@@ -12,8 +12,10 @@
  *   { "active": 2, "keys": { "1": "<base64 of 32 bytes>", "2": "..." } }
  * New fingerprints use the active version; a lookup uses the fingerprint under every version in the
  * file. Because the relay never holds the address, a fingerprint cannot be re-keyed: an old version
- * stays in the file until no unmatched row uses it, which is at most EMAIL_ROUTE_UNMATCHED_TTL after
- * the new version became active (unmatched rows and capsules addressed to them expire by then).
+ * stays in the file while a handshake row still names a side by a fingerprint under it. Such a row is
+ * an invitation: open for INVITATION_OPEN_SECONDS (the initiator can renew it), then closed, and
+ * removed CLOSED_INVITATION_KEEP_SECONDS after it closed (handshakeRegistry.ts). Removing a version
+ * earlier closes those invitations for good: the invited account can no longer take its side.
  */
 
 import { createHmac } from 'node:crypto'
@@ -21,8 +23,6 @@ import fs from 'node:fs'
 
 export const EMAIL_ROUTE_PREFIX = 'efp'
 const DOMAIN = 'wrdesk-relay/email-route/v1\0'
-/** Unmatched e-mail routes (and capsules addressed to them) are removed after this period. */
-export const EMAIL_ROUTE_UNMATCHED_TTL_SECONDS = 7 * 24 * 3600
 
 export class RoutingKeyError extends Error {
   constructor(message: string) {

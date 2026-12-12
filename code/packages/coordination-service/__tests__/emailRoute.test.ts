@@ -17,7 +17,12 @@ import {
   routeForLog,
   RoutingKeyError,
 } from '../src/emailRoute.js'
-import { resolveRegisteredSide } from '../src/handshakeRegistry.js'
+import {
+  decideRegistration,
+  INVITATION_OPEN_SECONDS,
+  type HandshakeEntry,
+  type RegistrationInput,
+} from '../src/handshakeRegistry.js'
 
 const K1 = Buffer.alloc(32, 1)
 const K2 = Buffer.alloc(32, 2)
@@ -121,18 +126,90 @@ describe('routing key file', () => {
   })
 })
 
-describe('resolveRegisteredSide (the rule both stores apply)', () => {
+describe('decideRegistration (the rule both stores apply)', () => {
   const k = keys()
   const route = k.fingerprint('bob@example.com')
   const bob = { sub: 'bob', iss: 'i', emailRoutes: k.candidates('bob@example.com'), emailVerified: true }
-  it('an e-mail route is taken over by the account with the matching verified address', () => {
-    expect(resolveRegisteredSide(route, 'bob', bob)).toEqual({ ok: true, value: 'bob', matchedEmailRoute: true })
+  const alice = { sub: 'alice', iss: 'i' }
+  const NOW = Date.parse('2026-12-12T12:00:00.000Z')
+  const row = (over: Partial<HandshakeEntry> = {}): HandshakeEntry => ({
+    handshake_id: 'hs-1',
+    initiator_user_id: 'alice',
+    acceptor_user_id: route,
+    initiator_device_id: 'da',
+    acceptor_device_id: null,
+    initiator_device_role: null,
+    acceptor_device_role: null,
+    initiator_device_name: null,
+    acceptor_device_name: null,
+    initiator_iss: 'i',
+    acceptor_iss: null,
+    invitation_expires_at: new Date(NOW + 1000).toISOString(),
+    created_at: new Date(NOW - 1000).toISOString(),
+    ...over,
   })
-  it('typed refusals: no verified address, or another address', () => {
-    expect(resolveRegisteredSide(route, 'bob', { ...bob, emailRoutes: [], emailVerified: false })).toEqual({ ok: false, reason: 'email_not_verified' })
-    expect(resolveRegisteredSide(route, 'bob', { ...bob, emailRoutes: k.candidates('eve@example.com') })).toEqual({ ok: false, reason: 'email_route_mismatch' })
+  const body = (over: Partial<RegistrationInput> = {}): RegistrationInput => ({
+    handshakeId: 'hs-1',
+    initiatorUserId: 'alice',
+    acceptorUserId: 'bob',
+    ...over,
   })
-  it('an account id is never replaced by an e-mail route', () => {
-    expect(resolveRegisteredSide('bob', route, { sub: 'alice', iss: 'i' })).toEqual({ ok: true, value: 'bob', matchedEmailRoute: false })
+
+  it('a new row with an e-mail side is an invitation open for 30 days', () => {
+    const d = decideRegistration(null, body({ acceptorUserId: route }), alice, NOW)
+    expect(d.ok && d.row.invitation_expires_at).toBe(new Date(NOW + INVITATION_OPEN_SECONDS * 1000).toISOString())
+    const plain = decideRegistration(null, body(), alice, NOW)
+    expect(plain.ok && plain.row.invitation_expires_at).toBeNull()
+  })
+
+  it('an e-mail side is taken by the account with the matching verified address, while the invitation is open', () => {
+    const d = decideRegistration(row(), body({ acceptorDeviceId: 'db' }), bob, NOW)
+    expect(d.ok && [d.row.acceptor_user_id, d.row.acceptor_iss, d.row.acceptor_device_id, d.row.invitation_expires_at]).toEqual([
+      'bob',
+      'i',
+      'db',
+      null,
+    ])
+  })
+
+  it('typed refusals: no verified address, another address, a closed invitation', () => {
+    expect(decideRegistration(row(), body(), { ...bob, emailRoutes: [], emailVerified: false }, NOW)).toEqual({ ok: false, reason: 'email_not_verified' })
+    expect(decideRegistration(row(), body(), { ...bob, emailRoutes: k.candidates('eve@example.com') }, NOW)).toEqual({ ok: false, reason: 'email_route_mismatch' })
+    expect(decideRegistration(row({ invitation_expires_at: new Date(NOW).toISOString() }), body(), bob, NOW)).toEqual({ ok: false, reason: 'invitation_expired' })
+  })
+
+  it('an account that is not a party changes nothing, whichever side it names', () => {
+    const accounts = row({ acceptor_user_id: 'bob', invitation_expires_at: null })
+    const carol = { sub: 'carol', iss: 'i', emailRoutes: k.candidates('bob@example.com'), emailVerified: true }
+    for (const b of [body({ acceptorUserId: 'carol' }), body({ initiatorUserId: 'carol' }), body({ initiatorUserId: 'carol', acceptorUserId: 'alice' })]) {
+      expect(decideRegistration(accounts, b, carol, NOW)).toEqual({ ok: false, reason: 'handshake_not_party' })
+    }
+    // Naming the invited side's fingerprint owner is not enough when the caller names itself on the other side.
+    expect(decideRegistration(row(), body({ initiatorUserId: 'carol', acceptorUserId: 'alice' }), carol, NOW)).toEqual({ ok: false, reason: 'handshake_not_party' })
+  })
+
+  it('a party changes only its own side; the other side is reported, not applied', () => {
+    const accounts = row({ acceptor_user_id: 'bob', acceptor_device_id: 'db', invitation_expires_at: null })
+    const d = decideRegistration(accounts, body({ acceptorUserId: 'carol', initiatorDeviceId: 'da2', acceptorDeviceId: 'dx' }), alice, NOW)
+    expect(d.ok && [d.row.initiator_device_id, d.row.acceptor_user_id, d.row.acceptor_device_id]).toEqual(['da2', 'bob', 'db'])
+    expect(d.ok && d.ignored).toEqual(['acceptor_user_id', 'acceptor_device_id'])
+    // An account id is never replaced by an e-mail route.
+    const back = decideRegistration(accounts, body({ acceptorUserId: route }), alice, NOW)
+    expect(back.ok && [back.row.acceptor_user_id, back.ignored]).toEqual(['bob', ['acceptor_user_id']])
+  })
+
+  it('one account on both sides (internal) changes both sides', () => {
+    const internal = row({ acceptor_user_id: 'alice', acceptor_device_id: 'd2', invitation_expires_at: null })
+    const d = decideRegistration(internal, body({ acceptorUserId: 'alice', initiatorDeviceId: 'n1', acceptorDeviceId: 'n2' }), alice, NOW)
+    expect(d.ok && [d.row.initiator_device_id, d.row.acceptor_device_id, d.ignored]).toEqual(['n1', 'n2', []])
+  })
+
+  it('only the initiator renews an invitation, also a closed one', () => {
+    const closed = row({ invitation_expires_at: new Date(NOW - 1).toISOString() })
+    const d = decideRegistration(closed, body({ acceptorUserId: route, renewInvitation: true }), alice, NOW)
+    expect(d.ok && [d.row.invitation_expires_at, d.ignored]).toEqual([new Date(NOW + INVITATION_OPEN_SECONDS * 1000).toISOString(), []])
+    const taken = row({ acceptor_user_id: 'bob', invitation_expires_at: null })
+    const n = decideRegistration(taken, body({ renewInvitation: true }), bob, NOW)
+    expect(n.ok && [n.row.invitation_expires_at, n.ignored]).toEqual([null, ['renew_invitation']])
   })
 })

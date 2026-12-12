@@ -25,15 +25,26 @@
  *   4: delete on acknowledgement. A beap_ingest_ack whose capsule route is gone (the capsule was
  *      acknowledged and its forwarding stub removed) is answered with a beap_ingest_ack_refused
  *      frame, reason ingest_ack_route_gone. Clients that do not know the frame ignore it.
+ *   5: who may change a handshake registration. On /beap/register-handshake: an existing row is
+ *      changed only by a party (an account already on one side), and only on its own side; what it
+ *      sends for the other side is not applied and is listed in the optional response field
+ *      ignored_fields. An account id on a side is never replaced. An invited side (an e-mail
+ *      fingerprint) is open for 30 days (optional response field invitation_expires_at), then
+ *      closed; only the initiator renews it, with the optional body field renew_invitation: true.
+ *      New refusals 403 handshake_not_party, 403 invitation_expired and 403 handshake_closed
+ *      {reason: revoked | invitation_expired}. On /beap/capsule: a revoke from a party removes the
+ *      registration (the revoke is still delivered) and closes the id; a capsule for a closed id gets
+ *      403 handshake_closed {reason}, a capsule on a closed invitation 403 invitation_expired.
+ *      Clients read the new refusals as a failed registration or send.
  */
-export const RELAY_WIRE_CONTRACT_VERSION = 4
+export const RELAY_WIRE_CONTRACT_VERSION = 5
 
 /**
  * The versions this client build can talk to. The client sends its token in the Authorization
  * header, which every version accepts, sends nothing that version 1 refused, and reads the new
  * refusals of version 2 as a failed registration.
  */
-export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2, 3, 4]
+export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2, 3, 4, 5]
 
 /** Type of the first frame of every relay WebSocket session. */
 export const RELAY_HELLO_FRAME_TYPE = 'relay_hello'

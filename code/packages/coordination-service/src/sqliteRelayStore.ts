@@ -75,6 +75,7 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
             return { stored: false, reason: 'monthly_quota' }
           }
           store.storeCapsule(c.id, c.handshakeId, c.senderUserId, c.recipientUserId, c.recipientDeviceId, c.capsuleJson, c.retentionDays)
+          if (c.closeHandshake) store.closeHandshake(c.handshakeId, c.closeHandshake)
           return { stored: true }
         })
         return tx()
@@ -89,7 +90,7 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
     getPendingDeviceAggregateForUser: (userId) => run(() => store.getPendingDeviceAggregateForUser(userId)),
     cleanupExpired: () => run(() => store.cleanupExpired()),
     cleanupAcknowledged: () => run(() => store.cleanupAcknowledged()),
-    cleanupUnmatchedEmailRoutes: (ttl) => run(() => store.cleanupUnmatchedEmailRoutes(ttl)),
+    cleanupClosedInvitations: () => run(() => store.cleanupClosedInvitations()),
     cleanupRetention: () => run(() => store.cleanupRetention()),
 
     getMonthlyUsage: (userId, monthKey) =>
@@ -117,9 +118,11 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
           r.initiatorDeviceName,
           r.acceptorDeviceName,
           caller,
+          r.renewInvitation === true,
         ),
       ),
     getHandshake: (id) => run(() => handshakeRegistry.getHandshake(id)),
+    getHandshakeClosure: (id) => run(() => store.getHandshakeClosure(id)),
 
     upsertHandshakeHealthReport: (h, d, u, tier, reason, kind) =>
       run(() => store.upsertHandshakeHealthReport(h, d, u, tier, reason, kind)),

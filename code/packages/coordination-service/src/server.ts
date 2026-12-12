@@ -37,6 +37,7 @@ import {
   recipientForSender,
   deviceRoleForSender,
   identityMatchesPrincipal,
+  invitationClosed,
 } from './handshakeRegistry.js'
 import type { PairingCodeRegistryAdapter } from './pairingCodeRegistry.js'
 import { createWsManager } from './wsManager.js'
@@ -248,6 +249,7 @@ function createRequestHandler(
         let acceptorDeviceRole: string | undefined
         let initiatorDeviceName: string | undefined
         let acceptorDeviceName: string | undefined
+        let renewInvitation = false
         let handshakeTypeForLog: string | null = null
         try {
           const parsed = JSON.parse(body) as Record<string, unknown>
@@ -280,6 +282,13 @@ function createRequestHandler(
           acceptorDeviceName = trimOpt('acceptor_device_name')
           const htr = parsed.handshake_type
           handshakeTypeForLog = typeof htr === 'string' && htr.trim() ? htr.trim() : null
+          // The initiator renews the invitation of the acceptor side (optional, boolean).
+          const renew = parsed.renew_invitation
+          if (renew !== undefined && typeof renew !== 'boolean') {
+            sendError(res, 400)
+            return
+          }
+          renewInvitation = renew === true
         } catch {
           sendError(res, 400)
           return
@@ -375,6 +384,7 @@ function createRequestHandler(
             return
           }
         }
+        let stored: { initiatorUserId: string; acceptorUserId: string; ignored: string[]; invitationExpiresAt: string | null }
         try {
           if (samePrincipalReg) {
             log.info('register-handshake same-principal', {
@@ -398,6 +408,7 @@ function createRequestHandler(
               acceptorDeviceRole,
               initiatorDeviceName,
               acceptorDeviceName,
+              renewInvitation,
             },
             {
               sub: identity.userId,
@@ -412,17 +423,21 @@ function createRequestHandler(
               handshake_id: handshakeId,
               authenticated_user: identity.userId,
             })
-            // D-A: a side named by an e-mail fingerprint is taken over only by the account whose
-            // verified address has that fingerprint. A failed match is a typed refusal, not silence.
+            // Typed refusals: only a party changes a row (handshake_not_party); an invited side is
+            // taken only by the account whose verified address has its fingerprint (D-A), while the
+            // invitation is open (invitation_expired); a closed id stays closed (handshake_closed).
             sendError(
               res,
               403,
               regResult.reason === 'issuer_mismatch'
                 ? { error: 'handshake_principal_mismatch' }
-                : { error: regResult.reason },
+                : regResult.reason === 'handshake_closed'
+                  ? { error: 'handshake_closed', reason: regResult.closedReason ?? 'revoked' }
+                  : { error: regResult.reason },
             )
             return
           }
+          stored = regResult
         } catch {
           sendError(res, 503, { error: 'Storage unavailable' })
           return
@@ -439,10 +454,19 @@ function createRequestHandler(
             acceptor_device_id: acceptorDeviceId ?? null,
           }),
         )
+        if (stored.ignored.length > 0) {
+          // What a party sent for the other side (or a renewal that does not apply) was not applied.
+          log.info('register-handshake fields not applied', {
+            route: '/beap/register-handshake',
+            handshake_id: handshakeId,
+            ignored_fields: stored.ignored,
+          })
+        }
         try {
-          // Each connected socket is flushed with its own account's e-mail routes (wsManager).
-          const dInit = await wsManager.flushPendingToConnectedClientsForUser(initiatorUserId, [], 'register_handshake')
-          const dAcc = await wsManager.flushPendingToConnectedClientsForUser(acceptorUserId, [], 'register_handshake')
+          // Each connected socket is flushed with its own account's e-mail routes (wsManager). The
+          // parties are the stored ones, not what the body named.
+          const dInit = await wsManager.flushPendingToConnectedClientsForUser(stored.initiatorUserId, [], 'register_handshake')
+          const dAcc = await wsManager.flushPendingToConnectedClientsForUser(stored.acceptorUserId, [], 'register_handshake')
           log.info('register-handshake post-flush', {
             handshake_id: handshakeId,
             initiator_user_id: routeForLog(initiatorUserId),
@@ -455,7 +479,14 @@ function createRequestHandler(
           log.info('register-handshake post-flush failed (non-fatal)', { error: msg })
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ registered: true }))
+        res.end(
+          JSON.stringify({
+            registered: true,
+            // Present only when set: the fields not applied, and the end of an open invitation.
+            ...(stored.ignored.length > 0 ? { ignored_fields: stored.ignored } : {}),
+            ...(stored.invitationExpiresAt ? { invitation_expires_at: stored.invitationExpiresAt } : {}),
+          }),
+        )
         return
       }
 
@@ -873,8 +904,21 @@ function createRequestHandler(
 
         // One read of the registry row; every routing decision below is made on it.
         const regEntryPreRoute = await store.getHandshake(handshakeId)
+        if (!regEntryPreRoute) {
+          // A closed id (revoked, or a removed closed invitation) is answered as such.
+          const closure = await store.getHandshakeClosure(handshakeId)
+          if (closure) {
+            sendError(res, 403, { error: 'handshake_closed', reason: closure.reason })
+            return
+          }
+        }
         if (!senderAuthorized(regEntryPreRoute, identity.userId, identity.iss)) {
           sendError(res, 403, { error: 'RELAY_SENDER_UNAUTHORIZED' })
+          return
+        }
+        if (invitationClosed(regEntryPreRoute)) {
+          // The invited side was not taken while the invitation was open; the initiator can renew it.
+          sendError(res, 403, { error: 'invitation_expired' })
           return
         }
 
@@ -1209,6 +1253,10 @@ function createRequestHandler(
 
         const id = randomUUID()
         const senderLimits = limitsForTier(identity.tier)
+        // A revoke from a party closes the handshake: stored with the capsule, in one transaction,
+        // the row and its health reports go and the id is recorded as closed. The stored revoke is
+        // still delivered (delivery and the ACK do not need the row).
+        const closesHandshake = !isMessagePackage && parsed?.capsule_type === 'revoke'
         const lookupUsedGetClientByDevice =
           recipientRoute.deviceId != null && String(recipientRoute.deviceId).trim().length > 0
         // Store and live push as one delivery event for the recipient (see wsManager).
@@ -1223,6 +1271,7 @@ function createRequestHandler(
               recipientDeviceId: recipientRoute.deviceId ?? null,
               capsuleJson: body,
               retentionDays: config.capsule_retention_days,
+              ...(closesHandshake ? { closeHandshake: 'revoked' as const } : {}),
               // The stored-capsule limit and the monthly quota, bound to the insert
               // (same-principal traffic is unmetered).
               ...(samePrincipalRelay

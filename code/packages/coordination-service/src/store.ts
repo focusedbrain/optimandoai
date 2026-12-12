@@ -5,6 +5,13 @@
 
 import type { CoordinationConfig } from './config.js'
 import { isEncryptedDatabaseFile, openEncryptedRelayDb, type RelayDatabase } from './storageCrypto.js'
+import {
+  CLOSED_HANDSHAKE_KEEP_SECONDS,
+  CLOSED_INVITATION_KEEP_SECONDS,
+  INVITATION_OPEN_SECONDS,
+  closedHandshakeKey,
+  type ClosedReason,
+} from './handshakeRegistry.js'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS coordination_capsules (
@@ -49,7 +56,17 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   acceptor_device_name TEXT,
   initiator_iss TEXT,
   acceptor_iss TEXT,
+  -- While a side is an e-mail fingerprint: when the invitation closes; otherwise NULL.
+  invitation_expires_at TEXT,
   created_at TEXT NOT NULL
+);
+
+-- Handshake ids that are closed (revoked, or a closed invitation past its keep period): never
+-- registered again while the record is kept. id_hash = closedHandshakeKey(id), not the id.
+CREATE TABLE IF NOT EXISTS coordination_handshake_closed (
+  id_hash TEXT PRIMARY KEY,
+  reason TEXT NOT NULL CHECK (reason IN ('revoked', 'invitation_expired')),
+  closed_at TEXT NOT NULL
 );
 
 -- Per-user 6-digit pairing codes for device handshake routing.
@@ -127,6 +144,7 @@ function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
     // register-handshake from each principal; first recorded iss wins.
     'initiator_iss',
     'acceptor_iss',
+    'invitation_expires_at',
   ] as const) {
     if (!names.has(col)) {
       db.exec(
@@ -134,6 +152,23 @@ function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
       )
     }
   }
+  // Invitations registered before the column existed close INVITATION_OPEN_SECONDS after registration.
+  db.prepare(
+    `UPDATE coordination_handshake_registry
+        SET invitation_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+' || ? || ' seconds')
+      WHERE invitation_expires_at IS NULL
+        AND (initiator_user_id LIKE 'efp%:%' OR acceptor_user_id LIKE 'efp%:%')`,
+  ).run(INVITATION_OPEN_SECONDS)
+}
+
+/** Inside a transaction: remove the row and its health reports, record the id as closed. */
+function closeHandshakeIn(db: RelayDatabase, handshakeId: string, reason: ClosedReason): void {
+  db.prepare(`DELETE FROM coordination_handshake_registry WHERE handshake_id = ?`).run(handshakeId)
+  db.prepare(`DELETE FROM coordination_handshake_health_reports WHERE handshake_id = ?`).run(handshakeId)
+  db.prepare(
+    `INSERT INTO coordination_handshake_closed (id_hash, reason, closed_at) VALUES (?, ?, ?)
+     ON CONFLICT(id_hash) DO NOTHING`,
+  ).run(closedHandshakeKey(handshakeId), reason, new Date().toISOString())
 }
 
 function applyCapsuleMigrations(db: RelayDatabase): void {
@@ -192,8 +227,13 @@ export interface StoreAdapter {
   ): Array<{ recipient_device_id: string | null; count: number }>
   cleanupExpired(): number
   cleanupAcknowledged(): number
-  cleanupUnmatchedEmailRoutes(ttlSeconds: number): number
+  /** Remove invitations closed for CLOSED_INVITATION_KEEP_SECONDS; their ids are recorded as closed. */
+  cleanupClosedInvitations(): number
   cleanupRetention(): number
+  /** Remove a handshake row and its health reports and record the id as closed (one transaction). */
+  closeHandshake(handshakeId: string, reason: ClosedReason): void
+  /** Why a handshake id is closed, or null when it is not. */
+  getHandshakeClosure(handshakeId: string): { reason: ClosedReason } | null
   upsertHandshakeHealthReport(
     handshakeId: string,
     reporterDeviceId: string,
@@ -479,16 +519,33 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
       return r.changes
     },
 
-    cleanupUnmatchedEmailRoutes(ttlSeconds: number): number {
+    cleanupClosedInvitations(): number {
       const d = ensureDb()
-      const cutoff = new Date(Date.now() - ttlSeconds * 1000).toISOString()
-      const r = d
-        .prepare(
-          `DELETE FROM coordination_handshake_registry
-           WHERE created_at < ? AND (initiator_user_id LIKE 'efp%:%' OR acceptor_user_id LIKE 'efp%:%')`,
-        )
-        .run(cutoff)
-      return r.changes
+      const cutoff = new Date(Date.now() - CLOSED_INVITATION_KEEP_SECONDS * 1000).toISOString()
+      const tx = d.transaction((): number => {
+        const rows = d
+          .prepare(
+            `SELECT handshake_id FROM coordination_handshake_registry
+              WHERE invitation_expires_at < ?
+                AND (initiator_user_id LIKE 'efp%:%' OR acceptor_user_id LIKE 'efp%:%')`,
+          )
+          .all(cutoff) as Array<{ handshake_id: string }>
+        for (const r of rows) closeHandshakeIn(d, r.handshake_id, 'invitation_expired')
+        return rows.length
+      })
+      return tx()
+    },
+
+    closeHandshake(handshakeId: string, reason: ClosedReason): void {
+      const d = ensureDb()
+      d.transaction(() => closeHandshakeIn(d, handshakeId, reason))()
+    },
+
+    getHandshakeClosure(handshakeId: string): { reason: ClosedReason } | null {
+      const row = ensureDb()
+        .prepare(`SELECT reason FROM coordination_handshake_closed WHERE id_hash = ?`)
+        .get(closedHandshakeKey(handshakeId)) as { reason: ClosedReason } | undefined
+      return row ?? null
     },
 
     cleanupRetention(): number {
@@ -504,6 +561,9 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
            WHERE handshake_id NOT IN (SELECT handshake_id FROM coordination_handshake_registry)`,
         )
         .run().changes
+      // Closed handshake ids are refused for CLOSED_HANDSHAKE_KEEP_SECONDS.
+      const closedCutoff = new Date(Date.now() - CLOSED_HANDSHAKE_KEEP_SECONDS * 1000).toISOString()
+      n += d.prepare(`DELETE FROM coordination_handshake_closed WHERE closed_at < ?`).run(closedCutoff).changes
       return n
     },
 

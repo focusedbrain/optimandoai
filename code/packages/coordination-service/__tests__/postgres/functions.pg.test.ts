@@ -208,7 +208,7 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL functions and invariants', () =>
     const reg = (iss: string) =>
       app
         .query(
-          `SELECT relay.register_handshake($1, 'alice', 'bob', NULL, NULL, NULL, NULL, NULL, NULL, $2, NULL, 'alice', $2, NULL, false) AS o`,
+          `SELECT o_outcome AS o FROM relay.register_handshake($1, 'alice', 'bob', NULL, NULL, NULL, NULL, NULL, NULL, $2, NULL, 'alice', $2, NULL, false, false)`,
           [hs, iss],
         )
         .then((r) => r.rows[0].o as string)

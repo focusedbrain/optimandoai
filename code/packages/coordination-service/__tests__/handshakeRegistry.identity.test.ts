@@ -42,8 +42,14 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   acceptor_device_name TEXT,
   initiator_iss TEXT,
   acceptor_iss TEXT,
+  invitation_expires_at TEXT,
   created_at TEXT NOT NULL,
   last_used_day TEXT
+);
+CREATE TABLE IF NOT EXISTS coordination_handshake_closed (
+  id_hash TEXT PRIMARY KEY,
+  reason TEXT NOT NULL,
+  closed_at TEXT NOT NULL
 );
 `
 

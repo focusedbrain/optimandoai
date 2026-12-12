@@ -13,7 +13,7 @@
 
 import pg from 'pg'
 import type { PoolClient } from 'pg'
-import type { CallerIdentity, HandshakeEntry, RegisterHandshakeResult } from './handshakeRegistry.js'
+import type { CallerIdentity, ClosedReason, HandshakeEntry, RegisterHandshakeResult } from './handshakeRegistry.js'
 import { issuersForRegistration } from './handshakeRegistry.js'
 import {
   pairingLookupInputOk,
@@ -82,7 +82,7 @@ const ISO = (col: string) => `to_char(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"H
 const HANDSHAKE_COLUMNS = `handshake_id, initiator_user_id, acceptor_user_id,
   initiator_device_id, acceptor_device_id,
   initiator_device_role, acceptor_device_role, initiator_device_name, acceptor_device_name,
-  initiator_iss, acceptor_iss, ${ISO('created_at')} AS created_at`
+  initiator_iss, acceptor_iss, ${ISO('invitation_expires_at')} AS invitation_expires_at, ${ISO('created_at')} AS created_at`
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -209,7 +209,7 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
     // ── capsules ──────────────────────────────────────────────────────────────────────────
     async storeCapsule(c: StoreCapsuleInput): Promise<StoreCapsuleResult> {
       const r = await q<{ outcome: string }>(
-        `SELECT relay.store_capsule($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) AS outcome`,
+        `SELECT relay.store_capsule($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) AS outcome`,
         [
           c.id,
           c.handshakeId,
@@ -222,6 +222,7 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
           c.monthlyQuota?.userId ?? null,
           c.monthlyQuota?.monthKey ?? null,
           c.monthlyQuota?.limit ?? null,
+          c.closeHandshake ?? null,
         ],
         false,
       )
@@ -332,14 +333,14 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       return Number(r.rows[0]?.n ?? 0)
     },
 
-    async cleanupUnmatchedEmailRoutes(ttlSeconds: number): Promise<number> {
-      const r = await q<{ n: number }>(`SELECT relay.remove_unmatched_email_routes($1) AS n`, [Math.floor(ttlSeconds)], true)
+    async cleanupClosedInvitations(): Promise<number> {
+      const r = await q<{ n: number }>(`SELECT relay.remove_closed_invitations() AS n`, [], true)
       return Number(r.rows[0]?.n ?? 0)
     },
 
     async cleanupRetention(): Promise<number> {
       let n = 0
-      for (const fn of ['remove_past_quota_months', 'remove_orphaned_health_reports', 'remove_old_removal_log']) {
+      for (const fn of ['remove_past_quota_months', 'remove_orphaned_health_reports', 'remove_old_closed_handshakes', 'remove_old_removal_log']) {
         const r = await q<{ n: number }>(`SELECT relay.${fn}() AS n`, [], true)
         n += Number(r.rows[0]?.n ?? 0)
       }
@@ -364,8 +365,17 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
     // ── handshake registry ────────────────────────────────────────────────────────────────
     async registerHandshake(reg: HandshakeRegistration, caller: CallerIdentity): Promise<RegisterHandshakeResult> {
       const { initiatorIss, acceptorIss } = issuersForRegistration(reg.initiatorUserId, reg.acceptorUserId, caller)
-      const r = await q<{ outcome: string }>(
-        `SELECT relay.register_handshake($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::text[], $15) AS outcome`,
+      const r = await q<{
+        o_outcome: string
+        o_ignored: string[] | null
+        o_invitation_expires_at: string | null
+        o_initiator_user_id: string | null
+        o_acceptor_user_id: string | null
+        o_closed_reason: string | null
+      }>(
+        `SELECT o_outcome, o_ignored, ${ISO('o_invitation_expires_at')} AS o_invitation_expires_at,
+                o_initiator_user_id, o_acceptor_user_id, o_closed_reason
+           FROM relay.register_handshake($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::text[], $15, $16)`,
         [
           reg.handshakeId,
           reg.initiatorUserId,
@@ -382,16 +392,45 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
           caller?.iss?.trim() || null,
           [...(caller?.emailRoutes ?? [])],
           caller?.emailVerified === true,
+          reg.renewInvitation === true,
         ],
-        // The same registration sent twice leaves the same row: safe to repeat.
+        // The same registration sent twice leaves the same row (a renewal moves the end of the
+        // invitation to "now + 30 days" again): safe to repeat.
         true,
       )
-      const outcome = r.rows[0]?.outcome
-      if (outcome === 'ok') return { ok: true }
-      if (outcome === 'issuer_mismatch' || outcome === 'email_not_verified' || outcome === 'email_route_mismatch') {
+      const row = r.rows[0]
+      const outcome = row?.o_outcome
+      if (outcome === 'ok') {
+        return {
+          ok: true,
+          ignored: row!.o_ignored ?? [],
+          invitationExpiresAt: row!.o_invitation_expires_at,
+          initiatorUserId: row!.o_initiator_user_id!,
+          acceptorUserId: row!.o_acceptor_user_id!,
+        }
+      }
+      if (outcome === 'handshake_closed') {
+        return { ok: false, reason: 'handshake_closed', closedReason: row!.o_closed_reason as ClosedReason }
+      }
+      if (
+        outcome === 'issuer_mismatch' ||
+        outcome === 'email_not_verified' ||
+        outcome === 'email_route_mismatch' ||
+        outcome === 'handshake_not_party' ||
+        outcome === 'invitation_expired'
+      ) {
         return { ok: false, reason: outcome }
       }
       throw new Error(`relay.register_handshake returned an unknown outcome: ${String(outcome)}`)
+    },
+
+    async getHandshakeClosure(handshakeId: string): Promise<{ reason: ClosedReason } | null> {
+      const r = await q<{ reason: ClosedReason }>(
+        `SELECT reason FROM relay.handshake_closed WHERE id_hash = relay.closed_key($1)`,
+        [handshakeId],
+        true,
+      )
+      return r.rows[0] ?? null
     },
 
     async getHandshake(handshakeId: string): Promise<HandshakeEntry | null> {

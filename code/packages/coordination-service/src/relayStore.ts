@@ -6,7 +6,7 @@
  * never compose a check and a write out of two calls.
  */
 
-import type { HandshakeEntry, RegisterHandshakeResult, CallerIdentity } from './handshakeRegistry.js'
+import type { HandshakeEntry, RegisterHandshakeResult, CallerIdentity, ClosedReason } from './handshakeRegistry.js'
 import type { PairingCodeEntry, RegisterResult } from './pairingCodeRegistry.js'
 
 export type RelayStoreKind = 'sqlite' | 'postgres'
@@ -41,6 +41,11 @@ export interface StoreCapsuleInput {
    * capsule is not stored when the quota is used up.
    */
   monthlyQuota?: MonthlyQuota
+  /**
+   * A revoke from a party: when the capsule is stored, the handshake row and its health reports are
+   * removed and the id is recorded as closed, in the same transaction. Not stored: nothing changes.
+   */
+  closeHandshake?: 'revoked'
 }
 
 export interface MonthlyQuota {
@@ -64,6 +69,8 @@ export interface HandshakeRegistration {
   acceptorDeviceRole?: string
   initiatorDeviceName?: string
   acceptorDeviceName?: string
+  /** The initiator renews the invitation of the acceptor side. */
+  renewInvitation?: boolean
 }
 
 export interface HandshakeHealthReport {
@@ -121,9 +128,12 @@ export interface RelayStore {
   cleanupExpired(): Promise<number>
   /** Remove stubs of acknowledged capsules one hour after the ACK. */
   cleanupAcknowledged(): Promise<number>
-  /** Remove handshake registrations whose e-mail route was not matched within the period (D-A). */
-  cleanupUnmatchedEmailRoutes(ttlSeconds: number): Promise<number>
-  /** Other retention rules of the store (quota months, removal log, orphaned health reports). */
+  /**
+   * Remove invitations that have been closed for CLOSED_INVITATION_KEEP_SECONDS (a side still an
+   * e-mail fingerprint); each id is recorded as closed ('invitation_expired').
+   */
+  cleanupClosedInvitations(): Promise<number>
+  /** Other retention rules of the store (quota months, removal log, orphaned health reports, closed ids). */
   cleanupRetention(): Promise<number>
 
   // ── monthly quota (decision F5: kept in the store, survives a restart) ────
@@ -135,6 +145,8 @@ export interface RelayStore {
   // ── handshake registry ────────────────────────────────────────────────────
   registerHandshake(reg: HandshakeRegistration, caller: CallerIdentity): Promise<RegisterHandshakeResult>
   getHandshake(handshakeId: string): Promise<HandshakeEntry | null>
+  /** Why a handshake id is closed (revoked, or a removed closed invitation), or null. */
+  getHandshakeClosure(handshakeId: string): Promise<{ reason: ClosedReason } | null>
 
   // ── handshake health reports ──────────────────────────────────────────────
   upsertHandshakeHealthReport(

@@ -5,7 +5,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { createTestDatabase, pgTestAvailable, withClient, type TestDatabase } from './pgTestDb'
 
-const WRITTEN_ONCE = ['capsule', 'removal_log'] as const
+const WRITTEN_ONCE = ['capsule', 'removal_log', 'handshake_closed'] as const
 const CHANGED = ['capsule_state', 'ingest_ack_route', 'handshake', 'pairing_code', 'health_report', 'monthly_quota', 'ops_status'] as const
 const ALL_TABLES = [...WRITTEN_ONCE, ...CHANGED]
 
@@ -21,6 +21,7 @@ const SEED = `
   INSERT INTO relay.monthly_quota VALUES ('u', '2026-12', 1);
   INSERT INTO relay.removal_log (table_name, row_key, rule) VALUES ('capsule', 'c0', 'expired');
   INSERT INTO relay.ops_status (singleton) VALUES (true);
+  INSERT INTO relay.handshake_closed (id_hash, reason) VALUES (relay.closed_key('h0'), 'revoked');
 `
 
 async function code(p: Promise<unknown>): Promise<string> {
@@ -142,6 +143,7 @@ function firstColumn(table: string): string {
   const map: Record<string, string> = {
     capsule: 'handshake_id',
     removal_log: 'rule',
+    handshake_closed: 'reason',
     capsule_state: 'pushed_at',
     ingest_ack_route: 'sender_device_id',
     handshake: 'initiator_device_name',

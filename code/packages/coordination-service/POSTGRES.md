@@ -67,14 +67,40 @@ its identity provider reports as **verified** (`email_verified: true`); an unver
 routes nothing. When that account registers the handshake with its own id, the fingerprint is
 replaced by the account id; another account, or one without a verified matching address, is
 refused with `403 email_route_mismatch` or `403 email_not_verified`. An account id is never
-replaced by a fingerprint. A side still named by a fingerprint 7 days after registration is
-removed with its registration. The address is not written to any log.
+replaced by a fingerprint. The address is not written to any log.
+
+A side named by a fingerprint is an invitation. It is open for 30 days
+(`invitation_expires_at`, also returned by the registration). After that it is closed: the
+registration stays, taking the invited side is refused with `403 invitation_expired`, and capsules on it are
+refused the same way. Only the initiator renews it (`renew_invitation: true`: open for 30 days
+from then). A closed invitation is removed 365 days after it closed, and its id is then closed.
+
+## Who may change a handshake registration (wire contract 5)
+
+`relay.register_handshake` (and the same rule in the SQLite store, `decideRegistration`):
+
+- A new registration is created as given; the caller must be named on one side.
+- An existing registration is changed only by a party, an account already on one side, and only on
+  its own side (device id, role and name; the issuer once). An account id on a side is never
+  replaced. Anyone else gets `403 handshake_not_party`, except the invited account taking its
+  side as above.
+- What a party sends for the other side is not applied; the response lists it in
+  `ignored_fields`, and the relay logs the field names (no account, no address).
+- A revoke from a party (`/beap/capsule`, `capsule_type: revoke`) is stored for the other party
+  and, in the same transaction, removes the registration and its health reports and records the
+  id as closed. The revoke is still delivered; delivery and the ACK do not need the registration.
+- A closed id (revoked, or a removed closed invitation) is refused for 730 days with
+  `403 handshake_closed` and `reason` (`revoked` or `invitation_expired`), on registration and
+  on capsules. `relay.handshake_closed` keeps `relay.closed_key(id)` (SHA-256 of the id under a
+  fixed label), not the id; handshake ids carry a random UUID, so no key is needed.
 
 The key file is JSON: `{"active": 2, "keys": {"1": "<base64, 32 bytes>", "2": "..."}}`. New
 fingerprints use the active version; lookups try every version in the file. The address is not
 kept, so a fingerprint cannot be computed again under a new key. To rotate, add a version and make
-it active, then remove the old version 7 days later, when no unmatched fingerprint can use it any
-more. Losing the file stops delivery only to parties not yet matched by account.
+it active; keep the old version while an invitation registered under it can still be taken (open
+30 days, renewable) or is still kept closed (365 days after it closed). Removing it earlier closes
+those invitations for good. Losing the file stops delivery only to parties not yet matched by
+account. Closed ids do not depend on the key file.
 
 ## Retention
 
@@ -82,8 +108,9 @@ more. Losing the file stops delivery only to parties not yet matched by account.
 |------|---------|
 | capsule (content and metadata) | at its ACK, in the same transaction; otherwise at expiry (7 days) |
 | ingest-ack stub (`relay.ingest_ack_route`) | when the receiver's `beap_ingest_ack` has been forwarded, at the latest one hour after the ACK; none is kept if the ingest ack was forwarded before the ACK |
-| handshake registration | not by inactivity. Removed only with an unmatched e-mail fingerprint (next row); there is no other removal path |
-| handshake registration with an unmatched e-mail fingerprint | 7 days after registration |
+| handshake registration | not by inactivity. Removed by a revoke from a party, or as a closed invitation (next row) |
+| handshake registration whose side is still an e-mail fingerprint | 365 days after the invitation closed (open 30 days, renewable by the initiator) |
+| closed handshake id (`relay.handshake_closed`) | 730 days after it was closed |
 | health report | with its handshake registration |
 | monthly quota | rows of months before last month |
 | removal_log | 90 days |
@@ -126,9 +153,10 @@ recorded (`relay.record_volume_status`); it does not change the status code.
 |-------|-------|-----------------|
 | `relay.capsule` | written once | `store_capsule` (insert); `acknowledge_capsules` (delete at the ACK); removal functions |
 | `relay.removal_log` | written once | removal functions and pairing replacement (insert only) |
+| `relay.handshake_closed` | written once | `close_handshake` (from `store_capsule` for a revoke) and `remove_closed_invitations` (insert); `remove_old_closed_handshakes` |
 | `relay.capsule_state` | changed | `mark_pushed` (pushed_at forward), `mark_ingest_ack_forwarded` (false to true); deleted with its capsule |
 | `relay.ingest_ack_route` | changed | `acknowledge_capsules` (insert when the ingest ack was not forwarded), `mark_ingest_ack_forwarded` and `remove_ingest_ack_routes` (delete) |
-| `relay.handshake` | changed | `register_handshake` (issuer never replaced; e-mail fingerprint replaced only by the matching verified account), `remove_unmatched_email_routes` |
+| `relay.handshake` | changed | `register_handshake` (only a party changes a row, only its own side; issuer never replaced; e-mail fingerprint replaced only by the matching verified account while the invitation is open), `close_handshake` (revoke), `remove_closed_invitations` |
 | `relay.pairing_code` | changed | `register_pairing_code` (one code per device, one device per code) |
 | `relay.health_report` | changed | `upsert_health_report` |
 | `relay.monthly_quota` | changed | `consume_monthly_quota` (+1 while below the limit, never down), `remove_past_quota_months` |
