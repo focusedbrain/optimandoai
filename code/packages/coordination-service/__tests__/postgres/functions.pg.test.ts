@@ -69,18 +69,77 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL functions and invariants', () =>
     expect(n.rows[0].n).toBe(2)
   })
 
-  test('acknowledged_at is set once and only moves forward; only the recipient acknowledges', async () => {
+  // Delete on acknowledgement: the content goes at the ACK; a stub stays only while the ingest
+  // ack is not forwarded.
+  const ack = (id: string, recipients: string[]) =>
+    app.query(`SELECT relay.acknowledge_capsules($1::text[], $2::text[]) AS id`, [[id], recipients]).then((r) => r.rows.map((x) => x.id))
+  const storeFrom = (id: string, recipient: string, body: string) =>
+    app.query(`SELECT relay.store_capsule($1, 'h-stub', 's-stub', $2, NULL, $3, 7, NULL, NULL, NULL, NULL)`, [id, recipient, body])
+  const capsuleRows = (id: string) =>
+    app.query(`SELECT count(*)::int AS n FROM relay.capsule WHERE id = $1`, [id]).then((r) => r.rows[0].n as number)
+  const stub = (id: string) => app.query(`SELECT * FROM relay.ingest_ack_route WHERE capsule_id = $1`, [id]).then((r) => r.rows[0])
+
+  test('only the recipient acknowledges; at the ACK the capsule and its content are gone; a stub keeps only the forwarding fields', async () => {
     const id = randomUUID()
-    await store(id, 'r-ack')
-    const notMine = await app.query(`SELECT relay.acknowledge_capsules($1::text[], $2::text[]) AS id`, [[id], ['someone-else']])
-    expect(notMine.rows).toHaveLength(0)
-    const first = await app.query(`SELECT relay.acknowledge_capsules($1::text[], $2::text[]) AS id`, [[id], ['r-ack']])
-    expect(first.rows.map((r) => r.id)).toEqual([id])
-    const t1 = (await app.query(`SELECT acknowledged_at FROM relay.capsule_state WHERE capsule_id = $1`, [id])).rows[0].acknowledged_at
-    await app.query(`SELECT relay.acknowledge_capsules($1::text[], $2::text[])`, [[id], ['r-ack']])
-    const t2 = (await app.query(`SELECT acknowledged_at FROM relay.capsule_state WHERE capsule_id = $1`, [id])).rows[0].acknowledged_at
-    expect(t1).not.toBeNull()
-    expect(t2.getTime()).toBeGreaterThanOrEqual(t1.getTime())
+    await storeFrom(id, 'r-ack', JSON.stringify({ sender_device_id: ' dev-s ', secret: 'payload' }))
+    expect(await ack(id, ['someone-else'])).toEqual([])
+    expect(await capsuleRows(id)).toBe(1)
+    expect(await ack(id, ['r-ack'])).toEqual([id])
+    expect(await capsuleRows(id)).toBe(0)
+    expect((await app.query(`SELECT count(*)::int AS n FROM relay.capsule_state WHERE capsule_id = $1`, [id])).rows[0].n).toBe(0)
+    const s = await stub(id)
+    expect(Object.keys(s).sort()).toEqual(['acknowledged_at', 'capsule_id', 'handshake_id', 'recipient_user_id', 'sender_device_id', 'sender_user_id'])
+    expect(s).toMatchObject({ capsule_id: id, handshake_id: 'h-stub', sender_user_id: 's-stub', sender_device_id: 'dev-s', recipient_user_id: 'r-ack' })
+    // A second ACK matches nothing.
+    expect(await ack(id, ['r-ack'])).toEqual([])
+  })
+
+  test('no stub when the ingest ack was forwarded before the ACK', async () => {
+    const id = randomUUID()
+    await storeFrom(id, 'r-first', '{"a":1}')
+    await app.query(`SELECT relay.mark_ingest_ack_forwarded($1)`, [id])
+    expect(await ack(id, ['r-first'])).toEqual([id])
+    expect(await capsuleRows(id)).toBe(0)
+    expect(await stub(id)).toBeUndefined()
+  })
+
+  test('the stub goes when the ingest ack is forwarded after the ACK, and at the latest one hour after the ACK', async () => {
+    const forwarded = randomUUID()
+    const young = randomUUID()
+    const old = randomUUID()
+    for (const id of [forwarded, young, old]) {
+      await storeFrom(id, 'r-late', '{"a":1}')
+      expect(await ack(id, ['r-late'])).toEqual([id])
+    }
+    await app.query(`SELECT relay.mark_ingest_ack_forwarded($1)`, [forwarded])
+    expect(await stub(forwarded)).toBeUndefined()
+    await withClient(db.owner, (c) =>
+      c.query(`UPDATE relay.ingest_ack_route SET acknowledged_at = now() - interval '61 minutes' WHERE capsule_id = $1`, [old]),
+    )
+    expect((await app.query(`SELECT relay.remove_ingest_ack_routes() AS n`)).rows[0].n).toBe(1)
+    expect(await stub(old)).toBeUndefined()
+    expect(await stub(young)).toBeDefined()
+    const log = await withClient(db.admin, (c) =>
+      c.query(`SELECT table_name, row_key, rule FROM relay.removal_log WHERE row_key = ANY ($1::text[]) ORDER BY seq`, [[forwarded, young, old]]),
+    )
+    expect(log.rows).toEqual([
+      { table_name: 'capsule', row_key: forwarded, rule: 'acknowledged' },
+      { table_name: 'capsule', row_key: young, rule: 'acknowledged' },
+      { table_name: 'capsule', row_key: old, rule: 'acknowledged' },
+      { table_name: 'ingest_ack_route', row_key: forwarded, rule: 'ingest_ack_forwarded' },
+      { table_name: 'ingest_ack_route', row_key: old, rule: 'acknowledged_1h' },
+    ])
+  })
+
+  test(`ACK and ingest-ack forwarding racing ${PARALLEL} times: no stub is ever left behind once both ran`, async () => {
+    const ids = Array.from({ length: PARALLEL }, () => randomUUID())
+    for (const id of ids) await storeFrom(id, 'r-race', '{"a":1}')
+    await Promise.all(
+      ids.flatMap((id) => [ack(id, ['r-race']), app.query(`SELECT relay.mark_ingest_ack_forwarded($1)`, [id])]),
+    )
+    const left = await app.query(`SELECT count(*)::int AS n FROM relay.ingest_ack_route WHERE capsule_id = ANY ($1::text[])`, [ids])
+    expect(left.rows[0].n).toBe(0)
+    expect((await app.query(`SELECT count(*)::int AS n FROM relay.capsule WHERE id = ANY ($1::text[])`, [ids])).rows[0].n).toBe(0)
   })
 
   test('pushed_at only moves forward', async () => {
@@ -96,32 +155,24 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL functions and invariants', () =>
   test('removal functions delete only what their rule allows and log every removed row', async () => {
     const keep = randomUUID()
     const expired = randomUUID()
-    const acked = randomUUID()
     await store(keep, 'r-rm')
     await store(expired, 'r-rm')
-    await store(acked, 'r-rm')
     // Age rows as the owner would see them after time passed (the owner may change rows).
     await withClient(db.owner, async (c) => {
       await c.query(`UPDATE relay.capsule SET received_at = now() - interval '9 days', expires_at = now() - interval '1 day' WHERE id = $1`, [expired])
-      await c.query(`UPDATE relay.capsule_state SET acknowledged_at = now() - interval '2 hours' WHERE capsule_id = $1`, [acked])
-      // Retention counts from the last use, in whole days (decided: 30 days after last use).
-      await c.query(`INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, created_at, last_used_day) VALUES ('h-old', 'a', 'b', now() - interval '40 days', current_date - 8), ('h-new', 'a', 'b', now() - interval '40 days', current_date)`)
+      // Q7: handshake registrations are not removed by inactivity.
+      await c.query(`INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, created_at) VALUES ('h-old', 'a', 'b', now() - interval '3 years')`)
     })
     expect((await app.query(`SELECT relay.remove_expired_capsules() AS n`)).rows[0].n).toBe(1)
-    expect((await app.query(`SELECT relay.remove_acknowledged_capsules() AS n`)).rows[0].n).toBe(1)
-    expect((await app.query(`SELECT relay.remove_stale_handshakes(604800) AS n`)).rows[0].n).toBe(1)
+    expect((await app.query(`SELECT relay.remove_ingest_ack_routes() AS n`)).rows[0].n).toBe(0)
     const left = await app.query(`SELECT id FROM relay.capsule WHERE recipient_user_id = 'r-rm'`)
     expect(left.rows.map((r) => r.id)).toEqual([keep])
-    const hs = await app.query(`SELECT handshake_id FROM relay.handshake WHERE handshake_id IN ('h-old', 'h-new')`)
-    expect(hs.rows.map((r) => r.handshake_id)).toEqual(['h-new'])
+    const hs = await app.query(`SELECT handshake_id FROM relay.handshake WHERE handshake_id = 'h-old'`)
+    expect(hs.rows.map((r) => r.handshake_id)).toEqual(['h-old'])
     const log = await withClient(db.admin, (c) =>
-      c.query(`SELECT table_name, row_key, rule FROM relay.removal_log WHERE row_key IN ($1, $2, 'h-old') ORDER BY seq`, [expired, acked]),
+      c.query(`SELECT table_name, row_key, rule FROM relay.removal_log WHERE row_key IN ($1, 'h-old') ORDER BY seq`, [expired]),
     )
-    expect(log.rows).toEqual([
-      { table_name: 'capsule', row_key: expired, rule: 'expired' },
-      { table_name: 'capsule', row_key: acked, rule: 'acknowledged_1h' },
-      { table_name: 'handshake', row_key: 'h-old', rule: 'unused_for_ttl' },
-    ])
+    expect(log.rows).toEqual([{ table_name: 'capsule', row_key: expired, rule: 'expired' }])
   })
 
   test(`pairing: ${PARALLEL} devices racing for one code — exactly one gets it`, async () => {

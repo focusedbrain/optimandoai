@@ -83,12 +83,12 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
     markPushed: (id) => run(() => store.markPushed(id)),
     getCapsuleRelayRoute: (id) => run(() => store.getCapsuleRelayRoute(id)),
     acknowledgeCapsules: (ids, userId, routes) => run(() => store.acknowledgeCapsules(ids, userId, routes)),
+    markIngestAckForwarded: (id) => run(() => store.markIngestAckForwarded(id)),
     countPending: () => run(() => store.countPending()),
     countPendingForRecipient: (userId) => run(() => store.countPendingForRecipient(userId)),
     getPendingDeviceAggregateForUser: (userId) => run(() => store.getPendingDeviceAggregateForUser(userId)),
     cleanupExpired: () => run(() => store.cleanupExpired()),
     cleanupAcknowledged: () => run(() => store.cleanupAcknowledged()),
-    cleanupStaleHandshakes: (ttl) => run(() => store.cleanupStaleHandshakes(ttl)),
     cleanupUnmatchedEmailRoutes: (ttl) => run(() => store.cleanupUnmatchedEmailRoutes(ttl)),
     cleanupRetention: () => run(() => store.cleanupRetention()),
 

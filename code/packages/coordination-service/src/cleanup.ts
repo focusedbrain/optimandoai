@@ -1,8 +1,9 @@
 /**
  * Coordination Service — removal of relay data by its retention rules.
- * Expired capsules, capsules one hour after their ACK, handshake registrations not
- * used for handshake_ttl_seconds, e-mail routes not matched within EMAIL_ROUTE_UNMATCHED_TTL_SECONDS
- * (decision D-A), and the store's other rules (quota months, removal log, orphaned health reports).
+ * Expired capsules, stubs of acknowledged capsules one hour after the ACK (the capsule itself goes at
+ * the ACK), e-mail routes not matched within EMAIL_ROUTE_UNMATCHED_TTL_SECONDS (decision D-A), and the
+ * store's other rules (quota months, removal log, orphaned health reports). Handshake registrations
+ * are not removed by inactivity (Q7).
  */
 
 import type { RelayStore } from './relayStore.js'
@@ -12,7 +13,6 @@ import { EMAIL_ROUTE_UNMATCHED_TTL_SECONDS } from './emailRoute.js'
 export interface CleanupResult {
   expired: number
   acknowledged: number
-  staleHandshakes: number
   unmatchedEmailRoutes: number
   retention: number
 }
@@ -23,8 +23,8 @@ export interface CleanupAdapter {
 }
 
 export function createCleanup(
-  store: Pick<RelayStore, 'cleanupExpired' | 'cleanupAcknowledged' | 'cleanupStaleHandshakes' | 'cleanupUnmatchedEmailRoutes' | 'cleanupRetention'>,
-  config: CoordinationConfig,
+  store: Pick<RelayStore, 'cleanupExpired' | 'cleanupAcknowledged' | 'cleanupUnmatchedEmailRoutes' | 'cleanupRetention'>,
+  _config: CoordinationConfig,
 ): CleanupAdapter {
   const intervalMs = 60 * 60 * 1000 // 1 hour
 
@@ -32,10 +32,9 @@ export function createCleanup(
     async run(): Promise<CleanupResult> {
       const expired = await store.cleanupExpired()
       const acknowledged = await store.cleanupAcknowledged()
-      const staleHandshakes = await store.cleanupStaleHandshakes(config.handshake_ttl_seconds)
       const unmatchedEmailRoutes = await store.cleanupUnmatchedEmailRoutes(EMAIL_ROUTE_UNMATCHED_TTL_SECONDS)
       const retention = await store.cleanupRetention()
-      return { expired, acknowledged, staleHandshakes, unmatchedEmailRoutes, retention }
+      return { expired, acknowledged, unmatchedEmailRoutes, retention }
     },
 
     startInterval(): ReturnType<typeof setInterval> {

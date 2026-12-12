@@ -59,7 +59,6 @@ function config(overrides: Partial<CoordinationConfig> = {}): CoordinationConfig
     ws_heartbeat_interval: 60_000,
     max_connections: 100,
     session_ttl_seconds: 86_400,
-    handshake_ttl_seconds: 604_800,
     routing_keys: routingKeysForTests(),
     ...overrides,
   }

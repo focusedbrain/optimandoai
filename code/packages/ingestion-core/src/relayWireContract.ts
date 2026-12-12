@@ -22,15 +22,18 @@
  *      403 email_route_mismatch and 403 email_not_verified on /beap/register-handshake.
  *   3: decision D-B. The /beap/ws login token is accepted only in the Authorization header; a
  *      token in the URL (?token=, ?access_token=) closes the socket with 4400 token_in_url_refused.
+ *   4: delete on acknowledgement. A beap_ingest_ack whose capsule route is gone (the capsule was
+ *      acknowledged and its forwarding stub removed) is answered with a beap_ingest_ack_refused
+ *      frame, reason ingest_ack_route_gone. Clients that do not know the frame ignore it.
  */
-export const RELAY_WIRE_CONTRACT_VERSION = 3
+export const RELAY_WIRE_CONTRACT_VERSION = 4
 
 /**
  * The versions this client build can talk to. The client sends its token in the Authorization
  * header, which every version accepts, sends nothing that version 1 refused, and reads the new
  * refusals of version 2 as a failed registration.
  */
-export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2, 3]
+export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2, 3, 4]
 
 /** Type of the first frame of every relay WebSocket session. */
 export const RELAY_HELLO_FRAME_TYPE = 'relay_hello'

@@ -63,7 +63,6 @@ function makeConfig(dbPath: string, dbKey: Uint8Array, port: number): Coordinati
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
     session_ttl_seconds: 86400,
-    handshake_ttl_seconds: 604800,
     // Decision D-A: the relay's e-mail fingerprint key (one fixed test key).
     routing_keys: makeRoutingKeys(1, new Map([[1, Buffer.alloc(32, 0x5a)]])),
   }

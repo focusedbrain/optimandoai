@@ -37,7 +37,6 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
     session_ttl_seconds: 86400,
-    handshake_ttl_seconds: 604800,
     routing_keys: routingKeysForTests(),
   }
   return { ...base, ...overrides }

@@ -51,7 +51,6 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     ws_heartbeat_interval: opts.heartbeatMs ?? 60_000,
     max_connections: opts.maxConnections ?? 10_000,
     session_ttl_seconds: 86_400,
-    handshake_ttl_seconds: 604_800,
     routing_keys: routingKeysForTests(),
     ...store.config,
   } as unknown as CoordinationConfig

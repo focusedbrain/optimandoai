@@ -1,7 +1,7 @@
 /**
  * PostgreSQL: decision D-A (no e-mail address, fingerprints taken over only by the matching
- * verified account) and the retention rules (last use, unmatched e-mail routes, quota months,
- * orphaned health reports, removal_log). Runs against the test PostgreSQL only; skipped otherwise.
+ * verified account) and the retention rules (no removal by inactivity, unmatched e-mail routes,
+ * quota months, orphaned health reports, removal_log). Runs against the test PostgreSQL only; skipped otherwise.
  */
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import pg from 'pg'
@@ -55,30 +55,25 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL: e-mail routes and retention', (
     expect(await sides(hs)).toEqual({ i: 'alice', a: 'bob' })
   })
 
-  test('last use: a capsule and a health report move last_used_day to today', async () => {
-    const hs = `hs-${randomUUID()}`
-    expect(await reg(hs, 'alice', 'bob', 'alice', null, false)).toBe('ok')
-    const age = () => withClient(db.owner, (c) => c.query(`UPDATE relay.handshake SET last_used_day = current_date - 5 WHERE handshake_id = $1`, [hs]))
-    const day = () => app.query(`SELECT (last_used_day = current_date) AS today FROM relay.handshake WHERE handshake_id = $1`, [hs]).then((r) => r.rows[0].today)
-    await age()
-    expect(await day()).toBe(false)
-    await app.query(`SELECT relay.store_capsule($1, $2, 'alice', 'bob', NULL, '{}', 7, NULL, NULL, NULL, NULL)`, [randomUUID(), hs])
-    expect(await day()).toBe(true)
-    await age()
-    await app.query(`SELECT relay.upsert_health_report($1, 'd1', 'alice', 'ok', NULL, NULL)`, [hs])
-    expect(await day()).toBe(true)
+  test('Q7: no removal by inactivity; the day of last use is not kept', async () => {
+    const cols = await app.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = 'relay' AND table_name = 'handshake' AND column_name = 'last_used_day'`,
+    )
+    expect(cols.rows).toEqual([])
+    const fn = await app.query(`SELECT to_regproc('relay.remove_stale_handshakes') AS f`)
+    expect(fn.rows[0].f).toBeNull()
   })
 
-  test('removal rules: unmatched e-mail routes, stale handshakes with their reports, past quota months, orphaned reports, old removal_log', async () => {
+  test('removal rules: unmatched e-mail routes, past quota months, orphaned reports, old removal_log; an old unused handshake stays', async () => {
     const unmatched = `hs-${randomUUID()}`
     const young = `hs-${randomUUID()}`
     const stale = `hs-${randomUUID()}`
     await withClient(db.owner, async (c) => {
       await c.query(
-        `INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, created_at, last_used_day) VALUES
-           ($1, 'alice', $4, now() - interval '8 days', current_date),
-           ($2, 'alice', $4, now() - interval '1 day', current_date),
-           ($3, 'alice', 'bob', now() - interval '60 days', current_date - 31)`,
+        `INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, created_at) VALUES
+           ($1, 'alice', $4, now() - interval '8 days'),
+           ($2, 'alice', $4, now() - interval '1 day'),
+           ($3, 'alice', 'bob', now() - interval '3 years')`,
         [unmatched, young, stale, fp(3)],
       )
       await c.query(
@@ -95,14 +90,14 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL: e-mail routes and retention', (
       await c.query(`INSERT INTO relay.removal_log (removed_at, table_name, row_key, rule) VALUES (now() - interval '91 days', 'capsule', 'very-old', 'expired')`)
     })
     expect((await app.query(`SELECT relay.remove_unmatched_email_routes(604800) AS n`)).rows[0].n).toBe(1)
-    expect((await app.query(`SELECT relay.remove_stale_handshakes(2592000) AS n`)).rows[0].n).toBe(1)
     expect((await app.query(`SELECT relay.remove_past_quota_months() AS n`)).rows[0].n).toBe(1)
     expect((await app.query(`SELECT relay.remove_orphaned_health_reports() AS n`)).rows[0].n).toBe(1)
     expect((await app.query(`SELECT relay.remove_old_removal_log() AS n`)).rows[0].n).toBe(1)
 
     const hs = await app.query(`SELECT handshake_id FROM relay.handshake WHERE handshake_id = ANY ($1::text[])`, [[unmatched, young, stale]])
-    expect(hs.rows.map((r) => r.handshake_id)).toEqual([young])
-    expect((await app.query(`SELECT count(*)::int AS n FROM relay.health_report WHERE handshake_id = ANY ($1::text[])`, [[unmatched, stale, 'hs-never-registered']])).rows[0].n).toBe(0)
+    expect(hs.rows.map((r) => r.handshake_id).sort()).toEqual([young, stale].sort())
+    expect((await app.query(`SELECT count(*)::int AS n FROM relay.health_report WHERE handshake_id = ANY ($1::text[])`, [[unmatched, 'hs-never-registered']])).rows[0].n).toBe(0)
+    expect((await app.query(`SELECT count(*)::int AS n FROM relay.health_report WHERE handshake_id = $1`, [stale])).rows[0].n).toBe(1)
     expect((await app.query(`SELECT count(*)::int AS n FROM relay.monthly_quota WHERE user_id = 'q'`)).rows[0].n).toBe(2)
     const log = await withClient(db.admin, (c) =>
       c.query(
@@ -112,8 +107,6 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL: e-mail routes and retention', (
     )
     expect(log.rows).toEqual([
       { table_name: 'handshake', rule: 'email_route_unmatched' },
-      { table_name: 'health_report', rule: 'handshake_removed' },
-      { table_name: 'handshake', rule: 'unused_for_ttl' },
       { table_name: 'health_report', rule: 'handshake_removed' },
       { table_name: 'health_report', rule: 'handshake_gone' },
     ])

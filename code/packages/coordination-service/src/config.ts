@@ -46,11 +46,6 @@ export interface CoordinationConfig {
   max_connections: number
   /** Session TTL in seconds — handshakes older than this are purged. */
   session_ttl_seconds: number
-  /**
-   * Handshake registry retention in seconds. PostgreSQL: a registration is removed this long after
-   * its last use (default 30 days, retention class c). SQLite (until its removal): after creation.
-   */
-  handshake_ttl_seconds: number
 }
 
 export function loadConfig(): CoordinationConfig {
@@ -64,7 +59,12 @@ export function loadConfig(): CoordinationConfig {
   const heartbeat = parseInt(process.env.COORD_WS_HEARTBEAT_INTERVAL ?? '30000', 10)
   const maxConn = parseInt(process.env.COORD_MAX_CONNECTIONS ?? '10000', 10)
   const sessionTtl = parseInt(process.env.COORD_SESSION_TTL_SECONDS ?? '86400', 10) // 24h default
-  const handshakeTtl = parseInt(process.env.COORD_HANDSHAKE_TTL_SECONDS ?? '2592000', 10) // 30d default
+  // Handshake registrations are not removed by inactivity (Q7): the old setting is no longer read.
+  if (process.env.COORD_HANDSHAKE_TTL_SECONDS !== undefined) {
+    console.warn(
+      '[Coordination] COORD_HANDSHAKE_TTL_SECONDS is set but no longer read: handshake registrations are not removed by inactivity',
+    )
+  }
 
   const storeSel = (process.env.COORD_STORE ?? 'sqlite').trim().toLowerCase()
   if (storeSel !== 'sqlite' && storeSel !== 'postgres') {
@@ -97,7 +97,6 @@ export function loadConfig(): CoordinationConfig {
     ws_heartbeat_interval: heartbeat,
     max_connections: maxConn,
     session_ttl_seconds: sessionTtl,
-    handshake_ttl_seconds: handshakeTtl,
   } as Omit<CoordinationConfig, 'db_key' | 'routing_keys'> as CoordinationConfig
   Object.defineProperty(config, 'db_key', { value: dbKey, enumerable: false, writable: false })
   Object.defineProperty(config, 'routing_keys', { value: routingKeys, enumerable: false, writable: false })

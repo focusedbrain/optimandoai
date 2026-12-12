@@ -16,12 +16,26 @@ CREATE TABLE IF NOT EXISTS coordination_capsules (
   capsule_json TEXT NOT NULL,
   received_at TEXT NOT NULL,
   pushed_at TEXT,
+  -- No longer set: an acknowledged capsule is deleted at the ACK (the column stays in existing files).
   acknowledged_at TEXT,
-  expires_at TEXT NOT NULL
+  expires_at TEXT NOT NULL,
+  -- The receiver's beap_ingest_ack for this capsule was forwarded to the sender.
+  ingest_ack_forwarded INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_coord_recipient ON coordination_capsules(recipient_user_id, acknowledged_at);
 CREATE INDEX IF NOT EXISTS idx_coord_expires ON coordination_capsules(expires_at);
+
+-- What is left of an acknowledged capsule whose beap_ingest_ack was not forwarded yet: only the
+-- fields needed to forward it. Removed when it is forwarded, at the latest one hour after the ACK.
+CREATE TABLE IF NOT EXISTS coordination_ingest_ack_routes (
+  capsule_id TEXT PRIMARY KEY,
+  handshake_id TEXT NOT NULL,
+  sender_user_id TEXT NOT NULL,
+  sender_device_id TEXT,
+  recipient_user_id TEXT NOT NULL,
+  acknowledged_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   handshake_id TEXT PRIMARY KEY,
@@ -35,9 +49,7 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   acceptor_device_name TEXT,
   initiator_iss TEXT,
   acceptor_iss TEXT,
-  created_at TEXT NOT NULL,
-  -- Day (YYYY-MM-DD, UTC) of the last registration, capsule or health report.
-  last_used_day TEXT
+  created_at TEXT NOT NULL
 );
 
 -- Per-user 6-digit pairing codes for device handshake routing.
@@ -93,6 +105,8 @@ function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
   db.exec(`DELETE FROM coordination_handshake_registry WHERE instr(initiator_user_id, '@') > 0 OR instr(acceptor_user_id, '@') > 0`)
   db.exec(`DELETE FROM coordination_capsules WHERE instr(recipient_user_id, '@') > 0`)
   db.exec('DROP TABLE IF EXISTS coordination_token_cache')
+  // Handshake registrations are not removed by inactivity, so the day of last use is not kept.
+  if (names.has('last_used_day')) db.exec('ALTER TABLE coordination_handshake_registry DROP COLUMN last_used_day')
   if (!names.has('initiator_device_id')) {
     db.exec(
       'ALTER TABLE coordination_handshake_registry ADD COLUMN initiator_device_id TEXT DEFAULT NULL',
@@ -113,13 +127,33 @@ function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
     // register-handshake from each principal; first recorded iss wins.
     'initiator_iss',
     'acceptor_iss',
-    'last_used_day',
   ] as const) {
     if (!names.has(col)) {
       db.exec(
         `ALTER TABLE coordination_handshake_registry ADD COLUMN ${col} TEXT DEFAULT NULL`,
       )
     }
+  }
+}
+
+function applyCapsuleMigrations(db: RelayDatabase): void {
+  const names = new Set(
+    (db.prepare(`PRAGMA table_info(coordination_capsules)`).all() as Array<{ name: string }>).map((c) => c.name),
+  )
+  if (!names.has('ingest_ack_forwarded')) {
+    db.exec('ALTER TABLE coordination_capsules ADD COLUMN ingest_ack_forwarded INTEGER NOT NULL DEFAULT 0')
+  }
+  // No content survives the ACK: capsules acknowledged under the earlier rule (kept one hour) go now.
+  db.exec('DELETE FROM coordination_capsules WHERE acknowledged_at IS NOT NULL')
+}
+
+/** sender_device_id of a stored capsule body, or null (the body was validated as JSON at intake). */
+function senderDeviceIdOf(capsuleJson: string): string | null {
+  try {
+    const sd = (JSON.parse(capsuleJson) as Record<string, unknown>).sender_device_id
+    return typeof sd === 'string' && sd.trim().length > 0 ? sd.trim() : null
+  } catch {
+    return null
   }
 }
 
@@ -149,6 +183,7 @@ export interface StoreAdapter {
     recipientUserId: string
   } | null
   acknowledgeCapsules(ids: string[], userId: string, emailRoutes?: readonly string[]): number
+  markIngestAckForwarded(id: string): void
   countPending(): number
   countPendingForRecipient(recipientUserId: string): number
   /** Unacked, non-expired pending rows grouped by recipient_device_id (for relay drain diagnostics). */
@@ -157,7 +192,6 @@ export interface StoreAdapter {
   ): Array<{ recipient_device_id: string | null; count: number }>
   cleanupExpired(): number
   cleanupAcknowledged(): number
-  cleanupStaleHandshakes(ttlSeconds: number): number
   cleanupUnmatchedEmailRoutes(ttlSeconds: number): number
   cleanupRetention(): number
   upsertHandshakeHealthReport(
@@ -206,6 +240,7 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
         // Column already exists — SQLite throws on duplicate ADD COLUMN.
       }
       applyHandshakeRegistryMigrations(db)
+      applyCapsuleMigrations(db)
       // Write page 1 to the main file now, so the file on disk is encrypted from the first moment.
       db.pragma('wal_checkpoint(TRUNCATE)')
     },
@@ -261,7 +296,6 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
         now,
         expires,
       )
-      d.prepare(`UPDATE coordination_handshake_registry SET last_used_day = ? WHERE handshake_id = ? AND (last_used_day IS NULL OR last_used_day < ?)`).run(now.slice(0, 10), handshakeId, now.slice(0, 10))
     },
 
     getPendingCapsules(
@@ -319,20 +353,29 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
             capsule_json: string
           }
         | undefined
-      if (!row) return null
-      let senderDeviceId: string | null = null
-      try {
-        const cap = JSON.parse(row.capsule_json) as Record<string, unknown>
-        const sd = cap.sender_device_id
-        if (typeof sd === 'string' && sd.trim().length > 0) senderDeviceId = sd.trim()
-      } catch {
-        /* ignore */
+      if (row) {
+        return {
+          handshakeId: row.handshake_id,
+          senderUserId: row.sender_user_id,
+          senderDeviceId: senderDeviceIdOf(row.capsule_json),
+          recipientUserId: row.recipient_user_id,
+        }
       }
+      // An acknowledged capsule whose ingest ack was not forwarded yet: only its stub is left.
+      const stub = d
+        .prepare(
+          `SELECT handshake_id, sender_user_id, sender_device_id, recipient_user_id
+           FROM coordination_ingest_ack_routes WHERE capsule_id = ?`,
+        )
+        .get(id) as
+        | { handshake_id: string; sender_user_id: string; sender_device_id: string | null; recipient_user_id: string }
+        | undefined
+      if (!stub) return null
       return {
-        handshakeId: row.handshake_id,
-        senderUserId: row.sender_user_id,
-        senderDeviceId,
-        recipientUserId: row.recipient_user_id,
+        handshakeId: stub.handshake_id,
+        senderUserId: stub.sender_user_id,
+        senderDeviceId: stub.sender_device_id,
+        recipientUserId: stub.recipient_user_id,
       }
     },
 
@@ -342,18 +385,54 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
       const now = new Date().toISOString()
       const allowedRecipients = [userId, ...emailRoutes]
       const inList = allowedRecipients.map(() => '?').join(', ')
-      const upd = d.prepare(
-        `UPDATE coordination_capsules SET acknowledged_at = ? WHERE id = ? AND recipient_user_id IN (${inList})`,
+      // At the ACK the capsule and its content are deleted. If the receiver's ingest ack was not
+      // forwarded yet, a stub with the fields needed to forward it stays (at most one hour).
+      const sel = d.prepare(
+        `SELECT id, handshake_id, sender_user_id, recipient_user_id, capsule_json, ingest_ack_forwarded
+         FROM coordination_capsules WHERE id = ? AND recipient_user_id IN (${inList})`,
       )
-      let acknowledged = 0
-      for (const id of ids) {
-        if (upd.run(now, id, ...allowedRecipients).changes > 0) acknowledged++
-      }
+      const stub = d.prepare(
+        `INSERT OR REPLACE INTO coordination_ingest_ack_routes
+           (capsule_id, handshake_id, sender_user_id, sender_device_id, recipient_user_id, acknowledged_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      const del = d.prepare(`DELETE FROM coordination_capsules WHERE id = ?`)
+      const ack = d.transaction((list: string[]): number => {
+        let n = 0
+        for (const id of list) {
+          const row = sel.get(id, ...allowedRecipients) as
+            | {
+                id: string
+                handshake_id: string
+                sender_user_id: string
+                recipient_user_id: string
+                capsule_json: string
+                ingest_ack_forwarded: number
+              }
+            | undefined
+          if (!row) continue
+          if (!row.ingest_ack_forwarded) {
+            stub.run(row.id, row.handshake_id, row.sender_user_id, senderDeviceIdOf(row.capsule_json), row.recipient_user_id, now)
+          }
+          del.run(row.id)
+          n++
+        }
+        return n
+      })
+      const acknowledged = ack(ids)
       const unauthorized = ids.length - acknowledged
       if (unauthorized > 0) {
-        console.warn('[Coordination] ACK_UNAUTHORIZED', { user_id: userId, capsule_ids: ids, unauthorized })
+        console.warn('[Coordination] ACK_UNAUTHORIZED', { user_id: userId, capsule_count: ids.length, unauthorized })
       }
       return acknowledged
+    },
+
+    markIngestAckForwarded(id: string): void {
+      const d = ensureDb()
+      d.transaction(() => {
+        d.prepare(`UPDATE coordination_capsules SET ingest_ack_forwarded = 1 WHERE id = ?`).run(id)
+        d.prepare(`DELETE FROM coordination_ingest_ack_routes WHERE capsule_id = ?`).run(id)
+      })()
     },
 
     countPending(): number {
@@ -394,21 +473,9 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
 
     cleanupAcknowledged(): number {
       const d = ensureDb()
+      // Stubs of acknowledged capsules whose ingest ack was never forwarded: one hour after the ACK.
       const cutoff = new Date(Date.now() - 60 * 60 * 1000).toISOString()
-      const r = d.prepare(`DELETE FROM coordination_capsules WHERE acknowledged_at IS NOT NULL AND acknowledged_at < ?`).run(cutoff)
-      return r.changes
-    },
-
-    cleanupStaleHandshakes(ttlSeconds: number): number {
-      const d = ensureDb()
-      // Counted in whole days from the last use (as the PostgreSQL store does).
-      const cutoffDay = new Date(Date.now() - ttlSeconds * 1000).toISOString().slice(0, 10)
-      const r = d
-        .prepare(
-          `DELETE FROM coordination_handshake_registry
-           WHERE COALESCE(last_used_day, substr(created_at, 1, 10)) < ?`,
-        )
-        .run(cutoffDay)
+      const r = d.prepare(`DELETE FROM coordination_ingest_ack_routes WHERE acknowledged_at < ?`).run(cutoff)
       return r.changes
     },
 
@@ -470,7 +537,6 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
         endpointKind,
         now,
       )
-      d.prepare(`UPDATE coordination_handshake_registry SET last_used_day = ? WHERE handshake_id = ? AND (last_used_day IS NULL OR last_used_day < ?)`).run(now.slice(0, 10), handshakeId, now.slice(0, 10))
     },
 
     getHandshakeHealthReport(handshakeId: string, reporterDeviceId: string) {

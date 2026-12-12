@@ -6,17 +6,19 @@
 --   (a) written once, never changed: relay.capsule, relay.removal_log
 --       relay_app may SELECT (capsule only); rows are added by functions; a trigger refuses
 --       UPDATE, DELETE and TRUNCATE for every role except the table owner.
---   (b) changed after written: relay.capsule_state, relay.handshake, relay.pairing_code,
---       relay.health_report, relay.monthly_quota, relay.ops_status
+--   (b) changed after written: relay.capsule_state, relay.ingest_ack_route, relay.handshake,
+--       relay.pairing_code, relay.health_report, relay.monthly_quota, relay.ops_status
 --       relay_app may SELECT; every change goes through one narrow function below.
 -- Removal of rows: one function per rule; each writes what it removed to relay.removal_log
 -- (except the removal of old removal_log rows itself).
 -- What the relay does not keep: no e-mail address (decision D-A: a side not known by its account
 -- yet is named by a keyed fingerprint, "efp<version>:<hex>"), no token cache (validated tokens are
 -- cached in the relay's memory only).
--- Retention: capsules until one hour after the ACK, or expiry; a handshake registration until handshake_ttl_seconds
--- after its last use (day granularity); an unmatched e-mail route 7 days after registration;
--- quota rows of months before last month; removal_log rows 90 days.
+-- Retention: a capsule until its ACK (deleted with its content at the ACK) or its expiry; the
+-- forwarding stub of an acknowledged capsule until its ingest ack is forwarded, at most one hour;
+-- a handshake registration is not removed by inactivity, only when a side is still an unmatched
+-- e-mail route 7 days after registration; quota rows of months before last month; removal_log
+-- rows 90 days.
 -- Invariants that must hold under concurrency are enforced here (constraints, a transaction
 -- advisory lock per key, single statements), not only in the relay's code.
 
@@ -44,14 +46,26 @@ CREATE TABLE relay.capsule (
 CREATE INDEX capsule_recipient_seq ON relay.capsule (recipient_user_id, seq);
 CREATE INDEX capsule_expires ON relay.capsule (expires_at);
 
--- ── (b) delivery state of a capsule: handed out until ACK, the ACK only moves forward ───────
+-- ── (b) delivery state of a capsule: handed out until the ACK, which deletes the capsule ─────
 CREATE TABLE relay.capsule_state (
   capsule_id text PRIMARY KEY REFERENCES relay.capsule (id) ON DELETE CASCADE,
   pushed_at timestamptz,
-  acknowledged_at timestamptz
+  -- The receiver's beap_ingest_ack for this capsule was forwarded to the sender.
+  ingest_ack_forwarded boolean NOT NULL DEFAULT false
 );
-CREATE INDEX capsule_state_acknowledged ON relay.capsule_state (acknowledged_at)
-  WHERE acknowledged_at IS NOT NULL;
+
+-- ── (b) what is left of an acknowledged capsule whose ingest ack was not forwarded yet ──────
+-- Only the fields needed to forward the beap_ingest_ack; no content. Removed when the ack is
+-- forwarded, at the latest one hour after the ACK.
+CREATE TABLE relay.ingest_ack_route (
+  capsule_id text PRIMARY KEY,
+  handshake_id text NOT NULL,
+  sender_user_id text NOT NULL,
+  sender_device_id text,
+  recipient_user_id text NOT NULL,
+  acknowledged_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ingest_ack_route_acknowledged ON relay.ingest_ack_route (acknowledged_at);
 
 -- ── (b) handshake registry ──────────────────────────────────────────────────────────────────
 CREATE TABLE relay.handshake (
@@ -68,12 +82,9 @@ CREATE TABLE relay.handshake (
   -- OIDC issuer per side: once recorded, never changed.
   initiator_iss text,
   acceptor_iss text,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  -- Day of the last registration, capsule or health report; the retention rule counts from it.
-  last_used_day date NOT NULL DEFAULT current_date
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX handshake_created ON relay.handshake (created_at);
-CREATE INDEX handshake_last_used ON relay.handshake (last_used_day);
 
 -- An e-mail fingerprint as stored by the relay (decision D-A).
 CREATE FUNCTION relay.is_email_route(p_value text) RETURNS boolean
@@ -209,7 +220,6 @@ BEGIN
     SELECT count(*) INTO v_pending
       FROM relay.capsule c JOIN relay.capsule_state s ON s.capsule_id = c.id
      WHERE c.recipient_user_id = p_recipient_user_id
-       AND s.acknowledged_at IS NULL
        AND c.expires_at > now();
     IF v_pending >= p_max_pending THEN
       RETURN 'recipient_full';
@@ -225,8 +235,6 @@ BEGIN
   VALUES (p_id, p_handshake_id, p_sender_user_id, p_recipient_user_id, p_recipient_device_id,
           p_capsule_json, now(), now() + make_interval(days => p_retention_days));
   INSERT INTO relay.capsule_state (capsule_id) VALUES (p_id);
-  UPDATE relay.handshake SET last_used_day = current_date
-   WHERE handshake_id = p_handshake_id AND last_used_day < current_date;
   RETURN 'stored';
 END
 $$;
@@ -240,20 +248,70 @@ AS $$
   UPDATE relay.capsule_state SET pushed_at = GREATEST(pushed_at, now()) WHERE capsule_id = p_capsule_id;
 $$;
 
--- acknowledged_at: set or moved forward, never back to NULL or earlier. Only capsules addressed to
--- one of p_recipients (the account id and its e-mail routes) are touched. Returns the ids that
--- matched. The capsule stays one hour after the ACK: a beap_ingest_ack sent after the ACK still
--- finds its route (pinned by the contract suite).
-CREATE FUNCTION relay.acknowledge_capsules(p_ids text[], p_recipients text[]) RETURNS SETOF text
-LANGUAGE sql SECURITY DEFINER
+-- sender_device_id of a stored capsule body, or NULL (as the relay reads it for routing).
+CREATE FUNCTION relay.capsule_sender_device_id(p_capsule_json text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE
 SET search_path = pg_catalog, pg_temp
 AS $$
-  UPDATE relay.capsule_state s SET acknowledged_at = GREATEST(s.acknowledged_at, now())
-    FROM relay.capsule c
-   WHERE c.id = s.capsule_id
-     AND c.id = ANY (p_ids)
-     AND c.recipient_user_id = ANY (p_recipients)
-  RETURNING s.capsule_id;
+BEGIN
+  RETURN NULLIF(btrim((p_capsule_json::json) ->> 'sender_device_id', E' \t\r\n'), '');
+EXCEPTION WHEN others THEN
+  RETURN NULL;
+END
+$$;
+
+-- The ACK: only capsules addressed to one of p_recipients (the account id and its e-mail routes)
+-- are touched. Each is deleted with its content at once. If the receiver's ingest ack was not
+-- forwarded yet, a stub with the forwarding fields is kept (relay.ingest_ack_route). The state row
+-- is locked first, so a concurrent relay.mark_ingest_ack_forwarded either runs before (no stub) or
+-- after (it removes the stub). Returns the ids that matched.
+CREATE FUNCTION relay.acknowledge_capsules(p_ids text[], p_recipients text[]) RETURNS SETOF text
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  RETURN QUERY
+  WITH acked AS (
+    SELECT c.id, c.handshake_id, c.sender_user_id, c.recipient_user_id, c.capsule_json,
+           s.ingest_ack_forwarded
+      FROM relay.capsule c JOIN relay.capsule_state s ON s.capsule_id = c.id
+     WHERE c.id = ANY (p_ids)
+       AND c.recipient_user_id = ANY (p_recipients)
+       FOR UPDATE OF s
+  ), stub AS (
+    INSERT INTO relay.ingest_ack_route (capsule_id, handshake_id, sender_user_id, sender_device_id,
+                                        recipient_user_id, acknowledged_at)
+    SELECT a.id, a.handshake_id, a.sender_user_id, relay.capsule_sender_device_id(a.capsule_json),
+           a.recipient_user_id, now()
+      FROM acked a
+     WHERE NOT a.ingest_ack_forwarded
+    ON CONFLICT (capsule_id) DO NOTHING
+    RETURNING 1
+  ), gone AS (
+    DELETE FROM relay.capsule c USING acked a WHERE c.id = a.id RETURNING c.id
+  ), logged AS (
+    INSERT INTO relay.removal_log (table_name, row_key, rule)
+    SELECT 'capsule', g.id, 'acknowledged' FROM gone g RETURNING row_key
+  )
+  SELECT l.row_key FROM logged l;
+END
+$$;
+
+-- The receiver's ingest ack was forwarded: remember it while the capsule is stored (so the ACK
+-- keeps no stub), and remove the stub if the ACK came first. Two statements, so the second sees
+-- a stub that a concurrent ACK committed while the first waited for its row lock.
+CREATE FUNCTION relay.mark_ingest_ack_forwarded(p_capsule_id text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  UPDATE relay.capsule_state SET ingest_ack_forwarded = true WHERE capsule_id = p_capsule_id;
+  WITH gone AS (
+    DELETE FROM relay.ingest_ack_route WHERE capsule_id = p_capsule_id RETURNING capsule_id
+  )
+  INSERT INTO relay.removal_log (table_name, row_key, rule)
+  SELECT 'ingest_ack_route', capsule_id, 'ingest_ack_forwarded' FROM gone;
+END
 $$;
 
 -- ── removal: one function per rule, each logged ─────────────────────────────────────────────
@@ -270,45 +328,19 @@ AS $$
   SELECT count(*)::integer FROM logged;
 $$;
 
-CREATE FUNCTION relay.remove_acknowledged_capsules() RETURNS integer
+-- The stub of an acknowledged capsule whose ingest ack was never forwarded: one hour after the ACK.
+CREATE FUNCTION relay.remove_ingest_ack_routes() RETURNS integer
 LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
   WITH gone AS (
-    DELETE FROM relay.capsule c
-     USING relay.capsule_state s
-     WHERE s.capsule_id = c.id
-       AND s.acknowledged_at IS NOT NULL
-       AND s.acknowledged_at < now() - interval '1 hour'
-    RETURNING c.id
+    DELETE FROM relay.ingest_ack_route WHERE acknowledged_at < now() - interval '1 hour'
+    RETURNING capsule_id
   ), logged AS (
     INSERT INTO relay.removal_log (table_name, row_key, rule)
-    SELECT 'capsule', id, 'acknowledged_1h' FROM gone RETURNING 1
+    SELECT 'ingest_ack_route', capsule_id, 'acknowledged_1h' FROM gone RETURNING 1
   )
   SELECT count(*)::integer FROM logged;
-$$;
-
--- A handshake registration not used (registration, capsule, health report) for p_ttl_seconds,
--- counted in whole days from its last use; its health reports go with it.
-CREATE FUNCTION relay.remove_stale_handshakes(p_ttl_seconds integer) RETURNS integer
-LANGUAGE sql SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp
-AS $$
-  WITH gone AS (
-    DELETE FROM relay.handshake
-     WHERE last_used_day < (now() - make_interval(secs => GREATEST(p_ttl_seconds, 0)))::date
-    RETURNING handshake_id
-  ), reports AS (
-    DELETE FROM relay.health_report r USING gone g WHERE r.handshake_id = g.handshake_id
-    RETURNING r.handshake_id, r.reporter_device_id
-  ), logged AS (
-    INSERT INTO relay.removal_log (table_name, row_key, rule)
-    SELECT 'handshake', handshake_id, 'unused_for_ttl' FROM gone
-    UNION ALL
-    SELECT 'health_report', handshake_id || '/' || reporter_device_id, 'handshake_removed' FROM reports
-    RETURNING table_name
-  )
-  SELECT count(*)::integer FROM logged WHERE table_name = 'handshake';
 $$;
 
 -- A side still named by an e-mail fingerprint p_ttl_seconds after registration was never taken
@@ -451,15 +483,14 @@ BEGIN
   INSERT INTO relay.handshake AS h (
     handshake_id, initiator_user_id, acceptor_user_id,
     initiator_device_id, acceptor_device_id, initiator_device_role, acceptor_device_role,
-    initiator_device_name, acceptor_device_name, initiator_iss, acceptor_iss, created_at, last_used_day)
+    initiator_device_name, acceptor_device_name, initiator_iss, acceptor_iss, created_at)
   VALUES (
     p_handshake_id, v_ini, v_acc,
     p_initiator_device_id, p_acceptor_device_id, p_initiator_device_role, p_acceptor_device_role,
-    p_initiator_device_name, p_acceptor_device_name, p_initiator_iss, p_acceptor_iss, now(), current_date)
+    p_initiator_device_name, p_acceptor_device_name, p_initiator_iss, p_acceptor_iss, now())
   ON CONFLICT (handshake_id) DO UPDATE SET
     initiator_user_id = EXCLUDED.initiator_user_id,
     acceptor_user_id = EXCLUDED.acceptor_user_id,
-    last_used_day = current_date,
     initiator_device_id = COALESCE(EXCLUDED.initiator_device_id, h.initiator_device_id),
     acceptor_device_id = COALESCE(EXCLUDED.acceptor_device_id, h.acceptor_device_id),
     initiator_device_role = COALESCE(EXCLUDED.initiator_device_role, h.initiator_device_role),
@@ -530,8 +561,6 @@ AS $$
     reason = EXCLUDED.reason,
     endpoint_kind = EXCLUDED.endpoint_kind,
     updated_at = EXCLUDED.updated_at;
-  UPDATE relay.handshake SET last_used_day = current_date
-   WHERE handshake_id = p_handshake_id AND last_used_day < current_date;
 $$;
 
 -- ── facts for /health, recorded by the provisioning tool ────────────────────────────────────
@@ -566,16 +595,17 @@ $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA relay FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA relay FROM PUBLIC;
 
-GRANT SELECT ON relay.capsule, relay.capsule_state, relay.handshake,
+GRANT SELECT ON relay.capsule, relay.capsule_state, relay.ingest_ack_route, relay.handshake,
   relay.pairing_code, relay.health_report, relay.monthly_quota, relay.ops_status TO relay_app;
 GRANT EXECUTE ON FUNCTION
   relay.store_capsule(text, text, text, text, text, text, integer, integer, text, text, integer),
   relay.consume_monthly_quota(text, text, integer),
   relay.mark_pushed(text),
   relay.acknowledge_capsules(text[], text[]),
+  relay.mark_ingest_ack_forwarded(text),
+  relay.capsule_sender_device_id(text),
   relay.remove_expired_capsules(),
-  relay.remove_acknowledged_capsules(),
-  relay.remove_stale_handshakes(integer),
+  relay.remove_ingest_ack_routes(),
   relay.remove_unmatched_email_routes(integer),
   relay.remove_past_quota_months(),
   relay.remove_orphaned_health_reports(),

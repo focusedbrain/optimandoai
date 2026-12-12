@@ -50,6 +50,13 @@ import {
 /** WebSocket close code for a login token sent in the URL (decision D-B). */
 export const WS_CLOSE_TOKEN_IN_URL = 4400
 
+/**
+ * Frame sent back to a receiver whose beap_ingest_ack names a capsule the relay no longer holds a
+ * route for (the capsule was acknowledged and its forwarding stub is gone). Wire contract version 4.
+ */
+export const BEAP_INGEST_ACK_REFUSED_FRAME_TYPE = 'beap_ingest_ack_refused'
+export const INGEST_ACK_ROUTE_GONE = 'ingest_ack_route_gone'
+
 const log = {
   info(message: string, meta?: Record<string, unknown>): void {
     if (meta !== undefined) console.log(`[Coordination] ${message}`, meta)
@@ -1450,6 +1457,24 @@ export async function createServer(config: CoordinationConfig): Promise<{
       }
     })
 
+    /** Typed answer to a beap_ingest_ack whose capsule route is gone (wire contract version 4). */
+    function sendIngestAckRefused(relayId: string, handshakeId: string, rowId: string): void {
+      console.log(
+        '[RELAY-QUEUE] beap_ingest_ack_refused',
+        JSON.stringify({ relay_id: relayId, handshake_id: handshakeId, reason: INGEST_ACK_ROUTE_GONE }),
+      )
+      if (ws.readyState !== ws.OPEN) return
+      ws.send(
+        JSON.stringify({
+          type: BEAP_INGEST_ACK_REFUSED_FRAME_TYPE,
+          relay_id: relayId,
+          handshake_id: handshakeId,
+          row_id: rowId,
+          reason: INGEST_ACK_ROUTE_GONE,
+        }),
+      )
+    }
+
     async function forwardIngestAck(msg: {
       relay_id?: unknown
       handshake_id?: unknown
@@ -1465,7 +1490,14 @@ export async function createServer(config: CoordinationConfig): Promise<{
       if (!relayId || !handshakeId || !rowId || !ackIdentity) return
       if (hasNul(relayId, handshakeId, rowId)) return
       const route = await store.getCapsuleRelayRoute(relayId)
-      if (!route || route.recipientUserId !== ackIdentity.userId) return
+      if (!route || route.recipientUserId !== ackIdentity.userId) {
+        // Neither the capsule nor its forwarding stub is (still) there for this receiver: the
+        // capsule was acknowledged and its stub removed (forwarded, or one hour after the ACK), or
+        // the id is unknown. The two cases answer alike, so the frame tells nothing about other
+        // accounts' capsules.
+        sendIngestAckRefused(relayId, handshakeId, rowId)
+        return
+      }
       // The ack must name the handshake of the capsule it answers (a recipient cannot attribute
       // a typed error to another handshake's sender).
       if (route.handshakeId !== handshakeId) {
@@ -1521,6 +1553,7 @@ export async function createServer(config: CoordinationConfig): Promise<{
         ws,
       )
       if (pushed) {
+        await store.markIngestAckForwarded(relayId)
         console.log(
           '[RELAY-QUEUE] beap_ingest_ack_forwarded',
           JSON.stringify({

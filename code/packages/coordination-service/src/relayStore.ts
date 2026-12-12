@@ -104,15 +104,23 @@ export interface RelayStore {
   /** Unacknowledged, unexpired capsules for a recipient (and device), oldest first. */
   getPendingCapsules(userId: string, emailRoutes: readonly string[], deviceId?: string | null): Promise<PendingCapsule[]>
   markPushed(id: string): Promise<void>
+  /** The route of a stored capsule, or of the stub an acknowledged capsule leaves until its ingest ack is forwarded. */
   getCapsuleRelayRoute(id: string): Promise<CapsuleRelayRoute | null>
-  /** Acknowledge capsules addressed to this recipient (account id or one of its e-mail routes); returns how many matched. */
+  /**
+   * Acknowledge capsules addressed to this recipient (account id or one of its e-mail routes);
+   * returns how many matched. The capsule and its content are deleted at once; if its ingest ack was
+   * not forwarded yet, a stub with the forwarding fields stays (removed by markIngestAckForwarded or
+   * cleanupAcknowledged, at the latest one hour after the ACK).
+   */
   acknowledgeCapsules(ids: string[], userId: string, emailRoutes: readonly string[]): Promise<number>
+  /** The receiver's beap_ingest_ack for this capsule was forwarded to the sender: drop its stub, if any. */
+  markIngestAckForwarded(id: string): Promise<void>
   countPending(): Promise<number>
   countPendingForRecipient(recipientUserId: string): Promise<number>
   getPendingDeviceAggregateForUser(userId: string): Promise<Array<{ recipient_device_id: string | null; count: number }>>
   cleanupExpired(): Promise<number>
+  /** Remove stubs of acknowledged capsules one hour after the ACK. */
   cleanupAcknowledged(): Promise<number>
-  cleanupStaleHandshakes(ttlSeconds: number): Promise<number>
   /** Remove handshake registrations whose e-mail route was not matched within the period (D-A). */
   cleanupUnmatchedEmailRoutes(ttlSeconds: number): Promise<number>
   /** Other retention rules of the store (quota months, removal log, orphaned health reports). */

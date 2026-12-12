@@ -236,10 +236,9 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       const dev = typeof deviceId === 'string' && deviceId.trim().length > 0 ? deviceId.trim() : null
       const r = await q<PendingCapsule>(
         `SELECT c.id, c.capsule_json
-           FROM relay.capsule c JOIN relay.capsule_state s ON s.capsule_id = c.id
+           FROM relay.capsule c
           WHERE c.recipient_user_id = ANY ($1::text[])
             AND ($2::text IS NULL OR c.recipient_device_id = $2 OR c.recipient_device_id IS NULL)
-            AND s.acknowledged_at IS NULL
             AND c.expires_at > now()
           ORDER BY c.seq`,
         [recipients, dev],
@@ -253,27 +252,30 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
     },
 
     async getCapsuleRelayRoute(id: string): Promise<CapsuleRelayRoute | null> {
-      const r = await q<{ handshake_id: string; sender_user_id: string; recipient_user_id: string; capsule_json: string }>(
-        `SELECT handshake_id, sender_user_id, recipient_user_id, capsule_json FROM relay.capsule WHERE id = $1`,
+      // A stored capsule, or the stub an acknowledged capsule leaves until its ingest ack is forwarded.
+      const r = await q<{ handshake_id: string; sender_user_id: string; sender_device_id: string | null; recipient_user_id: string }>(
+        `SELECT handshake_id, sender_user_id, relay.capsule_sender_device_id(capsule_json) AS sender_device_id,
+                recipient_user_id
+           FROM relay.capsule WHERE id = $1
+         UNION ALL
+         SELECT handshake_id, sender_user_id, sender_device_id, recipient_user_id
+           FROM relay.ingest_ack_route WHERE capsule_id = $1
+         LIMIT 1`,
         [id],
         true,
       )
       const row = r.rows[0]
       if (!row) return null
-      let senderDeviceId: string | null = null
-      try {
-        const cap = JSON.parse(row.capsule_json) as Record<string, unknown>
-        const sd = cap.sender_device_id
-        if (typeof sd === 'string' && sd.trim().length > 0) senderDeviceId = sd.trim()
-      } catch {
-        /* ignore */
-      }
       return {
         handshakeId: row.handshake_id,
         senderUserId: row.sender_user_id,
-        senderDeviceId,
+        senderDeviceId: row.sender_device_id,
         recipientUserId: row.recipient_user_id,
       }
+    },
+
+    async markIngestAckForwarded(id: string): Promise<void> {
+      await q(`SELECT relay.mark_ingest_ack_forwarded($1)`, [id], true)
     },
 
     async acknowledgeCapsules(ids: string[], userId: string, emailRoutes: readonly string[]): Promise<number> {
@@ -291,8 +293,7 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
 
     async countPending(): Promise<number> {
       const r = await q<{ n: string }>(
-        `SELECT count(*) AS n FROM relay.capsule c JOIN relay.capsule_state s ON s.capsule_id = c.id
-          WHERE s.acknowledged_at IS NULL AND c.expires_at > now()`,
+        `SELECT count(*) AS n FROM relay.capsule c WHERE c.expires_at > now()`,
         [],
         true,
       )
@@ -301,8 +302,8 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
 
     async countPendingForRecipient(recipientUserId: string): Promise<number> {
       const r = await q<{ n: string }>(
-        `SELECT count(*) AS n FROM relay.capsule c JOIN relay.capsule_state s ON s.capsule_id = c.id
-          WHERE c.recipient_user_id = $1 AND s.acknowledged_at IS NULL AND c.expires_at > now()`,
+        `SELECT count(*) AS n FROM relay.capsule c
+          WHERE c.recipient_user_id = $1 AND c.expires_at > now()`,
         [recipientUserId],
         true,
       )
@@ -312,8 +313,8 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
     async getPendingDeviceAggregateForUser(userId: string) {
       const r = await q<{ recipient_device_id: string | null; count: string }>(
         `SELECT c.recipient_device_id, count(*) AS count
-           FROM relay.capsule c JOIN relay.capsule_state s ON s.capsule_id = c.id
-          WHERE c.recipient_user_id = $1 AND s.acknowledged_at IS NULL AND c.expires_at > now()
+           FROM relay.capsule c
+          WHERE c.recipient_user_id = $1 AND c.expires_at > now()
           GROUP BY c.recipient_device_id`,
         [userId],
         true,
@@ -327,12 +328,7 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
     },
 
     async cleanupAcknowledged(): Promise<number> {
-      const r = await q<{ n: number }>(`SELECT relay.remove_acknowledged_capsules() AS n`, [], true)
-      return Number(r.rows[0]?.n ?? 0)
-    },
-
-    async cleanupStaleHandshakes(ttlSeconds: number): Promise<number> {
-      const r = await q<{ n: number }>(`SELECT relay.remove_stale_handshakes($1) AS n`, [Math.floor(ttlSeconds)], true)
+      const r = await q<{ n: number }>(`SELECT relay.remove_ingest_ack_routes() AS n`, [], true)
       return Number(r.rows[0]?.n ?? 0)
     },
 

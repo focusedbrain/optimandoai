@@ -24,7 +24,7 @@ Refactored the coordination relay to support deterministic fail-close behavior, 
 
 - **Session TTL**: Configurable via `COORD_SESSION_TTL_SECONDS` (default 86400). Handshake registry entries older than TTL are purged by cleanup.
 - **Heartbeat expiry**: Dead peers detected via WebSocket ping/pong. Clients that miss `heartbeat_interval + PONG_TIMEOUT_MS` are terminated and removed. Configurable via `COORD_WS_HEARTBEAT_INTERVAL`.
-- **Stale handshake cleanup**: `cleanupStaleHandshakes(handshake_ttl_seconds)` removes handshake entries older than `COORD_HANDSHAKE_TTL_SECONDS` (default 604800). Runs hourly with capsule cleanup.
+- **Stale handshake cleanup**: `cleanupStaleHandshakes(handshake_ttl_seconds)` removes handshake entries older than `COORD_HANDSHAKE_TTL_SECONDS` (default 604800). Runs hourly with capsule cleanup. *Superseded (2026-12, Q7): handshake registrations are no longer removed by inactivity; the setting is not read. See POSTGRES.md, Retention.*
 
 ### 4. Health Endpoint
 

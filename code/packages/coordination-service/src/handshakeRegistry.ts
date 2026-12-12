@@ -302,13 +302,12 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
            initiator_device_role, acceptor_device_role,
            initiator_device_name, acceptor_device_name,
            initiator_iss, acceptor_iss,
-           created_at, last_used_day
+           created_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(handshake_id) DO UPDATE SET
            initiator_user_id = COALESCE(excluded.initiator_user_id, coordination_handshake_registry.initiator_user_id),
            acceptor_user_id = COALESCE(excluded.acceptor_user_id, coordination_handshake_registry.acceptor_user_id),
-           last_used_day = excluded.last_used_day,
            initiator_device_id = COALESCE(excluded.initiator_device_id, coordination_handshake_registry.initiator_device_id),
            acceptor_device_id = COALESCE(excluded.acceptor_device_id, coordination_handshake_registry.acceptor_device_id),
            initiator_device_role = COALESCE(excluded.initiator_device_role, coordination_handshake_registry.initiator_device_role),
@@ -330,7 +329,6 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
         initiatorIss,
         acceptorIss,
         now,
-        now.slice(0, 10),
       )
       return { ok: true }
     },

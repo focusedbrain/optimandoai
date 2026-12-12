@@ -48,7 +48,9 @@ Replication belongs to the cluster manager and is not set up here.
 | `COORD_PG_REPLICAS_EXPECTED` | Replicas in the inventory, for `/health`. |
 | `COORD_BACKUP_REPOSITORY_CONFIGURED` | `1` when the inventory has a backup repository, for `/health`. |
 | `COORD_ROUTING_KEY_FILE` | Routing key file (both stores), readable by its owner only; the relay does not start without it. See below. |
-| `COORD_HANDSHAKE_TTL_SECONDS` | A handshake registration is removed this long after its last use (default 30 days). |
+
+`COORD_HANDSHAKE_TTL_SECONDS` is no longer read: handshake registrations are not removed by
+inactivity. If it is still set, the relay logs a warning at start.
 
 A statement that is safe to repeat (reads, acknowledgements, idempotent writes) is retried up to
 three times after a connection loss or failover (100 ms, 400 ms, 1.2 s). Storing a capsule,
@@ -78,13 +80,36 @@ more. Losing the file stops delivery only to parties not yet matched by account.
 
 | Data | Removed |
 |------|---------|
-| capsule | one hour after its ACK, or at expiry (7 days) |
-| handshake registration | `COORD_HANDSHAKE_TTL_SECONDS` (default 30 days) after its last use (registration, capsule or health report; counted in days) |
+| capsule (content and metadata) | at its ACK, in the same transaction; otherwise at expiry (7 days) |
+| ingest-ack stub (`relay.ingest_ack_route`) | when the receiver's `beap_ingest_ack` has been forwarded, at the latest one hour after the ACK; none is kept if the ingest ack was forwarded before the ACK |
+| handshake registration | not by inactivity. Removed only with an unmatched e-mail fingerprint (next row); there is no other removal path |
 | handshake registration with an unmatched e-mail fingerprint | 7 days after registration |
 | health report | with its handshake registration |
 | monthly quota | rows of months before last month |
 | removal_log | 90 days |
 | validated tokens | not stored: cached in the relay's memory only, at most 5 minutes and never past the token's expiry |
+
+The stub holds only what forwarding the ingest ack needs: capsule id, handshake id, sender
+account, sender device id, recipient account, and the time of the ACK. An ingest ack whose route
+is gone is answered with `beap_ingest_ack_refused`, reason `ingest_ack_route_gone`.
+
+### How long an acknowledged capsule can still exist
+
+Deleting the row at the ACK removes it from the live tables. Copies remain elsewhere:
+
+| Where | Until |
+|-------|-------|
+| live data files | the dead row stays in its page until vacuum reclaims the space and the page is written over; it is not visible to any query |
+| `pg_wal` on the database host | the segment is recycled after the next checkpoint once it is archived and no replica needs it (`wal_keep_size`, replication slots) |
+| WAL archive | the capsule was written to the WAL when it was stored. That segment is kept as long as the oldest backup that needs it: up to `repo1-retention-full` × the full-backup interval, plus the interval until the next full |
+| backups | a backup taken while the capsule was stored keeps it until that backup expires: the same span |
+| locked object store | the later of the backup's expiry and the Object Lock period |
+
+This repository has no pgBackRest configuration; the span is set by the operator's settings. With
+weekly full backups and two fulls kept, an acknowledged capsule can exist in the archive and in
+backups for up to about 21 days; with four fulls, about 35 days. The capsule is end-to-end
+encrypted to the recipient, so these copies are ciphertext plus the routing metadata of the row.
+`removal_log` keeps the capsule id and the rule (`acknowledged`) for 90 days, not the content.
 
 ## /health
 
@@ -99,10 +124,11 @@ recorded (`relay.record_volume_status`); it does not change the status code.
 
 | Table | Class | Changes through |
 |-------|-------|-----------------|
-| `relay.capsule` | written once | `store_capsule` (insert); removal functions |
+| `relay.capsule` | written once | `store_capsule` (insert); `acknowledge_capsules` (delete at the ACK); removal functions |
 | `relay.removal_log` | written once | removal functions and pairing replacement (insert only) |
-| `relay.capsule_state` | changed | `mark_pushed` (pushed_at forward), `acknowledge_capsules` (acknowledged_at set or forward) |
-| `relay.handshake` | changed | `register_handshake` (issuer never replaced; e-mail fingerprint replaced only by the matching verified account; last use), `store_capsule` and `upsert_health_report` (last use), `remove_stale_handshakes`, `remove_unmatched_email_routes` |
+| `relay.capsule_state` | changed | `mark_pushed` (pushed_at forward), `mark_ingest_ack_forwarded` (false to true); deleted with its capsule |
+| `relay.ingest_ack_route` | changed | `acknowledge_capsules` (insert when the ingest ack was not forwarded), `mark_ingest_ack_forwarded` and `remove_ingest_ack_routes` (delete) |
+| `relay.handshake` | changed | `register_handshake` (issuer never replaced; e-mail fingerprint replaced only by the matching verified account), `remove_unmatched_email_routes` |
 | `relay.pairing_code` | changed | `register_pairing_code` (one code per device, one device per code) |
 | `relay.health_report` | changed | `upsert_health_report` |
 | `relay.monthly_quota` | changed | `consume_monthly_quota` (+1 while below the limit, never down), `remove_past_quota_months` |

@@ -73,7 +73,9 @@ When a contract file changed but the wire did not, record that decision with
 
 Versions: 1 when versioning was added; 2 for decision D-A (e-mail fingerprints, new typed
 refusals on `/beap/register-handshake`); 3 for decision D-B (the WebSocket login token only in
-the Authorization header; a token in the URL closes with 4400 `token_in_url_refused`).
+the Authorization header; a token in the URL closes with 4400 `token_in_url_refused`); 4 for delete
+on acknowledgement (a `beap_ingest_ack` whose capsule route is gone is answered with
+`beap_ingest_ack_refused`, reason `ingest_ack_route_gone`).
 
 ## Delivery semantics pinned here
 

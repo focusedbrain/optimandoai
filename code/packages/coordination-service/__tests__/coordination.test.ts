@@ -7,6 +7,7 @@ import https from 'https'
 import WebSocket from 'ws'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
+import { createCleanup } from '../src/cleanup.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
 import { syntheticQBeapV3 } from '../../ingestion-core/test-fixtures/beapV3Wire'
 import { routingKeysForTests } from './routingKeysForTests.js'
@@ -85,7 +86,6 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
     session_ttl_seconds: 86400,
-    handshake_ttl_seconds: 604800,
     routing_keys: routingKeysForTests(),
   }
   return { ...base, ...overrides }
@@ -1048,7 +1048,8 @@ describe('coordination-service', () => {
     })
   })
 
-  test('CS_17_session_ttl: Stale handshake cleaned after TTL', async () => {
+  // Q7: a handshake may be used once a year; its registration is not removed by inactivity.
+  test('CS_17_session_ttl: an unused handshake registration is kept by every cleanup rule', async () => {
     const hsId = 'hs-cs17'
     await request(port, 'POST', '/beap/register-handshake', {
       body: JSON.stringify({
@@ -1061,17 +1062,17 @@ describe('coordination-service', () => {
     })
 
     const db = relay!.store.getDb()
-    // Retention counts from the last use (registration, capsule, health report), in whole days.
-    const oldDate = new Date(Date.now() - (config.handshake_ttl_seconds + 86_400) * 1000).toISOString()
-    db.prepare(`UPDATE coordination_handshake_registry SET created_at = ?, last_used_day = ? WHERE handshake_id = ?`).run(oldDate, oldDate.slice(0, 10), hsId)
+    // Registered three years ago and not used since.
+    const oldDate = new Date(Date.now() - 3 * 365 * 86_400 * 1000).toISOString()
+    db.prepare(`UPDATE coordination_handshake_registry SET created_at = ? WHERE handshake_id = ?`).run(oldDate, hsId)
 
     const before = db.prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`).get(hsId) as { c: number }
     expect(before?.c ?? 0).toBe(1)
 
-    relay!.store.cleanupStaleHandshakes(config.handshake_ttl_seconds)
+    await createCleanup(relay!.store, config).run()
 
     const after = db.prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`).get(hsId) as { c: number }
-    expect(after?.c ?? 0).toBe(0)
+    expect(after?.c ?? 0).toBe(1)
   })
 
   test('CS_18_same_principal_register_requires_distinct_device_ids', async () => {
