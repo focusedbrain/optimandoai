@@ -11,6 +11,6 @@ hosts:
   out1.b3ap.com:  { ipv4: 37.114.32.42, ipv6: "2a04:e8c0:18:83ce::1", roles: [base], reboot_window: "03:40" }
 
 alerts:
-  smtp_host: null        # the alert mailbox provider's submission host: set before the first run
-  smtp_port: 465
-  tls: implicit
+  smtp_host: smtp.web.de # the alert mailbox provider's submission host
+  smtp_port: 587
+  tls: starttls

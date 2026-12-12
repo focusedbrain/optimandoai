@@ -38,16 +38,17 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inv.relay.database.shared_buffers_mb, 512)
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
-    def test_the_live_inventory_asks_for_the_smtp_host_and_is_valid_with_it(self):
+    def test_the_live_inventory_is_valid_and_asks_when_the_smtp_host_is_missing(self):
         d = yaml.safe_load(open(os.path.join(HERE, "inventory.yaml"), encoding="utf-8"))
-        with self.assertRaises(InventoryError) as ctx:
-            validate(d)
-        self.assertIn("Which SMTP submission host", str(ctx.exception))
-        d["alerts"]["smtp_host"] = "smtp.mailbox.example"
         inv = validate(d)
+        self.assertEqual((inv.alerts.smtp_host, inv.alerts.smtp_port, inv.alerts.tls), ("smtp.web.de", 587, "starttls"))
         self.assertEqual(sorted(inv.hosts), ["in1.b3ap.com", "out1.b3ap.com", "pack1.b3ap.com"])
         self.assertTrue(all(h.roles == ("base",) for h in inv.hosts.values()))
         self.assertEqual(inv.host("out1.b3ap.com").ipv4, "37.114.32.42")
+        d["alerts"]["smtp_host"] = None
+        with self.assertRaises(InventoryError) as ctx:
+            validate(d)
+        self.assertIn("Which SMTP submission host", str(ctx.exception))
 
     def test_unknown_settings_and_old_versions_are_refused(self):
         d = doc()
