@@ -90,7 +90,6 @@ export function createHealth(
           jwks_ok: jwksOk,
           event_loop_ok: eventLoopOk,
           build: relayBuildStamp(),
-          build: relayBuildStamp(),
           host_ai_p2p_signaling: {
             supported: true,
             schema_version: P2P_SIGNAL_SCHEMA_VERSION,
