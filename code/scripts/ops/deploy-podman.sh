@@ -7,8 +7,10 @@
 # running from its image. Before it touches anything this script now refuses
 #   - unless relay.optirando.com resolves to an address of the host it runs on (once the record
 #     points at the new relay, no deploy here may replace the way back), and
-#   - when the checkout has no SQLite store (any commit after the store was removed): an image
-#     built from it would not start without PostgreSQL settings and would replace the way back.
+#   - after updating to origin/<BRANCH>, when that commit has no SQLite store (any commit after the
+#     store was removed): an image built from it would not start without PostgreSQL settings and
+#     would replace the way back. An emergency fix of the old relay is deployed from a branch of
+#     the last commit with the store: packages/coordination-service/RUNBOOK.md.
 # The rest of this file is the deploy as it was, for the record.
 #
 # Run on the relay server. The canonical copy lives in the repository at
@@ -378,9 +380,6 @@ if [[ "$RELAY_HERE" -ne 1 ]]; then
   fail "${RELAY_NAME} resolves to $(tr '\n' ' ' <<<"$RELAY_ADDRS")- not to this host. The relay has moved; the container ${CONTAINER} here is the way back and stays as it is. Refusing to deploy."
 fi
 log "${RELAY_NAME} resolves to this host"
-if [[ ! -f "packages/coordination-service/src/sqliteRelayStore.ts" ]]; then
-  fail "The checkout at $(git rev-parse --short HEAD) has no SQLite store: the relay is PostgreSQL only and is provisioned by relayctl (scripts/ops/relayctl). An image built from it would not start here and would replace the way back. The container ${CONTAINER} is left as it is. Refusing to deploy."
-fi
 
 # The relay must be able to fetch the signing keys, otherwise it rejects every token.
 JWKS_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 "$OIDC_JWKS_URL" 2>/dev/null || echo "000")"
@@ -406,6 +405,13 @@ if [[ -f "$REPO_SCRIPT" ]]; then
     export DEPLOY_SELF_UPDATED=1 BRANCH CODE_DIR
     exec bash "$REPO_SCRIPT" "$@"
   fi
+fi
+
+# The deployed commit must still have the SQLite store (see the header). Checked after the update
+# and the self-update, so that an emergency fix branched from the last commit with the store
+# (packages/coordination-service/RUNBOOK.md) runs its own copy of this script and deploys.
+if [[ ! -f "packages/coordination-service/src/sqliteRelayStore.ts" ]]; then
+  fail "origin/${BRANCH} at $(git rev-parse --short HEAD) has no SQLite store: the relay is PostgreSQL only and is provisioned by its own tool. An image built from it would not start here and would replace the way back. The container ${CONTAINER} is left as it is. Refusing to deploy. An emergency fix of this relay: packages/coordination-service/RUNBOOK.md."
 fi
 
 COMMIT="$(git rev-parse --short HEAD)"

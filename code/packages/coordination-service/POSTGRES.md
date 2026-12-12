@@ -4,7 +4,8 @@ The relay keeps its state in PostgreSQL 18, its only store. It refuses to start 
 PostgreSQL settings (`COORD_PG_*`, at least `COORD_PG_PASSWORD_FILE`), and it refuses the settings of
 the removed SQLite store (`COORD_STORE=sqlite`, `COORD_DB_PATH`, `COORD_DB_KEY_FILE`) instead of
 ignoring them. The old relay on main (container `beap-coordination`, built from an older commit)
-keeps its SQLite database: it is the way back, and nothing here changes it.
+keeps its SQLite database: it is the way back, and nothing here changes it. An emergency fix of
+that relay: `RUNBOOK.md`.
 
 ## Database setup (done by the provisioning tool)
 
