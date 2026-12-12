@@ -79,4 +79,4 @@ runs `dist/index.js` as well.
 
 `packages/coordination-service/Dockerfile` builds an image with its own Node 22 (pinned by
 digest). Build it from `code/`: `docker build -f packages/coordination-service/Dockerfile .`. The
-production relay is not deployed from this image: relayctl (`scripts/ops/relayctl`) provisions it.
+production relay is not deployed from this image: hostctl (`scripts/ops/hostctl`, relay role) provisions it.

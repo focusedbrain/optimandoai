@@ -1,4 +1,4 @@
-"""relayctl check: read-only preflight of the relay host.
+"""hostctl check: read-only preflight of the relay host.
 
 Every finding is one line: [ok], [info], [warn] or [FAIL]. Any FAIL stops apply. Nothing here
 changes the host.
@@ -13,10 +13,10 @@ import re
 from dataclasses import dataclass
 
 from . import pins
-from .inventory import Inventory
+from .relay_settings import RelaySettings as Inventory
 from .system import Host
 
-STATE_FILE = "/var/lib/wrdesk-relay/relayctl-state.json"
+STATE_FILE = "/var/lib/hostctl/relay-state.json"
 PGDG_SOURCE_FILE = "/etc/apt/sources.list.d/wrdesk-relay-pgdg.sources"
 
 # Required now (steps 1 and 2). podman (step 5) and cryptsetup (step 3) are reported, not required.
@@ -124,11 +124,11 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
 
     # --- who and where -------------------------------------------------------------------
     if host.euid() != 0:
-        rep.fail("relayctl must run as root")
+        rep.fail("hostctl must run as root")
     else:
         rep.ok("running as root")
 
-    for what, path in (("inventory", inventory_path), ("relayctl checkout", tool_dir)):
+    for what, path in (("inventory", inventory_path), ("hostctl checkout", tool_dir)):
         try:
             uid, mode = host.owner_and_mode(path)
         except OSError:
@@ -152,7 +152,7 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
     ver = osr.get("VERSION_ID", "")
     codename = osr.get("VERSION_CODENAME", "")
     if osr.get("ID") != "ubuntu" or ver not in pins.UBUNTU_CODENAMES:
-        rep.fail(f"operating system {osr.get('PRETTY_NAME', 'unknown')}: relayctl supports Ubuntu {' and '.join(pins.UBUNTU_CODENAMES)}")
+        rep.fail(f"operating system {osr.get('PRETTY_NAME', 'unknown')}: hostctl supports Ubuntu {' and '.join(pins.UBUNTU_CODENAMES)}")
     elif codename != pins.UBUNTU_CODENAMES[ver]:
         rep.fail(f"Ubuntu {ver} reports codename {codename!r}, expected {pins.UBUNTU_CODENAMES[ver]!r}")
     else:
@@ -175,7 +175,7 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
     if container != "none":
         rep.fail(f"running in a container ({container}): the database volume needs a full kernel (KVM or bare metal)")
     elif virt not in SUPPORTED_VIRT:
-        rep.fail(f"virtualization {virt}: relayctl supports KVM guests and bare metal")
+        rep.fail(f"virtualization {virt}: hostctl supports KVM guests and bare metal")
     else:
         rep.ok("bare metal" if virt == "none" else f"virtualization {virt}")
 
@@ -221,7 +221,7 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
             else:
                 rep.fail(f"{name} {version} is installed, not the pinned {patterns[name]}")
         elif name.startswith("etcd"):
-            rep.fail(f"package {name} {version} is installed: relayctl installs etcd {pins.ETCD_VERSION} itself")
+            rep.fail(f"package {name} {version} is installed: hostctl installs etcd {pins.ETCD_VERSION} itself")
     if host.which("pg_lsclusters"):
         clusters = [l for l in host.run(["pg_lsclusters", "--no-header"]).out.splitlines() if l.strip()]
         if clusters:
@@ -235,14 +235,14 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
     # --- etcd --------------------------------------------------------------------------------
     etcd_state = state.get("etcd", {})
     if host.run(["getent", "passwd", "etcd"]).ok and not etcd_state.get("user_created"):
-        rep.fail("a user 'etcd' exists that relayctl did not create")
+        rep.fail("a user 'etcd' exists that hostctl did not create")
     other = host.which("etcd")
     if other:
-        rep.fail(f"an etcd binary is on the PATH ({other}): relayctl installs its own in {pins.ETCD_INSTALL_DIR}")
+        rep.fail(f"an etcd binary is on the PATH ({other}): hostctl installs its own in {pins.ETCD_INSTALL_DIR}")
     if host.run(["systemctl", "cat", "etcd.service"]).ok and not etcd_state.get("unit"):
-        rep.fail("a unit etcd.service exists that relayctl did not install")
+        rep.fail("a unit etcd.service exists that hostctl did not install")
     if host.exists(pins.ETCD_INSTALL_DIR) and etcd_state.get("sha256") != pins.ETCD_SHA256.get(arch):
-        rep.fail(f"{pins.ETCD_INSTALL_DIR} exists but was not installed by relayctl from the pinned tarball")
+        rep.fail(f"{pins.ETCD_INSTALL_DIR} exists but was not installed by hostctl from the pinned tarball")
 
     # --- apt sources -------------------------------------------------------------------------
     foreign = []
@@ -259,7 +259,7 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
         if any(pins.PGDG_ORIGIN in l and not l.lstrip().startswith("#") for l in text.splitlines()):
             foreign.append(path)
     if foreign:
-        rep.fail(f"the PostgreSQL apt repository is already configured outside relayctl: {', '.join(foreign)}")
+        rep.fail(f"the PostgreSQL apt repository is already configured outside hostctl: {', '.join(foreign)}")
     else:
         rep.ok("no other definition of the PostgreSQL apt repository")
 
@@ -267,9 +267,9 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
     users = sorted({l.strip().lstrip("|") for l in rdeps.out.splitlines()[2:] if l.strip()} - {"libpq5"}) if rdeps.ok else []
     rep.info(f"libpq5 will be PGDG's {pins.POSTGRESQL_VERSION} build; installed packages that use libpq5: {', '.join(users) if users else 'none'}")
 
-    # --- Plesk (relayctl assumes a host without it; these checks are for hosts that have it) --
+    # --- Plesk (hostctl assumes a host without it; these checks are for hosts that have it) --
     if host.exists("/usr/local/psa") or host.exists("/opt/psa") or host.which("plesk"):
-        rep.warn("Plesk is installed. relayctl assumes a host without Plesk. The PostgreSQL, port and "
+        rep.warn("Plesk is installed. hostctl assumes a host without Plesk. The PostgreSQL, port and "
                  "apt checks above cover Plesk's PostgreSQL component; Plesk's web server owns ports 80/443.")
         if users:
             rep.warn("on a Plesk host the libpq5 users above (for example PHP pgsql) move to PGDG's libpq5")

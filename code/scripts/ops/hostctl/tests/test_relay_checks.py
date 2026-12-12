@@ -1,8 +1,8 @@
 import unittest
 
 from fakes import FakeHost, inventory
-from relayctl_lib.checks import run_checks
-from relayctl_lib.system import Result
+from hostctl_lib.relay_checks import run_checks
+from hostctl_lib.system import Result
 
 INV_PATH = "/etc/wrdesk-relay/inventory.yaml"
 
@@ -37,7 +37,7 @@ class ChecksTest(unittest.TestCase):
     def test_other_ubuntu_releases_stop(self):
         h = FakeHost("24.04")
         h.files["/etc/os-release"] = b'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\nPRETTY_NAME="Ubuntu 22.04"\n'
-        self.assertTrue(any("relayctl supports Ubuntu" in t for t in fails(check(h))))
+        self.assertTrue(any("hostctl supports Ubuntu" in t for t in fails(check(h))))
 
     def test_containers_and_other_hypervisors_stop(self):
         h = FakeHost()
@@ -72,9 +72,9 @@ class ChecksTest(unittest.TestCase):
         h.owners[INV_PATH] = (1000, 0o644)
         h.owners["/tool"] = (0, 0o777)
         f = fails(check(h))
-        self.assertIn("relayctl must run as root", f)
+        self.assertIn("hostctl must run as root", f)
         self.assertTrue(any("inventory" in t and "owned by root" in t for t in f))
-        self.assertTrue(any("relayctl checkout" in t for t in f))
+        self.assertTrue(any("hostctl checkout" in t for t in f))
 
     def test_a_used_port_stops_and_names_the_process(self):
         h = FakeHost()
@@ -115,7 +115,7 @@ class ChecksTest(unittest.TestCase):
         self.assertTrue(any("user 'etcd'" in t for t in f))
         self.assertTrue(any("etcd binary is on the PATH" in t for t in f))
 
-    def test_an_existing_pgdg_source_outside_relayctl_stops(self):
+    def test_an_existing_pgdg_source_outside_hostctl_stops(self):
         h = FakeHost()
         h.files["/etc/apt/sources.list.d/pgdg.list"] = b"deb https://apt.postgresql.org/pub/repos/apt resolute-pgdg main\n"
         h.files["/etc/apt/sources.list.d/old.list"] = b"# deb https://apt.postgresql.org/pub/repos/apt x main\n"
@@ -151,7 +151,7 @@ class ChecksTest(unittest.TestCase):
         self.assertTrue(has(check(FakeHost()), "warn", "NO BACKUP REPOSITORY CONFIGURED"))
 
     def test_both_pins_are_printed_in_full(self):
-        from relayctl_lib import pins
+        from hostctl_lib import pins
         rep = check(FakeHost())
         self.assertTrue(has(rep, "info", f"primary fingerprint {pins.PGDG_KEY_FINGERPRINT}"))
         self.assertTrue(has(rep, "info", f"SHA-256 {pins.ETCD_SHA256['amd64']}"))

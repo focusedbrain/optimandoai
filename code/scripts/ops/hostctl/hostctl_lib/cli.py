@@ -1,0 +1,198 @@
+"""Command line of hostctl."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import posixpath
+import sys
+
+from . import alerts, base, base_checks, facts as factsmod, firewall, health, paths, plan, reboot, state
+from .inventory import Inventory, InventoryError, default_path, load
+from .report import Report, print_report
+from .system import Host, HostError
+
+TOOL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NOT_BUILT = {"relay": "the relay role", "main-link": "the main-link role"}
+
+
+def _load(host: Host, path: str) -> Inventory | None:
+    try:
+        return load(path, host.read_text)
+    except InventoryError as e:
+        host.say(f"[QUESTION] {e}" if "?" in str(e) else f"[FAIL] {e}")
+        return None
+
+
+def _preflight(host: Host, args) -> tuple[Inventory | None, object, factsmod.Facts | None, Report]:
+    rep = Report()
+    inv = _load(host, args.inventory)
+    if inv is None:
+        return None, None, None, rep
+    f = factsmod.collect(host, base.PACKAGES)
+    me, idrep = base_checks.identify(host, inv, f, args.host)
+    rep.extend(base_checks.check_core(host, f, TOOL_DIR))
+    rep.extend(idrep)
+    if me is None:
+        return inv, None, f, rep
+    if "base" in me.roles:
+        rep.extend(base_checks.check_base(host, inv, me, f))
+    for role in me.roles:
+        if role in NOT_BUILT:
+            rep.info(f"{NOT_BUILT[role]}: not built in this version of hostctl; nothing is done for it")
+    if "base" not in me.roles:
+        rep.fail(f"{me.name} has no role this version of hostctl sets up ({', '.join(me.roles)})")
+    return inv, me, f, rep
+
+
+def cmd_check(host: Host, args) -> int:
+    inv, me, f, rep = _preflight(host, args)
+    if inv is None:
+        return 1
+    print_report(host, rep)
+    return 1 if rep.failures else 0
+
+
+def cmd_apply(host: Host, args) -> int:
+    if not args.dry_run and not host.interactive():
+        host.say("[FAIL] apply is attended: run it at a terminal (or use --dry-run)")
+        return 1
+    inv, me, f, rep = _preflight(host, args)
+    if inv is None:
+        return 1
+    print_report(host, rep)
+    if rep.failures:
+        host.say("apply stopped before any change")
+        return 1
+    st = state.read(host)
+    answers = None
+    if not alerts.configured(host) and not args.dry_run:
+        answers = alerts.ask_answers(host, inv, me)
+        if answers is None:
+            host.say("apply stopped before any change: every host needs its alert mailbox")
+            return 1
+    pending: list = []
+    tool_entry = posixpath.join(TOOL_DIR, "hostctl")
+    changes = base.changes(host, inv, me, f, tool_entry, answers, pending, first_run=not st.get("base_done"))
+    previous = st.get("commit")
+    commit_line = (f"tool commit {f.checkout_commit}" + ("" if previous == f.checkout_commit else
+                   f" (previous run: {previous or 'none'})"))
+    if args.dry_run and not alerts.configured(host):
+        host.say("the alert mailbox is not set up yet: the real run asks for it before its plan")
+    plan.show(host, changes, commit_line)
+    if args.dry_run:
+        host.say("dry run: nothing was changed")
+        return 0
+    if changes and not plan.confirm(host, me.name):
+        return 1
+    try:
+        plan.execute(host, changes)
+    except HostError as e:
+        host.say(f"[FAIL] {e}")
+        if pending:
+            firewall.revert_now(host)
+        host.say("apply stopped; what was done before this step stays (run apply again)")
+        return 1
+    firewall.print_rules(host)
+    confirmed = firewall.outside_check(host, me, bool(pending))
+    st = state.read(host)
+    st.update({"host": me.name, "commit": f.checkout_commit, "applied_at": int(host.now())})
+    if confirmed or not pending:
+        st["base_done"] = True
+    state.write(host, st)
+    ok = confirmed
+    if answers:
+        sent, detail = alerts.send(host, inv, me, f"[hostctl {me.short}] info: alert channel set up",
+                                   f"{me.name} sends its own alerts from now on (hostctl).\n")
+        host.say(f"[ok] test alert sent to {answers['to']}: check that it arrived" if sent
+                 else f"[FAIL] test alert could not be sent: {detail} (hostctl alert-test after fixing it)")
+        ok = ok and sent
+    host.say("apply done" if ok else "apply finished with a problem (see above)")
+    return 0 if ok else 1
+
+
+def _me(host: Host, args) -> tuple[Inventory | None, object]:
+    inv = _load(host, args.inventory)
+    if inv is None:
+        return None, None
+    name = state.read(host).get("host")
+    me = inv.host(name) if name else None
+    if me is None:
+        host.say("[FAIL] this host has not been set up by hostctl apply yet")
+        return inv, None
+    return inv, me
+
+
+def cmd_health(host: Host, args) -> int:
+    inv, me = _me(host, args)
+    return 1 if me is None else health.run(host, inv, me)
+
+
+def cmd_reboot_if_required(host: Host, args) -> int:
+    inv, me = _me(host, args)
+    return 1 if me is None else reboot.reboot_if_required(host, inv, me)
+
+
+def cmd_reboot_gate(host: Host, args) -> int:
+    inv, me = _me(host, args)
+    if me is None:
+        return 1
+    allowed, reason = reboot.gate(host, inv, me)
+    host.say(reason)
+    return 0 if allowed else 1
+
+
+def cmd_alert_setup(host: Host, args) -> int:
+    inv, me = _me(host, args)
+    if me is None:
+        return 1
+    answers = alerts.ask_answers(host, inv, me)
+    if answers is None:
+        return 1
+    for c in alerts.config_changes(host, answers):
+        c.do()
+    return cmd_alert_test(host, args)
+
+
+def cmd_alert_test(host: Host, args) -> int:
+    inv, me = _me(host, args)
+    if me is None:
+        return 1
+    sent, detail = alerts.send(host, inv, me, f"[hostctl {me.short}] info: test", f"Test alert from {me.name}.\n")
+    host.say("[ok] test alert sent" if sent else f"[FAIL] test alert could not be sent: {detail}")
+    return 0 if sent else 1
+
+
+def main(argv: list[str] | None = None, host: Host | None = None) -> int:
+    p = argparse.ArgumentParser(prog="hostctl", description="Set up a host from bare Ubuntu, by the roles the inventory gives it.")
+    p.add_argument("--inventory", default=default_path(TOOL_DIR), help="inventory file (default: the one in this checkout)")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, text in (("check", "read-only check of this host"), ("apply", "check, show the plan, change after your typed confirmation")):
+        sp = sub.add_parser(name, help=text)
+        sp.add_argument("--host", help="this host's name in the inventory, when the host does not call itself so yet")
+        if name == "apply":
+            sp.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
+    cs = sub.add_parser("confirm-ssh", help="run from a second SSH session during apply")
+    cs.add_argument("code")
+    sub.add_parser("health", help="health check and alerts (hostctl-health.timer)")
+    sub.add_parser("reboot-if-required", help="reboot when an update needs it (hostctl-reboot.timer)")
+    sub.add_parser("reboot-gate", help="exit 0 when this host may reboot now, else 1 with the reason")
+    sub.add_parser("alert-setup", help="ask the alert mailbox again (for example a new password)")
+    sub.add_parser("alert-test", help="send one test alert")
+    args = p.parse_args(argv)
+    host = host or Host(dry_run=getattr(args, "dry_run", False))
+    commands = {
+        "check": cmd_check, "apply": cmd_apply, "health": cmd_health, "reboot-if-required": cmd_reboot_if_required,
+        "reboot-gate": cmd_reboot_gate, "alert-setup": cmd_alert_setup, "alert-test": cmd_alert_test,
+    }
+    try:
+        if args.command == "confirm-ssh":
+            return firewall.confirm_ssh(host, args.code)
+        return commands[args.command](host, args)
+    except HostError as e:
+        host.say(f"[FAIL] {e}")
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

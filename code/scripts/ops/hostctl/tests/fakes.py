@@ -1,4 +1,4 @@
-"""A host that answers from tables and records every change, for the relayctl tests."""
+"""A host that answers from tables and records every change, for the hostctl tests."""
 
 from __future__ import annotations
 
@@ -7,28 +7,28 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from relayctl_lib.inventory import validate  # noqa: E402
-from relayctl_lib.system import Host, HostError, Result  # noqa: E402
+from hostctl_lib.relay_settings import DataVolume, RelaySettings  # noqa: E402
+from hostctl_lib.system import Host, HostError, Result  # noqa: E402
 
 GOOD_COMMIT = "3f2689ec07e3bcd6e84055c37bfc6a8dd5b54da7"
 
-INVENTORY_DOC = {
-    "version": 1,
-    "relay_host": "mail-out.example.com",
-    "key_release_host": "main.example.com",
-    "database": {"port": 5432, "data_volume": {"file": "/var/lib/wrdesk-relay/pgdata.luks", "size_gib": 20}},
-    "relay": {"commit": GOOD_COMMIT, "code_dir": "/opt/wrdesk-relay/code", "port": 51249},
-    "etcd": {"client_port": 2379, "peer_port": 2380},
-    "patroni": {"rest_port": 8008},
-    "replicas": [],
-    "backup_repository": None,
-}
+RELAY_SETTINGS = dict(
+    relay_host="mail-out.example.com",
+    key_release_host="main.example.com",
+    db_port=5432,
+    data_volume=DataVolume(file="/var/lib/wrdesk-relay/pgdata.luks", size_gib=20),
+    relay_commit=GOOD_COMMIT,
+    code_dir="/opt/wrdesk-relay/code",
+    relay_port=51249,
+    etcd_client_port=2379,
+    etcd_peer_port=2380,
+    patroni_rest_port=8008,
+)
 
 
 def inventory(**over):
-    doc = {k: (dict(v) if isinstance(v, dict) else v) for k, v in INVENTORY_DOC.items()}
-    doc.update(over)
-    return validate(doc)
+    """The relay role's settings (relay_checks, relay_packages)."""
+    return RelaySettings(**{**RELAY_SETTINGS, **over})
 
 
 OS_RELEASE = {
@@ -150,8 +150,8 @@ class FakeHost(Host):
         self.dirs.add(path)
 
     def temp_dir(self):
-        self.dirs.add("/tmp/relayctl-test")
-        return "/tmp/relayctl-test"
+        self.dirs.add("/tmp/hostctl-test")
+        return "/tmp/hostctl-test"
 
     def remove_tree(self, path):
         self.changes.append(("rmtree", path))

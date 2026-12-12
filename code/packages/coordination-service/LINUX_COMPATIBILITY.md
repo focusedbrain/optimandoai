@@ -2,7 +2,7 @@
 
 ## Overview
 
-The coordination relay is built for deterministic, Linux-compatible deployment. It has no native modules: its store is PostgreSQL (see `POSTGRES.md`), reached through the `pg` driver, which is plain JavaScript. Production runs are provisioned by relayctl (`scripts/ops/relayctl`), not by this container.
+The coordination relay is built for deterministic, Linux-compatible deployment. It has no native modules: its store is PostgreSQL (see `POSTGRES.md`), reached through the `pg` driver, which is plain JavaScript. Production runs are provisioned by hostctl (`scripts/ops/hostctl`, relay role), not by this container.
 
 ---
 

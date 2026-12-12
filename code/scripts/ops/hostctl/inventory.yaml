@@ -1,0 +1,16 @@
+# hostctl inventory (version 2): the hosts hostctl sets up and their roles. Read from each host's
+# own checkout at the pinned commit. No secret and no personal address belongs here: each host
+# asks for its alert mailbox and password itself. Format: inventory.example.yaml, README.md.
+version: 2
+
+hosts:
+  # Fresh Ubuntu 26.04 hosts. The base role is built; the relay role (out1) and the mail roles
+  # (in1, out1) are added here when they are built, without touching what the base role set up.
+  pack1.b3ap.com: { roles: [base], reboot_window: "04:40" }
+  in1.b3ap.com:   { roles: [base], reboot_window: "04:10" }
+  out1.b3ap.com:  { ipv4: 37.114.32.42, ipv6: "2a04:e8c0:18:83ce::1", roles: [base], reboot_window: "03:40" }
+
+alerts:
+  smtp_host: null        # the alert mailbox provider's submission host: set before the first run
+  smtp_port: 465
+  tls: implicit

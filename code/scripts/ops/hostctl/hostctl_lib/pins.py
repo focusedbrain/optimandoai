@@ -26,7 +26,7 @@ PGDG_KEY_URL = "https://www.postgresql.org/media/keys/ACCC4CF8.asc"
 # must carry exactly this primary key, or nothing is installed.
 PGDG_KEY_FINGERPRINT = "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
 
-# The packages relayctl installs (and holds), and the PGDG packages they may pull in.
+# The packages hostctl installs (and holds), and the PGDG packages they may pull in.
 SERVER_PACKAGES = (f"postgresql-{POSTGRESQL_MAJOR}", f"postgresql-client-{POSTGRESQL_MAJOR}", "patroni", "pgbackrest")
 # Dependencies that only PGDG provides in the versions the packages above need. Nothing else is
 # taken from PGDG (every other PGDG package is pinned to -1).

@@ -393,11 +393,11 @@ Regenerated on 2026-12-12 for the decided layout. It replaces the earlier checkl
 `4c635c6a`, wire contract 3, a relay chosen by `WRDESK_RELAY_STORE`).
 
 Setup:
-- The relay runs on the mail-out host and is installed by `scripts/ops/relayctl`. The database
+- The relay runs on the mail-out host and is installed by `scripts/ops/hostctl` (relay role). The database
   primary is on the same host. The relay is built from commit
   `3f2689ec07e3bcd6e84055c37bfc6a8dd5b54da7` (wire contract 5) and reached at
   `https://relay.optirando.com`. There is no LAN relay, sandbox relay or test environment.
-- **The checklist can only run once relayctl steps 3 to 6 are built and the switch is done.**
+- **The checklist can only run once the relay role of hostctl is built and the switch is done.**
   Built so far: step 1 (check) and step 2 (packages, etcd). Not built: the data volume, the
   database, the relay unit, and switch/way back.
 - Two machines, A and B. Both are built from `3f2689ec` or a later commit that changes nothing
@@ -426,7 +426,7 @@ Setup:
 | 12 | Revoke on A, on the handshake from step 8. | B shows revoked. The relay removes the registration when the revoke is stored; any later send or registration on that handshake gets 403 `handshake_closed`, reason `revoked` | `[INGESTION] Handshake rejected` for later capsules; relay 403 `handshake_closed` |
 | 13 | Stop the relay unit on mail-out for 2 minutes (an outage for everyone on the relay). | Relay badge red, outbound queue holds, drains once after the start | `[RELAY_WS_LIFECYCLE] close`; the queue drains |
 | 14 | Known broken at `3f2689ec`; confirm they are unchanged: qBEAP send (R1), clone to sandbox (R2), pBEAP (R3), sealed-RPC replay after a host restart (R5), refresh with key rotation under network loss (R16), deferred context sync after a vault reopen (R11). | As described in 6.1 | — |
-| 15 | Way back, once it is built and decided (relayctl step 6): switch back, restart A and B, repeat step 2 against the old relay. | Both apps report the old relay's version with `supported=true`. Registrations come back as in step 7, or by pairing again. | `[RELAY-WIRE] relay wire_contract_version=<old>` |
+| 15 | Way back, once it is built and decided (hostctl, relay role): switch back, restart A and B, repeat step 2 against the old relay. | Both apps report the old relay's version with `supported=true`. Registrations come back as in step 7, or by pairing again. | `[RELAY-WIRE] relay wire_contract_version=<old>` |
 
 Not in a manual session: invitations closing after 30 days, renewal by the initiator, a party's
 values for the other side being ignored, and closed ids kept for 730 days. These are covered by

@@ -1,19 +1,24 @@
-"""Everything relayctl does to or reads from the host goes through Host.
+"""Everything hostctl does to or reads from the host goes through Host.
 
 - run(): a command that only reads. It runs in dry-run mode too.
-- change(), write_file(), download(): change the host. In dry-run mode they print what they would
-  do and change nothing.
-Commands run without a shell, with LC_ALL=C. relayctl reads no secret in steps 1 and 2; nothing
-it prints comes from a secret file.
+- change(), write_file(), remove_file(), download(): change the host. In dry-run mode they print
+  what they would do and change nothing.
+- ask(), ask_secret(): the author's answers at the terminal; ask_secret() never echoes.
+Commands run without a shell, with LC_ALL=C. Nothing hostctl prints comes from a secret file.
 """
 
 from __future__ import annotations
 
+import getpass
+import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.request
 from dataclasses import dataclass
 
 
@@ -84,6 +89,20 @@ class Host:
         st = os.statvfs(path)
         return st.f_bavail * st.f_frsize
 
+    def disk_usage(self, path: str) -> tuple[int, int]:
+        """(total, free for root) in bytes."""
+        u = shutil.disk_usage(path)
+        return u.total, u.free
+
+    def mtime(self, path: str) -> float:
+        return os.stat(path).st_mtime
+
+    def readlink(self, path: str) -> str | None:
+        try:
+            return os.readlink(path)
+        except OSError:
+            return None
+
     def euid(self) -> int:
         return os.geteuid()
 
@@ -113,7 +132,7 @@ class Host:
         self.say(f"[write] {path} (mode {mode:04o}): {what}")
         d = os.path.dirname(path)
         os.makedirs(d, mode=0o755, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=d, prefix=".relayctl-")
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".hostctl-")
         try:
             os.fchmod(fd, mode)
             os.fchown(fd, 0, 0)
@@ -137,7 +156,7 @@ class Host:
 
     def temp_dir(self) -> str:
         """A fresh directory readable by root only, for downloads. Caller removes it."""
-        return tempfile.mkdtemp(prefix="relayctl-")
+        return tempfile.mkdtemp(prefix="hostctl-")
 
     def remove_tree(self, path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
@@ -153,3 +172,56 @@ class Host:
         r = self.run(argv, timeout=660)
         if not r.ok:
             raise HostError(f"download of {url} failed (exit {r.rc}): {r.err.strip()[-500:]}")
+
+    def remove_file(self, path: str, what: str) -> None:
+        if self.dry_run:
+            self.say(f"[dry-run] would remove {path}: {what}")
+            return
+        self.say(f"[remove] {path}: {what}")
+        if os.path.lexists(path):
+            os.unlink(path)
+
+    # --- the author at the terminal ---------------------------------------------------------
+    def interactive(self) -> bool:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+
+    def ask(self, prompt: str) -> str:
+        try:
+            return input(prompt).strip()
+        except EOFError:
+            return ""
+
+    def ask_secret(self, prompt: str) -> str:
+        try:
+            return getpass.getpass(prompt)
+        except EOFError:
+            return ""
+
+    # --- time, environment, network ----------------------------------------------------------
+    def now(self) -> float:
+        return time.time()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def env(self, name: str) -> str:
+        return os.environ.get(name, "")
+
+    def run_as(self, user: str, argv: list[str], stdin: str, timeout: int = 120) -> Result:
+        """A command as another (system) user, data on stdin. Used by the alert sender."""
+        try:
+            p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, check=False,
+                               user=user, group=user, extra_groups=[], cwd="/",
+                               env={"LC_ALL": "C", "LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+        except FileNotFoundError:
+            return Result(127, "", f"{argv[0]}: not found")
+        except subprocess.TimeoutExpired:
+            return Result(124, "", f"{argv[0]}: timed out after {timeout} s")
+        return Result(p.returncode, p.stdout, p.stderr)
+
+    def http_get_json(self, url: str, timeout: int = 10) -> tuple[int, object]:
+        """GET without any proxy. Raises OSError or ValueError on failure."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers={"User-Agent": "hostctl", "Accept": "application/json"})
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, json.load(resp)

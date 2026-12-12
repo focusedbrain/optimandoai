@@ -2,8 +2,8 @@
 # BEAP Coordination Service - Safe Podman Deploy
 #
 # RETIRED for new deployments. This script deployed the relay on its SQLite store, as the container
-# beap-coordination on main. The relay is now PostgreSQL only and is provisioned by relayctl
-# (scripts/ops/relayctl). The existing container is the way back and needs no deploy: it keeps
+# beap-coordination on main. The relay is now PostgreSQL only and is provisioned by hostctl
+# (scripts/ops/hostctl, relay role). The existing container is the way back and needs no deploy: it keeps
 # running from its image. Before it touches anything this script now refuses
 #   - unless relay.optirando.com resolves to an address of the host it runs on (once the record
 #     points at the new relay, no deploy here may replace the way back), and

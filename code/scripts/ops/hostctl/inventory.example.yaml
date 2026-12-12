@@ -1,0 +1,30 @@
+# hostctl inventory (version 2), the whole format. The live one is inventory.yaml next to it.
+# Unknown settings are refused. No secret and no personal address belongs here.
+version: 2
+
+hosts:
+  # roles: base (every fresh host: firewall owner, hardening, updates, alerts), relay (needs
+  # base), main-link (on main only; never together with base: Plesk owns main's firewall).
+  # reboot_window: "HH:MM" UTC, for hosts with the base role. ipv4/ipv6: optional; when given,
+  # check makes sure they are this host's.
+  out1.example.com: { ipv4: 192.0.2.10, roles: [base, relay], reboot_window: "03:40" }
+  main.example.com: { ipv4: 198.51.100.7, roles: [main-link] }
+  in1.example.com:  { roles: [base], reboot_window: "04:10" }
+
+# Alerts: every host sends its own, directly. Mailbox, receiving address and password are asked
+# on each host. 465 with implicit TLS, or 587 with starttls.
+alerts: { smtp_host: smtp.example.net, smtp_port: 465, tls: implicit }
+
+# Only with a relay host (and then all three are required).
+tunnel:      { server: out1.example.com, client: main.example.com, udp_port: 51820, net: 10.77.0.0/30 }
+key_release: { port: 7500 }      # Tang on main, on the tunnel address only
+relay:
+  host: out1.example.com
+  name: relay.example.com        # TLS by HTTP-01: port 80 for the challenge path only, and 443
+  port: 51249                    # 127.0.0.1
+  data_volume: { file: /var/lib/wrdesk-relay/pgdata.luks, size_gib: 20 }
+  database: { port: 5432, shared_buffers_mb: 512, max_connections: 30, work_mem_mb: 4 }
+  etcd: { client_port: 2379, peer_port: 2380 }
+  patroni: { rest_port: 8008 }
+  replicas: []
+  backup_repository: null        # none yet: check, apply and /health say so loudly

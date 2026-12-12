@@ -11,7 +11,7 @@ What this changes on the host:
   the database in step 4);
 - the packages, held with apt-mark;
 - /opt/etcd-v<version>/{etcd,etcdctl,etcdutl} and a system user etcd (no unit yet: step 4);
-- /var/lib/wrdesk-relay/relayctl-state.json: what relayctl installed.
+- /var/lib/hostctl/relay-state.json: what the relay role installed.
 Before installing, apt simulates the install; any removal, or an upgrade of a package outside the
 pinned set and its PGDG dependencies, stops the step.
 """
@@ -26,13 +26,13 @@ import re
 import tarfile
 
 from . import pins
-from .checks import PGDG_SOURCE_FILE, STATE_FILE, os_release, read_state
+from .relay_checks import PGDG_SOURCE_FILE, STATE_FILE, os_release, read_state
 from .system import Host, HostError
 
 KEY_FILE = "/etc/apt/keyrings/wrdesk-relay-pgdg.asc"
 PREFERENCES_FILE = "/etc/apt/preferences.d/wrdesk-relay-pgdg.pref"
 CREATECLUSTER_FILE = "/etc/postgresql-common/createcluster.d/wrdesk-relay.conf"
-STATE_DIR = "/var/lib/wrdesk-relay"
+STATE_DIR = "/var/lib/hostctl"
 
 # From Ubuntu, not PGDG: Patroni's etcd v3 store imports python-etcd (used from step 4).
 UBUNTU_EXTRAS = ("python3-etcd",)
@@ -48,7 +48,7 @@ class StepError(Exception):
 # --- file contents ---------------------------------------------------------------------------
 def sources_text(codename: str, arch: str) -> str:
     return (
-        "# Written by relayctl. The PostgreSQL apt repository (PGDG), signed by its key only.\n"
+        "# Written by hostctl. The PostgreSQL apt repository (PGDG), signed by its key only.\n"
         "Types: deb\n"
         f"URIs: {pins.PGDG_URI}\n"
         f"Suites: {codename}-pgdg\n"
@@ -62,7 +62,7 @@ def preferences_text(ubuntu_version: str) -> str:
     pat = pins.version_patterns(ubuntu_version)
     pg = pat[f"postgresql-{pins.POSTGRESQL_MAJOR}"]
     return (
-        "# Written by relayctl.\n"
+        "# Written by hostctl.\n"
         "Explanation: nothing from the PostgreSQL apt repository unless named below\n"
         "Package: *\n"
         f'Pin: origin "{pins.PGDG_ORIGIN}"\n'
@@ -91,7 +91,7 @@ def preferences_text(ubuntu_version: str) -> str:
 
 
 CREATECLUSTER_TEXT = (
-    "# Written by relayctl: the relay database is created by Patroni, never by package install.\n"
+    "# Written by hostctl: the relay database is created by Patroni, never by package install.\n"
     "create_main_cluster = false\n"
 )
 
@@ -245,7 +245,7 @@ def install_packages(host: Host, ubuntu_version: str, codename: str, arch: str) 
                         + "; ".join(clusters) + ". It is empty; remove it with pg_dropcluster --stop "
                         "<version> <name> and run apply again")
     if host.run(["systemctl", "is-active", "--quiet", "patroni.service"]).ok:
-        raise StepError("patroni.service is running; relayctl starts Patroni itself in step 4")
+        raise StepError("patroni.service is running; hostctl starts Patroni itself in step 4")
     for n in names:
         host.say(f"[ok]   {n} {got[n]}")
     return {"packages": {n: got[n] for n in names}, "held": list(pins.SERVER_PACKAGES)}
@@ -308,8 +308,8 @@ def install_etcd(host: Host, arch: str, state: dict) -> dict:
 
 
 def write_state(host: Host, state: dict) -> None:
-    host.make_dir(STATE_DIR, 0o700, "relayctl state")
-    host.write_file(STATE_FILE, (json.dumps(state, indent=2, sort_keys=True) + "\n").encode(), 0o600, "what relayctl installed")
+    host.make_dir(STATE_DIR, 0o700, "hostctl state")
+    host.write_file(STATE_FILE, (json.dumps(state, indent=2, sort_keys=True) + "\n").encode(), 0o600, "what hostctl installed")
 
 
 def apply_step2(host: Host) -> None:

@@ -6,13 +6,13 @@ import unittest
 from unittest import mock
 
 from fakes import FakeHost, inventory
-from relayctl_lib import pins
-from relayctl_lib.checks import PGDG_SOURCE_FILE, STATE_FILE, run_checks
-from relayctl_lib.packages import (
+from hostctl_lib import pins
+from hostctl_lib.relay_checks import PGDG_SOURCE_FILE, STATE_FILE, run_checks
+from hostctl_lib.relay_packages import (
     CREATECLUSTER_FILE, KEY_FILE, PREFERENCES_FILE, StepError, apply_step2, candidates, preferences_text,
     primary_fingerprints, review_plan, simulation,
 )
-from relayctl_lib.system import Result
+from hostctl_lib.system import Result
 
 FPR = pins.PGDG_KEY_FINGERPRINT
 GPG_OK = f"pub:-:4096:1:7FCC7D46ACCC4CF8:1:::-:::scESC::::::23::0:\nfpr:::::::::{FPR}:\nuid:-::::1::x::PostgreSQL Debian Repository::::::::::0:\n"
@@ -151,7 +151,7 @@ class StepTwoTest(unittest.TestCase):
         state = json.loads(h.files[STATE_FILE])
         self.assertEqual(state["etcd"], {"version": pins.ETCD_VERSION, "sha256": sha, "dir": pins.ETCD_INSTALL_DIR, "user_created": True})
         self.assertEqual(state["packages"]["patroni"], "4.1.5-3.pgdg26.04+1")
-        self.assertIn(("rmtree", "/tmp/relayctl-test"), h.changes)
+        self.assertIn(("rmtree", "/tmp/hostctl-test"), h.changes)
 
     def test_works_on_24_04(self):
         h, sha = ready_host("24.04")
@@ -242,7 +242,7 @@ class StepTwoTest(unittest.TestCase):
         h, sha = ready_host(dry_run=True)
         self.apply(h, sha)
         # Only its own temporary directory is removed.
-        self.assertEqual([c for c in h.changes if c != ("rmtree", "/tmp/relayctl-test")], [])
+        self.assertEqual([c for c in h.changes if c != ("rmtree", "/tmp/hostctl-test")], [])
         out = "\n".join(h.lines)
         self.assertIn(f"{PREFERENCES_FILE}: Pin-Priority: -1", out)
         self.assertIn("would download PGDG signing key", out)
