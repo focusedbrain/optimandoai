@@ -1,7 +1,10 @@
 /**
  * Sandbox: persisted Host AI ↔ Host reciprocity and terminal pairing errors.
  * When the Host has no matching internal handshake, probes return NO_ACTIVE_INTERNAL_HOST_HANDSHAKE
- * and we mark ledger asymmetric (no further repair/probe until re-pairing).
+ * and we mark ledger asymmetric. The mark blocks repair/probes for HOST_AI_LEDGER_ASYMMETRIC_RETRY_MS,
+ * then one probe runs again (a Host whose ledger was only closed or locked recovers without
+ * re-pairing). State of a handshake that is no longer ACTIVE is dropped
+ * ({@link pruneHostAiPairingStateToActiveHandshakes}), so it cannot outlive its handshake.
  */
 
 import fs from 'fs'
@@ -12,6 +15,9 @@ import { InternalInferenceErrorCode } from './errors'
 const FILE = 'host-ai-pairing-state.json'
 
 export const HOST_AI_RECIPROCITY_TTL_MS = 48 * 60 * 60 * 1000
+
+/** How long one NO_ACTIVE answer from the Host blocks probes before the next probe is allowed. */
+export const HOST_AI_LEDGER_ASYMMETRIC_RETRY_MS = 5 * 60 * 1000
 
 type TerminalKind = 'ledger_asymmetric' | 'pairing_stale'
 
@@ -159,6 +165,26 @@ export function refreshHostAiPairingStaleByTtl(handshakeId: string, peerHostDevi
   }
 }
 
+/**
+ * Drop the state of every handshake that is not in `activeHandshakeIds` (revoked, deleted, replaced
+ * by a re-pairing). Called with the ACTIVE internal handshakes of the ledger each time the Host AI
+ * targets are listed. Returns the ids that were dropped.
+ */
+export function pruneHostAiPairingStateToActiveHandshakes(activeHandshakeIds: Iterable<string>): string[] {
+  const keep = new Set<string>()
+  for (const h of activeHandshakeIds) {
+    const t = String(h ?? '').trim()
+    if (t) keep.add(t)
+  }
+  const d = ensureDisk()
+  const dropped = Object.keys(d.byHandshake).filter((hid) => !keep.has(hid))
+  if (dropped.length === 0) return dropped
+  for (const hid of dropped) delete d.byHandshake[hid]
+  persist()
+  console.log(`[HOST_AI_PAIRING_STATE] pruned handshakes=${dropped.join(',')} reason=not_active`)
+  return dropped
+}
+
 export function clearHostAiPairingStateForHandshake(handshakeId: string): void {
   const hid = String(handshakeId ?? '').trim()
   if (!hid) return
@@ -172,6 +198,7 @@ export function clearHostAiPairingStateForHandshake(handshakeId: string): void {
 export function hostAiPairingListBlock(
   handshakeId: string,
   peerHostDeviceId: string,
+  now: number = Date.now(),
 ): { block: true; code: string; userMessage: string } | { block: false } {
   const hid = String(handshakeId ?? '').trim()
   const peer = String(peerHostDeviceId ?? '').trim()
@@ -180,10 +207,15 @@ export function hostAiPairingListBlock(
   const e = d.byHandshake[hid]
   if (!e || e.peerHostDeviceId !== peer) return { block: false }
   if (e.terminal === 'ledger_asymmetric') {
+    if (e.terminalAt == null || now - e.terminalAt >= HOST_AI_LEDGER_ASYMMETRIC_RETRY_MS) {
+      // Retry window over: let the next probe ask the Host again (it re-marks or clears the state).
+      return { block: false }
+    }
     return {
       block: true,
       code: InternalInferenceErrorCode.HOST_AI_LEDGER_ASYMMETRIC,
-      userMessage: 'Host pairing is stale. Re-link this Host (ledger missing on the Host machine).',
+      userMessage:
+        'The Host does not list this pairing (its handshake ledger is missing, closed or locked). Unlock the Host, or re-link it if the pairing was removed there.',
     }
   }
   /**

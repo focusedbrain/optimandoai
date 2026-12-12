@@ -42,6 +42,15 @@ import {
   isHostInternalChatModelId,
 } from '../../lib/inferenceSubmitRouting'
 import { loadPersistedWrChatExtensionModel } from '../../lib/wrChatExtensionModelPersistence'
+import { peekStaleHostSelectionReason } from '../../lib/wrChatStoredHostSelection'
+
+/** A Host AI selection that was cleared (handshake gone) keeps its reason instead of "no model". */
+function noModelMessage(): string {
+  const stale = peekStaleHostSelectionReason()
+  return stale
+    ? `⚠️ ${stale}`
+    : `⚠️ No LLM model available. Please go to Admin panel → LLM Settings and install a model.`
+}
 import {
   buildHostInternalMessagesFromSimpleChat,
   logWrChatInferenceRoutingPreflight,
@@ -1153,7 +1162,7 @@ export const PopupChatView: React.FC<PopupChatViewProps> = ({
     if (!modelId) {
       setMessages(prev => [...prev, {
         role: 'assistant',
-        text: `⚠️ No LLM model available. Please go to Admin panel → LLM Settings and install a model.`
+        text: noModelMessage(),
       }])
       scrollToBottom()
       return
@@ -1662,7 +1671,7 @@ export const PopupChatView: React.FC<PopupChatViewProps> = ({
       if (!modelId) {
         setMessages(prev => [
           ...prev,
-          { role: 'assistant', text: `⚠️ No LLM model available. Please go to Admin panel → LLM Settings and install a model.` },
+          { role: 'assistant', text: noModelMessage() },
         ])
         return
       }

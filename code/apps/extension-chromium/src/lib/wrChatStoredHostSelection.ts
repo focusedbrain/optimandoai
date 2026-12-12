@@ -15,6 +15,11 @@
  */
 
 import { parseAnyHostInferenceModelId } from './hostInferenceRouteIds'
+import {
+  clearPersistedWrChatExtensionModel,
+  loadPersistedWrChatExtensionModel,
+  persistWrChatExtensionModelId,
+} from './wrChatExtensionModelPersistence'
 
 export type WrChatStoredSelectionRow = {
   name: string
@@ -134,6 +139,21 @@ export function validateStoredHostSelection(
   return null
 }
 
+/** `llm.status` says the Host rows are unknown because this device's handshake ledger is closed. */
+export function isHostLedgerLockedLlmStatus(data: unknown): boolean {
+  return !!data && typeof data === 'object' && (data as { hostLedgerLocked?: unknown }).hostLedgerLocked === true
+}
+
+/**
+ * While the ledger is locked, a surface must not replace a Host selection by a default model just
+ * because the (unknown) Host rows are missing from the list. True = keep the current selection.
+ */
+export function keepHostSelectionWhileLedgerLocked(status: unknown, currentModelId: string | null | undefined): boolean {
+  if (!isHostLedgerLockedLlmStatus(status)) return false
+  const current = String(currentModelId || loadPersistedWrChatExtensionModel()?.modelId || '').trim()
+  return parseAnyHostInferenceModelId(current) != null
+}
+
 /** Host device id of a listed row (used when a selection is persisted). */
 export function hostDeviceIdForRow(modelId: string): string | undefined {
   const row = knownRows?.find((r) => r.name === modelId)
@@ -148,6 +168,68 @@ export function noteStaleHostSelectionReason(message: string | null): void {
 /** Why the last stored Host selection was cleared, if it was (shown instead of "no model"). */
 export function peekStaleHostSelectionReason(): string | null {
   return staleReason
+}
+
+// ── One reconcile step for every extension WR Chat surface (side panel, popup) ──
+
+export type WrChatSelectionReconcile =
+  /** Nothing to change: the current id is valid, or there is none. */
+  | { action: 'keep' }
+  /** The handshake was replaced: use this row of the same Host (already persisted). */
+  | { action: 'switch'; modelId: string }
+  /** The handshake is gone and no row reaches the same Host: selection cleared (persisted too). */
+  | { action: 'clear'; reason: string | null }
+
+/**
+ * After a model list was loaded: check the surface's current selection (or the persisted one)
+ * against the listed handshakes, persist a switch or clear, and say what the surface must show.
+ */
+export function reconcileWrChatSelectionWithRows(
+  surface: string,
+  rows: readonly WrChatStoredSelectionRow[],
+  currentModelId: string | null | undefined,
+  /** `llm.status.hostLedgerLocked`: Host rows are unknown (vault locked), not absent. */
+  opts: { hostLedgerLocked?: boolean } = {},
+): WrChatSelectionReconcile {
+  if (opts.hostLedgerLocked) {
+    // Nothing is known about the handshakes while the ledger is closed: keep the selection; a send
+    // reports "vault locked" (never "no Host paired").
+    console.log(`[WRCHAT_SELECTION_STALE_HANDSHAKE] ${JSON.stringify({ surface, action: 'keep', reason: 'vault_locked' })}`)
+    return { action: 'keep' }
+  }
+  noteWrChatSelectorRowsForSelectionCheck(rows)
+  const persisted = loadPersistedWrChatExtensionModel()
+  const current = String(currentModelId || persisted?.modelId || '').trim()
+  if (!current) return { action: 'keep' }
+  const device = persisted?.modelId === current ? persisted.hostDeviceId : undefined
+  const checked = validateStoredHostSelection(surface, current, device)
+  if (checked && checked.modelId === current) return { action: 'keep' }
+  if (checked) {
+    persistWrChatExtensionModelId(checked.modelId, persisted?.selectionSource ?? 'auto', checked.hostDeviceId)
+    return { action: 'switch', modelId: checked.modelId }
+  }
+  if (persisted?.modelId === current) clearPersistedWrChatExtensionModel()
+  return { action: 'clear', reason: peekStaleHostSelectionReason() }
+}
+
+/**
+ * When another surface changed the persisted selection: the id this surface should adopt, or a
+ * cleared selection with its reason. `null` = nothing persisted, nothing to adopt.
+ */
+export function adoptPersistedWrChatSelection(
+  surface: string,
+): { action: 'use'; modelId: string } | { action: 'clear'; reason: string | null } | null {
+  const persisted = loadPersistedWrChatExtensionModel()
+  if (!persisted?.modelId) return null
+  const checked = validateStoredHostSelection(surface, persisted.modelId, persisted.hostDeviceId)
+  if (!checked) {
+    clearPersistedWrChatExtensionModel()
+    return { action: 'clear', reason: peekStaleHostSelectionReason() }
+  }
+  if (checked.modelId !== persisted.modelId) {
+    persistWrChatExtensionModelId(checked.modelId, persisted.selectionSource, checked.hostDeviceId)
+  }
+  return { action: 'use', modelId: checked.modelId }
 }
 
 export function resetWrChatStoredHostSelectionForTests(): void {

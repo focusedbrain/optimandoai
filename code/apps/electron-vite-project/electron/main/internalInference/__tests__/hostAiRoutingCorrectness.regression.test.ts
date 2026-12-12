@@ -79,6 +79,7 @@ vi.mock('../hostInferencePolicyStore', () => ({
 
 vi.mock('../hostAiPairingStateStore', () => ({
   hostAiPairingListBlock: () => ({ block: false as const }),
+  pruneHostAiPairingStateToActiveHandshakes: vi.fn(() => []),
   recordHostAiLedgerAsymmetric: vi.fn(),
   recordHostAiReciprocalCapabilitiesSuccess: vi.fn(),
 }))

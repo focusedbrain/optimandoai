@@ -11,11 +11,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   checkStoredHostSelection,
+  adoptPersistedWrChatSelection,
+  keepHostSelectionWhileLedgerLocked,
   noteWrChatSelectorRowsForSelectionCheck,
   peekStaleHostSelectionReason,
+  reconcileWrChatSelectionWithRows,
   resetWrChatStoredHostSelectionForTests,
   validateStoredHostSelection,
 } from '../lib/wrChatStoredHostSelection'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   loadPersistedWrChatExtensionModel,
   persistWrChatExtensionModelId,
@@ -163,5 +168,59 @@ describe('getEffectiveLlmModelNameForActiveMode — custom mode override', () =>
     const { sel, rt } = await loadWithOverride(NEW_OTHER_MODEL)
     sel.noteWrChatSelectorRowsForSelectionCheck(activeRows)
     expect(rt.getEffectiveLlmModelNameForActiveMode('llama3.1:8b', '')).toBe(NEW_OTHER_MODEL)
+  })
+})
+
+describe('one reconcile step for every extension WR Chat surface (side panel and popup)', () => {
+  beforeEach(() => vi.spyOn(console, 'log').mockImplementation(() => {}))
+  afterEach(() => {
+    vi.restoreAllMocks()
+    resetWrChatStoredHostSelectionForTests()
+    localStorage.clear()
+  })
+
+  it('re-binds a stale persisted Host selection to the same Host and persists the switch', () => {
+    persistWrChatExtensionModelId(STALE, 'user', HOST_DEVICE)
+    expect(reconcileWrChatSelectionWithRows('popup_wrchat', activeRows, '')).toEqual({ action: 'switch', modelId: NEW_ACTIVE })
+    expect(loadPersistedWrChatExtensionModel()).toMatchObject({ modelId: NEW_ACTIVE, selectionSource: 'user', hostDeviceId: HOST_DEVICE })
+  })
+
+  it('clears a stale selection with no Host row left and returns the real reason, not "no host paired"', () => {
+    persistWrChatExtensionModelId(STALE, 'user', OTHER_DEVICE)
+    const r = reconcileWrChatSelectionWithRows('popup_wrchat', [{ name: 'llama3.1:8b' }], STALE)
+    expect(r.action).toBe('clear')
+    expect(r.action === 'clear' && r.reason).toMatch(/no longer active/)
+    expect(loadPersistedWrChatExtensionModel()).toBeNull()
+  })
+
+  it('keeps a valid selection unchanged', () => {
+    persistWrChatExtensionModelId(NEW_ACTIVE, 'user', HOST_DEVICE)
+    expect(reconcileWrChatSelectionWithRows('popup_wrchat', activeRows, NEW_ACTIVE)).toEqual({ action: 'keep' })
+  })
+
+  it('a selection persisted by another surface is checked before it is adopted', () => {
+    noteWrChatSelectorRowsForSelectionCheck([{ name: 'llama3.1:8b' }])
+    persistWrChatExtensionModelId(STALE, 'user')
+    const r = adoptPersistedWrChatSelection('popup_wrchat_sync')
+    expect(r?.action).toBe('clear')
+    expect(loadPersistedWrChatExtensionModel()).toBeNull()
+  })
+
+  it('while the handshake ledger is locked a Host selection is kept, not cleared as "no Host"', () => {
+    persistWrChatExtensionModelId(STALE, 'user', HOST_DEVICE)
+    const status = { hostLedgerLocked: true, wrChatAvailableModels: [{ id: 'llama3.1:8b', displayName: 'llama', kind: 'local_ollama' }] }
+    expect(reconcileWrChatSelectionWithRows('popup_wrchat', [{ name: 'llama3.1:8b' }], STALE, { hostLedgerLocked: true })).toEqual({ action: 'keep' })
+    expect(loadPersistedWrChatExtensionModel()?.modelId).toBe(STALE)
+    expect(keepHostSelectionWhileLedgerLocked(status, STALE)).toBe(true)
+    expect(keepHostSelectionWhileLedgerLocked(status, 'llama3.1:8b')).toBe(false)
+    expect(keepHostSelectionWhileLedgerLocked({}, STALE)).toBe(false)
+  })
+
+  it('the side panel and the popup both use the shared reconcile step', () => {
+    const src = (f: string) => readFileSync(join(__dirname, '..', f), 'utf8')
+    for (const f of ['sidepanel.tsx', 'popup-chat.tsx']) {
+      expect(src(f)).toContain('reconcileWrChatSelectionWithRows(')
+      expect(src(f)).toContain('adoptPersistedWrChatSelection(')
+    }
   })
 })

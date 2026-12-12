@@ -58,6 +58,12 @@ import {
   clearPersistedWrChatExtensionModel,
 } from './lib/wrChatExtensionModelPersistence'
 import { runWrChatExtensionPreSend, wrChatExtensionDebugLog } from './lib/wrChatExtensionPreSend'
+import {
+  adoptPersistedWrChatSelection,
+  isHostLedgerLockedLlmStatus,
+  keepHostSelectionWhileLedgerLocked,
+  reconcileWrChatSelectionWithRows,
+} from './lib/wrChatStoredHostSelection'
 import { isHostInferenceRouteId } from './lib/hostInferenceRouteIds'
 import { getVaultStatus } from './vault/api'
 import type { ClientSendFailureDebug, OutboundRequestDebugSnapshot } from './handshake/handshakeRpc'
@@ -532,9 +538,29 @@ function PopupChatApp() {
           : { ok: false, data: null as LlmStatusData | null }
       if (statusResult.ok && statusResult.data) {
         const models = buildWrChatSelectorModelsFromLlmStatus(statusResult.data)
+        // Same check as the side panel, before the empty-list exit: a Host AI id whose handshake is
+        // no longer active is re-bound to the same Host's active handshake, or cleared with the reason.
+        const reconciled = reconcileWrChatSelectionWithRows('popup_wrchat', models, activeLlmModelRef.current, {
+          hostLedgerLocked: isHostLedgerLockedLlmStatus(statusResult.data),
+        })
+        if (reconciled.action === 'switch') {
+          activeLlmModelRef.current = reconciled.modelId
+          setActiveLlmModel(reconciled.modelId)
+        } else if (reconciled.action === 'clear') {
+          activeLlmModelRef.current = ''
+          setActiveLlmModel('')
+          if (reconciled.reason) {
+            setToastMessage({ message: reconciled.reason, type: 'error' })
+            setTimeout(() => setToastMessage(null), 8000)
+          }
+        }
+        if (keepHostSelectionWhileLedgerLocked(statusResult.data, activeLlmModelRef.current)) {
+          setAvailableModels(models)
+          return true
+        }
         if (models.length > 0) {
           setAvailableModels(models)
-          const currentModel = activeLlmModelRef.current || activeLlmModel
+          const currentModel = activeLlmModelRef.current
           const modelStillExists = currentModel && models.some((m) => m.name === currentModel)
           const persisted = loadPersistedWrChatExtensionModel()
           if (persisted?.modelId && !models.some((m) => m.name === persisted.modelId)) {
@@ -582,10 +608,11 @@ function PopupChatApp() {
 
   useEffect(() => {
     return subscribeWrChatExtensionModel(() => {
-      const persisted = loadPersistedWrChatExtensionModel()
-      if (!persisted?.modelId) return
-      activeLlmModelRef.current = persisted.modelId
-      setActiveLlmModel(persisted.modelId)
+      const r = adoptPersistedWrChatSelection('popup_wrchat_sync')
+      if (!r) return
+      const next = r.action === 'use' ? r.modelId : ''
+      activeLlmModelRef.current = next
+      setActiveLlmModel(next)
     })
   }, [])
 

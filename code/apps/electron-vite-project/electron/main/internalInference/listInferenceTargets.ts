@@ -73,6 +73,7 @@ import {
 } from './p2pEndpointRepair'
 import {
   hostAiPairingListBlock,
+  pruneHostAiPairingStateToActiveHandshakes,
   recordHostAiLedgerAsymmetric,
   recordHostAiReciprocalCapabilitiesSuccess,
   reconcileHostAiPairingEntry,
@@ -1724,6 +1725,9 @@ export async function listSandboxHostInternalInferenceTargets(): Promise<{
 
   /** 1) ACTIVE internal rows for current SSO session (target emission stays session-scoped — §2 defense-in-depth), 2) derive roles, 3) count Sandbox→Host. */
   const ledgerActive = listActiveInternalHandshakesForCurrentSession(db)
+  // Pairing state (ledger_asymmetric, reciprocity) must not outlive its handshake: keep only the
+  // ACTIVE internal handshakes of the ledger (all sessions, so another account's state survives).
+  pruneHostAiPairingStateToActiveHandshakes(listActiveInternalHandshakesForHostAi(db).map((r) => r.handshake_id))
   const activeInternalCount = ledgerActive.filter((r) => r.same_principal === true).length
   let activeInternalSandboxToHostCount = 0
   let handshakeProvesSandboxToHost = false

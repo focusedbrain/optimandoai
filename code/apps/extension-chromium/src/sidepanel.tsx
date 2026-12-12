@@ -101,10 +101,12 @@ import {
   clearPersistedWrChatExtensionModel,
 } from './lib/wrChatExtensionModelPersistence'
 import {
+  adoptPersistedWrChatSelection,
+  isHostLedgerLockedLlmStatus,
+  keepHostSelectionWhileLedgerLocked,
   noteStaleHostSelectionReason,
-  noteWrChatSelectorRowsForSelectionCheck,
   peekStaleHostSelectionReason,
-  validateStoredHostSelection,
+  reconcileWrChatSelectionWithRows,
 } from './lib/wrChatStoredHostSelection'
 import { runWrChatExtensionPreSend, wrChatExtensionDebugLog } from './lib/wrChatExtensionPreSend'
 import { isHostInferenceRouteId } from './lib/hostInferenceRouteIds'
@@ -1305,24 +1307,19 @@ function SidepanelOrchestrator() {
    * list just loaded). A Host AI id whose handshake is gone is switched to the active handshake of
    * the same Host, or cleared — with the real reason shown instead of "No Host is paired".
    */
-  const reconcileStoredWrChatSelection = (rows: WrChatSelectorRow[]) => {
-    noteWrChatSelectorRowsForSelectionCheck(rows)
-    const persisted = loadPersistedWrChatExtensionModel()
-    const current = (activeLlmModelRef.current || persisted?.modelId || '').trim()
-    if (!current) return
-    const device = persisted?.modelId === current ? persisted.hostDeviceId : undefined
-    const checked = validateStoredHostSelection('sidebar_wrchat', current, device)
-    if (checked && checked.modelId === current) return
-    if (checked) {
-      activeLlmModelRef.current = checked.modelId
-      setActiveLlmModel(checked.modelId)
-      persistWrChatExtensionModelId(checked.modelId, persisted?.selectionSource ?? 'auto', checked.hostDeviceId)
+  const reconcileStoredWrChatSelection = (rows: WrChatSelectorRow[], status: unknown) => {
+    const r = reconcileWrChatSelectionWithRows('sidebar_wrchat', rows, activeLlmModelRef.current, {
+      hostLedgerLocked: isHostLedgerLockedLlmStatus(status),
+    })
+    if (r.action === 'keep') return
+    if (r.action === 'switch') {
+      activeLlmModelRef.current = r.modelId
+      setActiveLlmModel(r.modelId)
       return
     }
     activeLlmModelRef.current = ''
     setActiveLlmModel('')
-    if (persisted?.modelId === current) clearPersistedWrChatExtensionModel()
-    const reason = peekStaleHostSelectionReason()
+    const reason = r.reason
     if (reason) {
       setNotification({ message: reason, type: 'error' })
       setTimeout(() => setNotification(null), 8000)
@@ -1344,7 +1341,11 @@ function SidepanelOrchestrator() {
 
       const models = buildWrChatSelectorModelsFromLlmStatus(statusResult.data)
       // Before the empty-list exit: an empty list is exactly when a stale Host id must not survive.
-      reconcileStoredWrChatSelection(models)
+      reconcileStoredWrChatSelection(models, statusResult.data)
+      if (keepHostSelectionWhileLedgerLocked(statusResult.data, activeLlmModelRef.current)) {
+        setAvailableModels(models)
+        return true
+      }
       if (models.length === 0) return false
 
       setAvailableModels(models)
@@ -1411,7 +1412,12 @@ function SidepanelOrchestrator() {
         
         const status = statusResult.data
         const rows = buildWrChatSelectorModelsFromLlmStatus(status)
-        reconcileStoredWrChatSelection(rows)
+        reconcileStoredWrChatSelection(rows, status)
+        if (keepHostSelectionWhileLedgerLocked(status, activeLlmModelRef.current)) {
+          setAvailableModels(rows)
+          setLlmError(null)
+          return
+        }
         if (rows.length > 0) {
           setAvailableModels(rows)
 
@@ -1461,25 +1467,19 @@ function SidepanelOrchestrator() {
 
   useEffect(() => {
     return subscribeWrChatExtensionModel(() => {
-      const persisted = loadPersistedWrChatExtensionModel()
-      if (!persisted?.modelId) return
-      const checked = validateStoredHostSelection('sidebar_wrchat_sync', persisted.modelId, persisted.hostDeviceId)
-      if (!checked) {
+      const r = adoptPersistedWrChatSelection('sidebar_wrchat_sync')
+      if (!r) return
+      if (r.action === 'clear') {
         activeLlmModelRef.current = ''
         setActiveLlmModel('')
-        clearPersistedWrChatExtensionModel()
-        const reason = peekStaleHostSelectionReason()
-        if (reason) {
-          setNotification({ message: reason, type: 'error' })
+        if (r.reason) {
+          setNotification({ message: r.reason, type: 'error' })
           setTimeout(() => setNotification(null), 8000)
         }
         return
       }
-      if (checked.modelId !== persisted.modelId) {
-        persistWrChatExtensionModelId(checked.modelId, persisted.selectionSource, checked.hostDeviceId)
-      }
-      activeLlmModelRef.current = checked.modelId
-      setActiveLlmModel(checked.modelId)
+      activeLlmModelRef.current = r.modelId
+      setActiveLlmModel(r.modelId)
     })
   }, [])
   
