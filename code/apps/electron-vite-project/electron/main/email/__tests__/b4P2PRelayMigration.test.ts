@@ -22,7 +22,7 @@
  */
 
 import { createRequire } from 'module'
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { randomUUID, createHash, createHmac } from 'crypto'
 
 // The vault capability gate (outer-vault/SSO active) is exercised by its own
@@ -191,6 +191,15 @@ function makeQBeapPackage(handshakeId: string): string {
 
 describe.skipIf(!Database)('B-4 §1 — processBeapPackageInline', () => {
   let db: ReturnType<NonNullable<typeof Database>>
+
+  // Load the ingestion and validator modules once, before the tests. Their first load takes about
+  // 2.2 s alone and twice that under full-suite load; inside §1.1 (the first test to import them)
+  // it used up the 5 s test timeout (4.7 s and 5.6 s measured in two full runs). The tests check
+  // ingestion, not module loading, and both modules are taken from the cache afterwards.
+  beforeAll(async () => {
+    await import('../beapEmailIngestion')
+    await import('../../validator-process/orchestrator')
+  }, 60_000)
 
   beforeEach(async () => {
     db = (await makeTestDb())!
