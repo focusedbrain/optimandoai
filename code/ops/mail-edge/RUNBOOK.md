@@ -784,7 +784,7 @@ keeps retrying: nothing is lost, but out1 alerts wait until it works.
 |---|---|---|
 | `container` | both | container not running or unhealthy |
 | `health-reboot` | both | host was rebooted by the health check (the text names the reason) |
-| `health-reboot-withheld` | out1 with the relay mark | a health reboot was due, but the key release on the main server does not answer through the tunnel; mail-edge restarts go on, the reboot is tried again at the next check |
+| `health-reboot-withheld` | a host whose hostctl reboot rule says no (the relay host) | a health reboot was due, but `hostctl reboot-gate` did not allow it (on the relay host: the key release on the main server does not answer through the tunnel); mail-edge restarts go on, the reboot is tried again at the next check |
 | `disk-space` | both | less than 10 % or `SPOOL_MIN_FREE_BYTES` free |
 | `image-update` | both | new image failed its check or self-test; previous image kept |
 | `selftest` | both | self-test failed |
@@ -925,22 +925,19 @@ printed or logged: error messages name the key, never its value.
 
 ## Relay host
 
-out1 can also run the coordination relay (its own tool, `scripts/ops/relayctl`).
-`install.sh --role sender --relay-host` marks the host
-(`/etc/mail-edge/relay-host`, on the host, not in the shared config). The
-mark stays across runs until `--no-relay-host`; install.sh refuses it on
-intake, and in1 behaves exactly as without it. It needs
-`RELAY_KEY_RELEASE_URL`: the key release (Tang) on the main server, at its
-private tunnel address.
+out1 can also run the coordination relay. Which host carries it is decided
+by the inventory of `scripts/ops/hostctl` (the relay role), not by this
+tree: the host mark and the `--relay-host` switch of earlier versions are
+gone. hostctl's base role owns the rule that a reboot of the relay host
+needs the key release (Tang) on the main server to answer through the
+tunnel, because the relay's data volume is unlocked from there after a boot.
 
-With the mark, the health check's reboot (container failing for 30 min, at
-most once in 6 hours) first asks the key release whether it answers through
-the tunnel. The relay's data volume is unlocked from there after a boot; a
-reboot while it does not answer would leave the relay down. So the reboot
-is then withheld (`health-reboot-withheld`, with the reason), the mail-edge
-restarts go on, and the next check (every minute) tries again. A reboot that
-happens raises `health-reboot` with its reason. Both reach the operator
-over the independent alert channel too.
+The health check's reboot (container failing for 30 min, at most once in 6
+hours) asks that rule first (`hostctl reboot-gate`, on hosts set up by
+hostctl). If it says no, the reboot is withheld (`health-reboot-withheld`,
+with the reason), the mail-edge restarts go on, and the next check (every
+minute) tries again. A reboot that happens raises `health-reboot` with its
+reason. On a host without hostctl the reboot is as before.
 
 **Security-update reboots**: out1 reboots at `SENDER_REBOOT_TIME` (default
 03:40) when an update needs it. The relay is away from shutdown until the

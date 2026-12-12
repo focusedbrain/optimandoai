@@ -5,10 +5,11 @@ Writes state/status.json (served by the gate's `status` command) and keeps
 alerts current. Escalation for a hung or failing container:
   unhealthy 10 min  -> restart mail-edge.service (at most every 30 min)
   unhealthy 30 min  -> reboot the host (at most once in 6 hours)
-On the relay host (install.sh --relay-host, out1 only) the reboot also needs
-the key release on the main server to answer through the tunnel: the relay's
-data volume is unlocked from there after a boot. If it does not answer, the
-reboot is withheld (alert health-reboot-withheld, with the reason), the
+On a host set up by hostctl the reboot also needs the base role's reboot rule
+(`hostctl reboot-gate`): on the relay host it allows a reboot only when the
+key release on the main server answers through the tunnel, because the
+relay's data volume is unlocked from there after a boot. If the rule says no,
+the reboot is withheld (alert health-reboot-withheld, with the reason), the
 mail-edge restarts go on, and the reboot is tried again at the next check.
 Both a reboot and a withheld reboot raise an alert naming the reason.
 A hung kernel or PID 1 is covered by the systemd watchdog (install.sh).
@@ -23,7 +24,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 
 sys.path.insert(0, "/usr/local/lib/mail-edge/container/lib")
 
@@ -34,23 +34,20 @@ RESTART_AFTER = 600
 REBOOT_AFTER = 1800
 RESTART_GAP = 1800
 REBOOT_GAP = 6 * 3600
-KEY_RELEASE_TIMEOUT = 10
+GATE = ["/usr/local/sbin/hostctl", "reboot-gate"]  # the base role's reboot rule
+GATE_TIMEOUT = 30
 
 
-def key_release_answers(cfg) -> tuple[bool, str]:
-    """Tang's advertisement on the main server, through the tunnel. (answers, reason)"""
-    url = cfg.str("RELAY_KEY_RELEASE_URL", "")
-    if not url:
-        return False, "RELAY_KEY_RELEASE_URL is not set"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def reboot_gate() -> tuple[bool, str]:
+    """(may reboot, reason) from hostctl's base role. A host without hostctl: allowed, as before."""
+    if not os.path.exists(GATE[0]):
+        return True, ""
     try:
-        with opener.open(url.rstrip("/") + "/adv", timeout=KEY_RELEASE_TIMEOUT) as resp:
-            body = json.load(resp)
-        if resp.status == 200 and isinstance(body, dict) and "payload" in body:
-            return True, "the key release answered"
-        return False, f"the key release gave an unexpected answer (HTTP {resp.status})"
-    except (OSError, ValueError) as exc:
-        return False, f"the key release does not answer through the tunnel ({type(exc).__name__})"
+        r = subprocess.run(GATE, capture_output=True, text=True, timeout=GATE_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"the reboot rule (hostctl reboot-gate) did not answer ({type(exc).__name__})"
+    lines = (r.stdout or r.stderr or "").strip().splitlines()
+    return r.returncode == 0, (lines[-1][:300] if lines else f"hostctl reboot-gate exit {r.returncode}")
 
 
 def cert_facts() -> dict | None:
@@ -68,7 +65,7 @@ def cert_facts() -> dict | None:
             "fingerprint": facts.get("fingerprint", "")[:23]}
 
 
-def check_container(state: dict, status: dict, cfg=None) -> None:
+def check_container(state: dict, status: dict) -> None:
     running = H.container_running()
     healthy = running and H.container_healthy()
     status["container"] = {"running": running, "healthy": healthy}
@@ -83,14 +80,10 @@ def check_container(state: dict, status: dict, cfg=None) -> None:
     edge_alerts.raise_alert("container", f"container {'unhealthy' if running else 'not running'} for {down // 60} min", "critical" if down >= RESTART_AFTER else "warning")
     if down >= REBOOT_AFTER and now - state.get("last_reboot", 0) >= REBOOT_GAP:
         reason = f"mail container failing for {down // 60} min"
-        withheld = None
-        if H.relay_host():
-            answers, detail = key_release_answers(cfg)
-            if answers:
-                reason += f"; relay host: {detail}"
-            else:
-                withheld = detail
-        if withheld is None:
+        allowed, detail = reboot_gate()
+        if allowed:
+            if detail:
+                reason += f"; {detail}"
             state["last_reboot"] = now
             state.pop("unhealthy_since", None)
             H.write_json(f"{H.STATE}/health.json", state)
@@ -100,8 +93,8 @@ def check_container(state: dict, status: dict, cfg=None) -> None:
             sys.exit(0)
         edge_alerts.raise_alert(
             "health-reboot-withheld",
-            f"reboot withheld: {reason}, but {withheld}; the relay's data volume could not be unlocked after a "
-            "reboot. Tried again at the next check; mail-edge restarts go on", "critical")
+            f"reboot withheld: {reason}, but {detail}. Tried again at the next check; mail-edge restarts go on",
+            "critical")
     if down >= RESTART_AFTER and now - state.get("last_restart", 0) >= RESTART_GAP:
         state["last_restart"] = now
         H.systemctl("restart", "mail-edge.service", timeout=600)
@@ -192,7 +185,7 @@ def main() -> int:
     role = H.role()
     state = H.read_json(f"{H.STATE}/health.json", {})
     status: dict = {"host": H.hostname_for_role(cfg, role), "role": role, "at": H.now()}
-    check_container(state, status, cfg)
+    check_container(state, status)
     check_disk(cfg, status)
     try:
         if role == "intake":
