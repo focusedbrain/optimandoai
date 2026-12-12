@@ -24,6 +24,16 @@ export interface RateLimiterAdapter {
     recipientPendingCount: number,
   ): { ok: boolean; limit?: string; tier?: string }
   recordCapsuleSent(userId: string): void
+  /**
+   * checkRateLimit and recordCapsuleSent in one step, with nothing in between: concurrent
+   * requests can never pass the check together beyond the limit. The returned release() gives
+   * the reservation back when the request is refused later (it then does not count).
+   */
+  tryReserve(
+    userId: string,
+    identity: ValidatedIdentity,
+    recipientPendingCount: number,
+  ): { ok: true; release(): void } | { ok: false; limit?: string; tier?: string }
   resetForTests(): void
 }
 
@@ -87,6 +97,29 @@ export function createRateLimiter(): RateLimiterAdapter {
         monthCounts.set(userId, { count: 1, monthKey })
       } else {
         monthEntry.count++
+      }
+    },
+
+    tryReserve(
+      userId: string,
+      identity: ValidatedIdentity,
+      recipientPendingCount: number,
+    ): { ok: true; release(): void } | { ok: false; limit?: string; tier?: string } {
+      const check = this.checkRateLimit(userId, identity, recipientPendingCount)
+      if (!check.ok) return { ok: false, limit: check.limit, tier: check.tier }
+      this.recordCapsuleSent(userId)
+      const minuteEntry = minuteCounts.get(`${userId}:min`)
+      const monthEntry = monthCounts.get(userId)
+      let released = false
+      return {
+        ok: true,
+        release(): void {
+          if (released) return
+          released = true
+          // Only the window the reservation was made in is given back.
+          if (minuteEntry && minuteCounts.get(`${userId}:min`) === minuteEntry && minuteEntry.count > 0) minuteEntry.count--
+          if (monthEntry && monthCounts.get(userId) === monthEntry && monthEntry.count > 0) monthEntry.count--
+        },
       }
     },
 

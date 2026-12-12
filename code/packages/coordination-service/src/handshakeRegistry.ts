@@ -61,6 +61,108 @@ function callerMatchesSide(
   ).ok
 }
 
+// ── Pure decisions over one registry row (the same for every store) ─────────────
+
+/**
+ * The issuer recorded for the caller's side of an existing row conflicts with the caller's
+ * issuer (registration is then refused: a recorded issuer is immutable).
+ */
+export function issuerConflict(existing: HandshakeEntry | null, caller: CallerIdentity | undefined): boolean {
+  const callerIss = caller?.iss?.trim() || null
+  const callerSub = caller?.sub?.trim() || null
+  if (!existing || !callerSub || !callerIss) return false
+  const recordedForCaller =
+    (existing.initiator_user_id === callerSub ? existing.initiator_iss : null) ??
+    (existing.acceptor_user_id === callerSub ? existing.acceptor_iss : null)
+  return Boolean(recordedForCaller && recordedForCaller !== callerIss)
+}
+
+/** The issuer stamped onto each side by a registration from this caller (lazy backfill). */
+export function issuersForRegistration(
+  initiatorUserId: string,
+  acceptorUserId: string,
+  caller: CallerIdentity | undefined,
+): { initiatorIss: string | null; acceptorIss: string | null } {
+  const callerIss = caller?.iss?.trim() || null
+  const callerSub = caller?.sub?.trim() || null
+  return {
+    initiatorIss: callerSub && callerSub === initiatorUserId ? callerIss : null,
+    acceptorIss: callerSub && callerSub === acceptorUserId ? callerIss : null,
+  }
+}
+
+export function recipientForSender(
+  h: HandshakeEntry | null,
+  senderUserId: string,
+  senderDeviceId?: string,
+  senderIss?: string | null,
+): RecipientRoute | null {
+  if (!h) return null
+
+  if (h.initiator_user_id === h.acceptor_user_id) {
+    if (!callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.initiator_user_id, h.initiator_iss) &&
+        !callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.acceptor_user_id, h.acceptor_iss)) {
+      return null
+    }
+    const idI = (h.initiator_device_id ?? '').trim()
+    const idA = (h.acceptor_device_id ?? '').trim()
+    if (!idI || !idA || idI === idA) {
+      return null
+    }
+    const sd = (senderDeviceId ?? '').trim()
+    if (!sd) {
+      return null
+    }
+    if (sd === idI) {
+      return { userId: h.acceptor_user_id, deviceId: idA }
+    }
+    if (sd === idA) {
+      return { userId: h.initiator_user_id, deviceId: idI }
+    }
+    return null
+  }
+
+  if (callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.initiator_user_id, h.initiator_iss)) {
+    return { userId: h.acceptor_user_id, deviceId: h.acceptor_device_id }
+  }
+  if (callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.acceptor_user_id, h.acceptor_iss)) {
+    return { userId: h.initiator_user_id, deviceId: h.initiator_device_id }
+  }
+  return null
+}
+
+export function senderAuthorized(h: HandshakeEntry | null, senderUserId: string, senderIss?: string | null): boolean {
+  if (!h) return false
+  return (
+    callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.initiator_user_id, h.initiator_iss) ||
+    callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.acceptor_user_id, h.acceptor_iss)
+  )
+}
+
+export function identityMatchesPrincipal(
+  h: HandshakeEntry | null,
+  identity: { sub: string; iss?: string | null },
+): boolean {
+  if (!h) return false
+  return (
+    callerMatchesSide(identity, h.initiator_user_id, h.initiator_iss) ||
+    callerMatchesSide(identity, h.acceptor_user_id, h.acceptor_iss)
+  )
+}
+
+export function deviceRoleForSender(
+  h: HandshakeEntry | null,
+  senderDeviceId: string | undefined | null,
+): 'host' | 'sandbox' | null {
+  const sd = (senderDeviceId ?? '').trim()
+  if (!sd || !h) return null
+  const normalizeRole = (r: string | null): 'host' | 'sandbox' | null =>
+    r === 'host' || r === 'sandbox' ? r : null
+  if ((h.initiator_device_id ?? '').trim() === sd) return normalizeRole(h.initiator_device_role)
+  if ((h.acceptor_device_id ?? '').trim() === sd) return normalizeRole(h.acceptor_device_role)
+  return null
+}
+
 export interface HandshakeRegistryAdapter {
   registerHandshake(
     handshakeId: string,
@@ -141,22 +243,13 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
       const db = store.getDb()
       const now = new Date().toISOString()
 
-      const callerIss = callerIdentity?.iss?.trim() || null
-      const callerSub = callerIdentity?.sub?.trim() || null
-      const initiatorIss = callerSub && callerSub === initiatorUserId ? callerIss : null
-      const acceptorIss = callerSub && callerSub === acceptorUserId ? callerIss : null
+      const { initiatorIss, acceptorIss } = issuersForRegistration(initiatorUserId, acceptorUserId, callerIdentity)
 
       // Refuse re-registration under a conflicting issuer: a recorded issuer is
       // immutable for the life of the row (anti cross-realm sub collision).
-      if (callerSub && callerIss) {
-        const existing = this.getHandshake(handshakeId)
-        if (existing) {
-          const recordedForCaller =
-            (existing.initiator_user_id === callerSub ? existing.initiator_iss : null) ??
-            (existing.acceptor_user_id === callerSub ? existing.acceptor_iss : null)
-          if (recordedForCaller && recordedForCaller !== callerIss) {
-            return { ok: false, reason: 'issuer_mismatch' }
-          }
+      if (callerIdentity?.sub?.trim() && callerIdentity?.iss?.trim()) {
+        if (issuerConflict(this.getHandshake(handshakeId), callerIdentity)) {
+          return { ok: false, reason: 'issuer_mismatch' }
         }
       }
 
@@ -223,75 +316,26 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
       senderDeviceId?: string,
       senderIss?: string | null,
     ): RecipientRoute | null {
-      const h = this.getHandshake(handshakeId)
-      if (!h) return null
-
-      if (h.initiator_user_id === h.acceptor_user_id) {
-        if (!callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.initiator_user_id, h.initiator_iss) &&
-            !callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.acceptor_user_id, h.acceptor_iss)) {
-          return null
-        }
-        const idI = (h.initiator_device_id ?? '').trim()
-        const idA = (h.acceptor_device_id ?? '').trim()
-        if (!idI || !idA || idI === idA) {
-          return null
-        }
-        const sd = (senderDeviceId ?? '').trim()
-        if (!sd) {
-          return null
-        }
-        if (sd === idI) {
-          return { userId: h.acceptor_user_id, deviceId: idA }
-        }
-        if (sd === idA) {
-          return { userId: h.initiator_user_id, deviceId: idI }
-        }
-        return null
-      }
-
-      if (callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.initiator_user_id, h.initiator_iss)) {
-        return { userId: h.acceptor_user_id, deviceId: h.acceptor_device_id }
-      }
-      if (callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.acceptor_user_id, h.acceptor_iss)) {
-        return { userId: h.initiator_user_id, deviceId: h.initiator_device_id }
-      }
-      return null
+      return recipientForSender(this.getHandshake(handshakeId), senderUserId, senderDeviceId, senderIss)
     },
 
     isSenderAuthorized(handshakeId: string, senderUserId: string, senderIss?: string | null): boolean {
-      const h = this.getHandshake(handshakeId)
-      if (!h) return false
-      return (
-        callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.initiator_user_id, h.initiator_iss) ||
-        callerMatchesSide({ sub: senderUserId, iss: senderIss }, h.acceptor_user_id, h.acceptor_iss)
-      )
+      return senderAuthorized(this.getHandshake(handshakeId), senderUserId, senderIss)
     },
 
     identityMatchesRegisteredPrincipal(
       handshakeId: string,
       identity: { sub: string; iss?: string | null },
     ): boolean {
-      const h = this.getHandshake(handshakeId)
-      if (!h) return false
-      return (
-        callerMatchesSide(identity, h.initiator_user_id, h.initiator_iss) ||
-        callerMatchesSide(identity, h.acceptor_user_id, h.acceptor_iss)
-      )
+      return identityMatchesPrincipal(this.getHandshake(handshakeId), identity)
     },
 
     getDeviceRoleForSender(
       handshakeId: string,
       senderDeviceId: string | undefined | null,
     ): 'host' | 'sandbox' | null {
-      const sd = (senderDeviceId ?? '').trim()
-      if (!sd) return null
-      const h = this.getHandshake(handshakeId)
-      if (!h) return null
-      const normalizeRole = (r: string | null): 'host' | 'sandbox' | null =>
-        r === 'host' || r === 'sandbox' ? r : null
-      if ((h.initiator_device_id ?? '').trim() === sd) return normalizeRole(h.initiator_device_role)
-      if ((h.acceptor_device_id ?? '').trim() === sd) return normalizeRole(h.acceptor_device_role)
-      return null
+      if (!(senderDeviceId ?? '').trim()) return null
+      return deviceRoleForSender(this.getHandshake(handshakeId), senderDeviceId)
     },
 
     isSamePrincipalHandshake(handshakeId: string): boolean {

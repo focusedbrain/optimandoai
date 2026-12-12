@@ -32,14 +32,12 @@ export async function main(): Promise<void> {
 
   server.on('error', (err: Error) => {
     console.error('[Coordination] Server error:', err.message)
-    relay.store.close()
-    process.exit(1)
+    void relay.store.close().finally(() => process.exit(1))
   })
 
   const shutdown = () => {
     server.close(() => {
-      relay.store.close()
-      process.exit(0)
+      void relay.store.close().finally(() => process.exit(0))
     })
   }
   process.on('SIGTERM', shutdown)

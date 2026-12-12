@@ -1,11 +1,23 @@
 /**
  * Coordination Service — WebSocket connection manager
  * Ephemeral connection state only. No authoritative session state in memory.
+ *
+ * Delivery events for one recipient account (a connect drain, a flush, a live push after a
+ * capsule was stored) run one at a time under a per-account lock, and live pushes to a socket
+ * whose connect drain is still running are held and sent after it (skipping what the drain
+ * already sent). So a capsule is sent once per delivery event, as with a synchronous store.
+ * One relay process only (decision F5).
  */
 
 import type { WebSocket } from 'ws'
 import type { ValidatedIdentity } from './auth.js'
-import type { StoreAdapter } from './store.js'
+import type { RelayStore } from './relayStore.js'
+
+/** The part of the relay store the connection manager uses. */
+export type WsStore = Pick<
+  RelayStore,
+  'getPendingCapsules' | 'markPushed' | 'getPendingDeviceAggregateForUser' | 'acknowledgeCapsules'
+>
 
 export interface ConnectedClient {
   userId: string
@@ -16,6 +28,10 @@ export interface ConnectedClient {
   ws: WebSocket
   connectedAt: Date
   lastPing: Date
+  /** The connect drain for this socket has not finished: live pushes are held. */
+  draining: boolean
+  /** Live pushes held during the connect drain, in arrival order. */
+  held: Array<{ id: string; payload: string }>
 }
 
 const PONG_TIMEOUT_MS = 10_000
@@ -33,15 +49,15 @@ function parseCompositeKey(key: string): { userId: string; deviceId: string } {
   return { userId: key.slice(0, i), deviceId: key.slice(i + 1) }
 }
 
-function logOrphanedPendingForUser(
-  store: StoreAdapter,
+async function logOrphanedPendingForUser(
+  store: WsStore,
   getClientsByUser: (userId: string) => ConnectedClient[],
   userId: string,
   context: { reason: string; client_device_id?: string },
-): void {
+): Promise<void> {
   let summary: Array<{ recipient_device_id: string | null; count: number }> = []
   try {
-    summary = store.getPendingDeviceAggregateForUser(userId)
+    summary = await store.getPendingDeviceAggregateForUser(userId)
   } catch {
     return
   }
@@ -72,21 +88,23 @@ function logOrphanedPendingForUser(
 }
 
 /** One WebSocket: send all pending rows matching this (user, email, device) per store.getPendingCapsules. */
-function deliverPendingToWs(
-  store: StoreAdapter,
+async function deliverPendingToWs(
+  store: WsStore,
   userId: string,
   email: string | null | undefined,
   deviceId: string,
   send: (jsonUtf8: string) => void,
-): number {
-  const pending = store.getPendingCapsules(userId, email, deviceId)
+  sentIds?: Set<string>,
+): Promise<number> {
+  const pending = await store.getPendingCapsules(userId, email, deviceId)
   let n = 0
   for (const { id, capsule_json } of pending) {
     try {
       const capObj = JSON.parse(capsule_json) as Record<string, unknown>
       const payload = JSON.stringify({ type: 'capsule', id, capsule: capObj })
       send(payload)
-      store.markPushed(id)
+      sentIds?.add(id)
+      await store.markPushed(id)
       n++
       const hid = typeof capObj.handshake_id === 'string' ? capObj.handshake_id : null
       const ct = typeof capObj.capsule_type === 'string' ? capObj.capsule_type : null
@@ -118,8 +136,24 @@ export interface WsManagerAdapter {
     userId: string,
     email: string | null | undefined,
     reason: 'register_handshake' | 'http_flush' | 'ws_connect',
-  ): { delivered: number }
-  pushCapsule(recipientUserId: string, id: string, capsuleJson: string): boolean
+  ): Promise<{ delivered: number }>
+  /**
+   * Run a delivery event for one recipient account under its lock (store a capsule and push it,
+   * a flush, a connect drain): events for the same account never interleave.
+   */
+  withRecipientLock<T>(recipientUserId: string, fn: () => Promise<T>): Promise<T>
+  /**
+   * Live push of a stored capsule to the recipient's socket for this device (or, with no device,
+   * the account's first socket). Call under withRecipientLock. True when the frame was sent (or
+   * is held behind the socket's connect drain and sent right after it).
+   */
+  deliverCapsule(
+    recipientUserId: string,
+    recipientDeviceId: string | null,
+    id: string,
+    capsule: unknown,
+  ): Promise<boolean>
+  pushCapsule(recipientUserId: string, id: string, capsuleJson: string): Promise<boolean>
   /**
    * Transient P2P signaling (WebRTC) — not stored in coordination_capsules, not a BEAP capsule frame.
    */
@@ -137,7 +171,7 @@ export interface WsManagerAdapter {
     payload: Record<string, unknown>,
     excludeWs?: WebSocket,
   ): boolean
-  handleAck(userId: string, ids: string[]): void
+  handleAck(userId: string, ids: string[]): Promise<void>
   getConnectedCount(): number
   startHeartbeat(intervalMs: number): ReturnType<typeof setInterval>
   onPong(ws: WebSocket): void
@@ -152,9 +186,34 @@ export interface WsManagerAdapter {
   removeClient(clientKey: string): void
 }
 
-export function createWsManager(store: StoreAdapter): WsManagerAdapter {
+export function createWsManager(store: WsStore): WsManagerAdapter {
   const clients = new Map<string, ConnectedClient>()
   const wsToClientKey = new WeakMap<WebSocket, string>()
+  const locks = new Map<string, Promise<void>>()
+
+  function withRecipientLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = locks.get(userId) ?? Promise.resolve()
+    const next = prev.then(fn)
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    locks.set(userId, tail)
+    void tail.then(() => {
+      if (locks.get(userId) === tail) locks.delete(userId)
+    })
+    return next
+  }
+
+  /** Send now, or hold behind the socket's connect drain. Marks the capsule pushed once sent. */
+  async function sendCapsuleFrame(client: ConnectedClient, id: string, payload: string): Promise<void> {
+    if (client.draining) {
+      client.held.push({ id, payload })
+      return
+    }
+    client.ws.send(payload)
+    await store.markPushed(id)
+  }
 
   function removeClient(clientKey: string): void {
     clients.delete(clientKey)
@@ -194,52 +253,11 @@ export function createWsManager(store: StoreAdapter): WsManagerAdapter {
     return undefined
   }
 
-  return {
-    handleConnection(ws: WebSocket, identity: ValidatedIdentity, deviceId?: string): void {
-      const { userId, email } = identity
-      const did = deviceId?.trim() || DEFAULT_DEVICE_ID
-      const clientKey = compositeKey(userId, did)
-      if (clients.has(clientKey)) {
-        clients.get(clientKey)!.ws.terminate()
-      }
-      const client: ConnectedClient = {
-        userId,
-        email,
-        iss: identity.iss,
-        deviceId: did,
-        ws,
-        connectedAt: new Date(),
-        lastPing: new Date(),
-      }
-      clients.set(clientKey, client)
-      wsToClientKey.set(ws, clientKey)
-
-      // Only the registered socket may deregister its key: a socket replaced by a newer
-      // connection of the same (user, device) closes after the new one registered, and
-      // must not remove the new registration (live push would then miss the device).
-      const removeIfCurrent = (): void => {
-        if (clients.get(clientKey)?.ws === ws) removeClient(clientKey)
-      }
-      ws.on('close', removeIfCurrent)
-      ws.on('error', removeIfCurrent)
-
-      const deliveredOnConnect = deliverPendingToWs(store, userId, email, did, (payload) => {
-        ws.send(payload)
-      })
-      if (deliveredOnConnect > 0) {
-        console.log(
-          '[RELAY-QUEUE] drain_attempt',
-          JSON.stringify({ reason: 'ws_connect', userId, device_id: did, delivered: deliveredOnConnect }),
-        )
-      }
-      logOrphanedPendingForUser(store, getClientsByUser, userId, { reason: 'ws_connect', client_device_id: did })
-    },
-
-    flushPendingToConnectedClientsForUser(
-      userId: string,
-      email: string | null | undefined,
-      reason: 'register_handshake' | 'http_flush' | 'ws_connect',
-    ): { delivered: number } {
+  async function flushLocked(
+    userId: string,
+    email: string | null | undefined,
+    reason: 'register_handshake' | 'http_flush' | 'ws_connect',
+  ): Promise<{ delivered: number }> {
       const list = getClientsByUser(userId)
       if (list.length === 0) {
         console.log(
@@ -250,7 +268,7 @@ export function createWsManager(store: StoreAdapter): WsManagerAdapter {
       }
       let delivered = 0
       for (const client of list) {
-        delivered += deliverPendingToWs(store, userId, email, client.deviceId, (payload) => {
+        delivered += await deliverPendingToWs(store, userId, email, client.deviceId, (payload) => {
           try {
             client.ws.send(payload)
           } catch {
@@ -270,16 +288,113 @@ export function createWsManager(store: StoreAdapter): WsManagerAdapter {
           JSON.stringify({ userId, reason, device_count: list.length }),
         )
       }
-      logOrphanedPendingForUser(store, getClientsByUser, userId, { reason })
+      await logOrphanedPendingForUser(store, getClientsByUser, userId, { reason })
       return { delivered }
+  }
+
+  return {
+    handleConnection(ws: WebSocket, identity: ValidatedIdentity, deviceId?: string): void {
+      const { userId, email } = identity
+      const did = deviceId?.trim() || DEFAULT_DEVICE_ID
+      const clientKey = compositeKey(userId, did)
+      if (clients.has(clientKey)) {
+        clients.get(clientKey)!.ws.terminate()
+      }
+      const client: ConnectedClient = {
+        userId,
+        email,
+        iss: identity.iss,
+        deviceId: did,
+        ws,
+        connectedAt: new Date(),
+        lastPing: new Date(),
+        draining: true,
+        held: [],
+      }
+      clients.set(clientKey, client)
+      wsToClientKey.set(ws, clientKey)
+
+      // Only the registered socket may deregister its key: a socket replaced by a newer
+      // connection of the same (user, device) closes after the new one registered, and
+      // must not remove the new registration (live push would then miss the device).
+      const removeIfCurrent = (): void => {
+        if (clients.get(clientKey)?.ws === ws) removeClient(clientKey)
+      }
+      ws.on('close', removeIfCurrent)
+      ws.on('error', removeIfCurrent)
+
+      void withRecipientLock(userId, async () => {
+        const drained = new Set<string>()
+        try {
+          const deliveredOnConnect = await deliverPendingToWs(
+            store,
+            userId,
+            email,
+            did,
+            (payload) => {
+              ws.send(payload)
+            },
+            drained,
+          )
+          if (deliveredOnConnect > 0) {
+            console.log(
+              '[RELAY-QUEUE] drain_attempt',
+              JSON.stringify({ reason: 'ws_connect', userId, device_id: did, delivered: deliveredOnConnect }),
+            )
+          }
+        } catch {
+          // storage failed: the capsules stay queued for the next delivery event
+        } finally {
+          // Live pushes that arrived during the drain, minus what the drain already sent.
+          const held = client.held
+          client.held = []
+          client.draining = false
+          for (const h of held) {
+            if (drained.has(h.id)) continue
+            try {
+              ws.send(h.payload)
+              await store.markPushed(h.id)
+            } catch {
+              /* send or storage failed: stays unacknowledged, delivered on the next event */
+            }
+          }
+        }
+        await logOrphanedPendingForUser(store, getClientsByUser, userId, { reason: 'ws_connect', client_device_id: did })
+      }).catch(() => undefined)
     },
 
-    pushCapsule(recipientUserId: string, id: string, capsuleJson: string): boolean {
+    withRecipientLock,
+
+    flushPendingToConnectedClientsForUser(
+      userId: string,
+      email: string | null | undefined,
+      reason: 'register_handshake' | 'http_flush' | 'ws_connect',
+    ): Promise<{ delivered: number }> {
+      return withRecipientLock(userId, () => flushLocked(userId, email, reason))
+    },
+
+    async deliverCapsule(
+      recipientUserId: string,
+      recipientDeviceId: string | null,
+      id: string,
+      capsule: unknown,
+    ): Promise<boolean> {
+      const d = (recipientDeviceId ?? '').trim()
+      const target = d.length > 0 ? getClientByDevice(recipientUserId, d) : getClient(recipientUserId)
+      if (!target) return false
+      try {
+        await sendCapsuleFrame(target, id, JSON.stringify({ type: 'capsule', id, capsule }))
+        return true
+      } catch {
+        return false
+      }
+    },
+
+    async pushCapsule(recipientUserId: string, id: string, capsuleJson: string): Promise<boolean> {
       const target = resolveClient(recipientUserId)
       if (!target) return false
       try {
-        target.ws.send(JSON.stringify({ type: 'capsule', id, capsule: JSON.parse(capsuleJson) }))
-        store.markPushed(id)
+        await sendCapsuleFrame(target, id, JSON.stringify({ type: 'capsule', id, capsule: JSON.parse(capsuleJson) }))
         return true
       } catch {
         return false
@@ -357,10 +472,10 @@ export function createWsManager(store: StoreAdapter): WsManagerAdapter {
       }
     },
 
-    handleAck(userId: string, ids: string[]): void {
+    async handleAck(userId: string, ids: string[]): Promise<void> {
       if (ids.length === 0) return
       const first = getClient(userId)
-      store.acknowledgeCapsules(ids, userId, first?.email)
+      await store.acknowledgeCapsules(ids, userId, first?.email)
     },
 
     getConnectedCount(): number {

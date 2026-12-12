@@ -5,7 +5,7 @@
 
 import * as jose from 'jose'
 import { createHash } from 'node:crypto'
-import type { StoreAdapter } from './store.js'
+import type { RelayStore } from './relayStore.js'
 import { resolveRelayTier } from './tierResolution.js'
 
 // Production startup guard — refuse to run with TEST_MODE in production
@@ -50,7 +50,7 @@ export interface AuthAdapter {
 }
 
 export function createAuth(
-  store: StoreAdapter,
+  store: Pick<RelayStore, 'getCachedIdentity' | 'cacheIdentity'>,
   config: { oidc_issuer: string; oidc_jwks_url: string; oidc_audience: string | null },
 ): AuthAdapter {
   let jwksCache: jose.JWTVerifyGetKey | null = null
@@ -75,29 +75,14 @@ export function createAuth(
     return createHash('sha256').update(`v${RESOLVER_VERSION}:${config.oidc_issuer}:${token}`).digest('hex')
   }
 
-  function getCachedIdentity(tokenHashVal: string): ValidatedIdentity | null {
+  async function getCachedIdentity(tokenHashVal: string): Promise<ValidatedIdentity | null> {
     try {
-      const db = store.getDb()
-      const row = db.prepare(
-        `SELECT user_id, email, tier FROM coordination_token_cache
-         WHERE token_hash = ? AND expires_at > ?`,
-      ).get(tokenHashVal, new Date().toISOString()) as { user_id: string; email: string; tier: string } | undefined
+      const row = await store.getCachedIdentity(tokenHashVal)
       if (!row) return null
-      return { userId: row.user_id, iss: config.oidc_issuer, email: row.email, tier: row.tier }
+      return { userId: row.userId, iss: config.oidc_issuer, email: row.email, tier: row.tier }
     } catch {
       return null
     }
-  }
-
-  function cacheIdentity(hash: string, identity: ValidatedIdentity, ttlMs: number): void {
-    const db = store.getDb()
-    const now = new Date()
-    const expires = new Date(now.getTime() + ttlMs).toISOString()
-    db.prepare(
-      `INSERT INTO coordination_token_cache (token_hash, user_id, email, tier, validated_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, email=excluded.email, tier=excluded.tier, validated_at=excluded.validated_at, expires_at=excluded.expires_at`,
-    ).run(hash, identity.userId, identity.email, identity.tier, now.toISOString(), expires)
   }
 
   return {
@@ -115,7 +100,7 @@ export function createAuth(
       }
 
       const hash = tokenHash(token)
-      const cached = getCachedIdentity(hash)
+      const cached = await getCachedIdentity(hash)
       if (cached) return cached
 
       try {
@@ -142,7 +127,7 @@ export function createAuth(
           return null
         }
 
-        cacheIdentity(hash, identity, CACHE_TTL_MS)
+        await store.cacheIdentity(hash, identity, CACHE_TTL_MS)
         return identity
       } catch {
         return null

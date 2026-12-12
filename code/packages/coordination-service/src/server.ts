@@ -22,12 +22,19 @@ import {
   SEALED_SERVICE_RPC_CAPSULE_TYPE,
 } from '@repo/ingestion-core'
 import type { CoordinationConfig } from './config.js'
-import { createStore } from './store.js'
+import { createSqliteRelayStore, type SqliteRelayStore } from './sqliteRelayStore.js'
 import { createAuth } from './auth.js'
-import { createRateLimiter } from './rateLimiter.js'
+import { createRateLimiter, TIER_LIMITS } from './rateLimiter.js'
 import { hasSandboxEntitlement } from './entitlements.js'
-import { createHandshakeRegistry, type HandshakeEntry } from './handshakeRegistry.js'
-import { createPairingCodeRegistry } from './pairingCodeRegistry.js'
+import {
+  type HandshakeEntry,
+  type HandshakeRegistryAdapter,
+  senderAuthorized,
+  recipientForSender,
+  deviceRoleForSender,
+  identityMatchesPrincipal,
+} from './handshakeRegistry.js'
+import type { PairingCodeRegistryAdapter } from './pairingCodeRegistry.js'
 import { createWsManager } from './wsManager.js'
 import { createHealth } from './health.js'
 import {
@@ -140,10 +147,12 @@ function peerDeviceIdForHealth(h: HandshakeEntry, userId: string, deviceId: stri
 }
 
 export interface RelayInstance {
-  store: ReturnType<typeof createStore>
+  /** The relay's storage. All request handling goes through its asynchronous interface. */
+  store: SqliteRelayStore
   auth: ReturnType<typeof createAuth>
-  handshakeRegistry: ReturnType<typeof createHandshakeRegistry>
-  pairingCodeRegistry: ReturnType<typeof createPairingCodeRegistry>
+  /** SQLite only: the synchronous registries underneath the store (white-box tests). */
+  handshakeRegistry: HandshakeRegistryAdapter
+  pairingCodeRegistry: PairingCodeRegistryAdapter
   rateLimiter: ReturnType<typeof createRateLimiter>
   wsManager: ReturnType<typeof createWsManager>
   health: ReturnType<typeof createHealth>
@@ -153,7 +162,7 @@ function createRequestHandler(
   config: CoordinationConfig,
   relay: RelayInstance,
 ): (req: http.IncomingMessage, res: http.ServerResponse) => void {
-  const { store, auth, handshakeRegistry, pairingCodeRegistry, rateLimiter, wsManager, health } = relay
+  const { store, auth, rateLimiter, wsManager, health } = relay
 
   return (req: http.IncomingMessage, res: http.ServerResponse) => {
     void (async () => {
@@ -337,18 +346,20 @@ function createRequestHandler(
               has_acceptor_device_name: Boolean(acceptorDeviceName),
             })
           }
-          const regResult = handshakeRegistry.registerHandshake(
-            handshakeId,
-            initiatorUserId,
-            acceptorUserId,
-            initiatorEmail,
-            acceptorEmail,
-            initiatorDeviceId,
-            acceptorDeviceId,
-            initiatorDeviceRole,
-            acceptorDeviceRole,
-            initiatorDeviceName,
-            acceptorDeviceName,
+          const regResult = await store.registerHandshake(
+            {
+              handshakeId,
+              initiatorUserId,
+              acceptorUserId,
+              initiatorEmail,
+              acceptorEmail,
+              initiatorDeviceId,
+              acceptorDeviceId,
+              initiatorDeviceRole,
+              acceptorDeviceRole,
+              initiatorDeviceName,
+              acceptorDeviceName,
+            },
             { sub: identity.userId, iss: identity.iss },
           )
           if (!regResult.ok) {
@@ -377,12 +388,12 @@ function createRequestHandler(
           }),
         )
         try {
-          const dInit = wsManager.flushPendingToConnectedClientsForUser(
+          const dInit = await wsManager.flushPendingToConnectedClientsForUser(
             initiatorUserId,
             initiatorEmail ?? null,
             'register_handshake',
           )
-          const dAcc = wsManager.flushPendingToConnectedClientsForUser(
+          const dAcc = await wsManager.flushPendingToConnectedClientsForUser(
             acceptorUserId,
             acceptorEmail ?? null,
             'register_handshake',
@@ -440,12 +451,12 @@ function createRequestHandler(
           sendError(res, 400)
           return
         }
-        const hReg = handshakeRegistry.getHandshake(handshakeId)
+        const hReg = await store.getHandshake(handshakeId)
         if (!hReg) {
           sendError(res, 404)
           return
         }
-        if (!handshakeRegistry.isSenderAuthorized(handshakeId, identity.userId, identity.iss)) {
+        if (!senderAuthorized(hReg, identity.userId, identity.iss)) {
           sendError(res, 403)
           return
         }
@@ -454,7 +465,7 @@ function createRequestHandler(
           return
         }
         try {
-          store.upsertHandshakeHealthReport(
+          await store.upsertHandshakeHealthReport(
             handshakeId,
             deviceId,
             identity.userId,
@@ -483,12 +494,12 @@ function createRequestHandler(
           sendError(res, 400)
           return
         }
-        const hReg = handshakeRegistry.getHandshake(handshakeId)
+        const hReg = await store.getHandshake(handshakeId)
         if (!hReg) {
           sendError(res, 404)
           return
         }
-        if (!handshakeRegistry.isSenderAuthorized(handshakeId, identity.userId, identity.iss)) {
+        if (!senderAuthorized(hReg, identity.userId, identity.iss)) {
           sendError(res, 403)
           return
         }
@@ -502,7 +513,7 @@ function createRequestHandler(
           res.end(JSON.stringify({ peer: null }))
           return
         }
-        const peerRow = store.getHandshakeHealthReport(handshakeId, peerDev.trim())
+        const peerRow = await store.getHandshakeHealthReport(handshakeId, peerDev.trim())
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -524,7 +535,7 @@ function createRequestHandler(
           sendError(res, 401)
           return
         }
-        const out = wsManager.flushPendingToConnectedClientsForUser(identity.userId, identity.email, 'http_flush')
+        const out = await wsManager.flushPendingToConnectedClientsForUser(identity.userId, identity.email, 'http_flush')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, delivered: out.delivered, user_id: identity.userId }))
         return
@@ -567,7 +578,7 @@ function createRequestHandler(
         }
         let result
         try {
-          result = pairingCodeRegistry.registerPairingCode(userId, instanceId, pairingCode, deviceName || instanceId)
+          result = await store.registerPairingCode(userId, instanceId, pairingCode, deviceName || instanceId)
         } catch {
           sendError(res, 503, { error: 'Storage unavailable' })
           return
@@ -597,7 +608,7 @@ function createRequestHandler(
         }
         let entry
         try {
-          entry = pairingCodeRegistry.resolvePairingCode(identity.userId, pairingCode)
+          entry = await store.resolvePairingCode(identity.userId, pairingCode)
         } catch {
           sendError(res, 503, { error: 'Storage unavailable' })
           return
@@ -642,21 +653,17 @@ function createRequestHandler(
           sendError(res, 400)
           return
         }
-        if (!handshakeRegistry.isSenderAuthorized(parsed.handshakeId, identity.userId, identity.iss)) {
+        // One read of the registry row; every decision below is made on it.
+        const regEntryPre = await store.getHandshake(parsed.handshakeId)
+        if (!senderAuthorized(regEntryPre, identity.userId, identity.iss)) {
           console.log(`[P2P_SIGNAL] rejected handshake=${parsed.handshakeId} reason=sender_unauthorized`)
           sendError(res, 403, { error: 'RELAY_SENDER_UNAUTHORIZED' })
           return
         }
-        const regEntryPre = handshakeRegistry.getHandshake(parsed.handshakeId)
         const samePrincipal =
           regEntryPre != null && regEntryPre.initiator_user_id === regEntryPre.acceptor_user_id
         const senderDeviceId = parsed.senderDeviceId
-        const recipientRoute = handshakeRegistry.getRecipientForSender(
-          parsed.handshakeId,
-          identity.userId,
-          senderDeviceId,
-          identity.iss,
-        )
+        const recipientRoute = recipientForSender(regEntryPre, identity.userId, senderDeviceId, identity.iss)
         if (!recipientRoute) {
           console.log(`[P2P_SIGNAL] rejected handshake=${parsed.handshakeId} reason=no_route`)
           sendError(res, 403, { error: 'RELAY_RECIPIENT_RESOLUTION_FAILED' })
@@ -680,7 +687,7 @@ function createRequestHandler(
         const recipientUserId = recipientRoute.userId
         let recipientPending = 0
         try {
-          recipientPending = store.countPendingForRecipient(recipientUserId)
+          recipientPending = await store.countPendingForRecipient(recipientUserId)
         } catch {
           sendError(res, 503, { error: 'Storage unavailable' })
           return
@@ -695,7 +702,8 @@ function createRequestHandler(
          */
         const skipRateLimitSignal = skipCapsuleRateLimitForIce || samePrincipal
         if (!skipRateLimitSignal) {
-          const rateCheck = rateLimiter.checkRateLimit(identity.userId, identity, recipientPending)
+          // Check and count in one step (nothing after this refuses the signal).
+          const rateCheck = rateLimiter.tryReserve(identity.userId, identity, recipientPending)
           if (!rateCheck.ok) {
             sendError(res, 429, { error: 'Rate limit exceeded' })
             return
@@ -707,9 +715,6 @@ function createRequestHandler(
         console.log(
           `[P2P_SIGNAL] accepted handshake=${parsed.handshakeId} signal=${parsed.signalType} session=${parsed.sessionId} bytes=${byteLen}`,
         )
-        if (!skipRateLimitSignal) {
-          rateLimiter.recordCapsuleSent(identity.userId)
-        }
         const pushed = wsManager.pushP2pSignal(
           recipientUserId,
           recipientRoute.deviceId,
@@ -795,7 +800,9 @@ function createRequestHandler(
           return
         }
 
-        if (!handshakeRegistry.isSenderAuthorized(handshakeId, identity.userId, identity.iss)) {
+        // One read of the registry row; every routing decision below is made on it.
+        const regEntryPreRoute = await store.getHandshake(handshakeId)
+        if (!senderAuthorized(regEntryPreRoute, identity.userId, identity.iss)) {
           sendError(res, 403, { error: 'RELAY_SENDER_UNAUTHORIZED' })
           return
         }
@@ -811,7 +818,7 @@ function createRequestHandler(
         {
           const senderDeviceId =
             typeof route?.sender_device_id === 'string' ? route.sender_device_id.trim() : ''
-          const senderRole = handshakeRegistry.getDeviceRoleForSender(handshakeId, senderDeviceId)
+          const senderRole = senderDeviceId ? deviceRoleForSender(regEntryPreRoute, senderDeviceId) : null
           if (senderRole === 'sandbox') {
             const cls = classifySandboxOutboundCapsule(parsed)
             if (!cls.allowed) {
@@ -948,12 +955,7 @@ function createRequestHandler(
             // pair is missing from the registry — that distinction would
             // leak whether the peer device exists in the account, which is
             // pairing-code information the relay must not expose.
-            const initRoute = handshakeRegistry.getRecipientForSender(
-              handshakeId,
-              identity.userId,
-              initSenderId,
-              identity.iss,
-            )
+            const initRoute = recipientForSender(regEntryPreRoute, identity.userId, initSenderId, identity.iss)
             if (!initRoute) {
               sendError(res, 404, {
                 error: 'no_route_for_internal_initiate',
@@ -976,7 +978,6 @@ function createRequestHandler(
           typeof senderDeviceIdRaw === 'string' && senderDeviceIdRaw.trim().length > 0
             ? senderDeviceIdRaw.trim()
             : undefined
-        const regEntryPreRoute = handshakeRegistry.getHandshake(handshakeId)
         const samePrincipalRelay =
           regEntryPreRoute != null &&
           regEntryPreRoute.initiator_user_id === regEntryPreRoute.acceptor_user_id
@@ -994,12 +995,7 @@ function createRequestHandler(
           return
         }
 
-        const recipientRoute = handshakeRegistry.getRecipientForSender(
-          handshakeId,
-          identity.userId,
-          senderDeviceId,
-          identity.iss,
-        )
+        const recipientRoute = recipientForSender(regEntryPreRoute, identity.userId, senderDeviceId, identity.iss)
         if (!recipientRoute) {
           if (samePrincipalRelay && !isMessagePackage) {
             sendError(res, 403, {
@@ -1019,7 +1015,6 @@ function createRequestHandler(
         }
         const recipientUserId = recipientRoute.userId
 
-        const regEntry = regEntryPreRoute
         if (samePrincipalRelay && !isMessagePackage) {
           if (!senderDeviceId) {
             sendError(res, 400, {
@@ -1055,7 +1050,7 @@ function createRequestHandler(
 
         let recipientPending: number
         try {
-          recipientPending = store.countPendingForRecipient(recipientUserId)
+          recipientPending = await store.countPendingForRecipient(recipientUserId)
         } catch {
           sendError(res, 503, { error: 'Storage unavailable' })
           return
@@ -1067,8 +1062,10 @@ function createRequestHandler(
          * registry row fetched above — the caller cannot influence it. isSenderAuthorized
          * (checked earlier) has already confirmed identity.userId is one of the principals.
          */
+        // Check and count in one step; given back if the capsule is refused further down.
+        let reservation: { release(): void } | null = null
         if (!samePrincipalRelay) {
-          const rateCheck = rateLimiter.checkRateLimit(identity.userId, identity, recipientPending)
+          const rateCheck = rateLimiter.tryReserve(identity.userId, identity, recipientPending)
           if (!rateCheck.ok) {
             sendError(res, 429, {
               error: 'Rate limit exceeded',
@@ -1078,6 +1075,7 @@ function createRequestHandler(
             })
             return
           }
+          reservation = rateCheck
         }
 
         /**
@@ -1106,6 +1104,7 @@ function createRequestHandler(
               typeof irp === 'object' &&
               (irp as Record<string, unknown>).sandbox_clone === true)
           if (isSandboxClone && !hasSandboxEntitlement(identity.tier)) {
+            reservation?.release()
             sendError(res, 403, {
               error: 'sandbox_entitlement_required',
               upgrade_url: 'https://optirando.com/pricing',
@@ -1123,52 +1122,62 @@ function createRequestHandler(
         const result = validateInput(rawInput, 'coordination_service', transportMeta)
 
         if (!result.success) {
+          reservation?.release()
           sendError(res, 422)
           return
         }
 
         const id = randomUUID()
+        const senderLimits = TIER_LIMITS[identity.tier.toLowerCase()] ?? TIER_LIMITS.free
+        const lookupUsedGetClientByDevice =
+          recipientRoute.deviceId != null && String(recipientRoute.deviceId).trim().length > 0
+        // Store and live push as one delivery event for the recipient (see wsManager).
+        let outcome: { stored: false } | { stored: true; pushed: boolean }
         try {
-          store.storeCapsule(
-            id,
-            handshakeId,
-            identity.userId,
-            recipientUserId,
-            recipientRoute.deviceId ?? null,
-            body,
-            config.capsule_retention_days,
-          )
+          outcome = await wsManager.withRecipientLock(recipientUserId, async () => {
+            const stored = await store.storeCapsule({
+              id,
+              handshakeId,
+              senderUserId: identity.userId,
+              recipientUserId,
+              recipientDeviceId: recipientRoute.deviceId ?? null,
+              capsuleJson: body,
+              retentionDays: config.capsule_retention_days,
+              // The stored-capsule limit, bound to the insert (same-principal traffic is unmetered).
+              ...(samePrincipalRelay ? {} : { maxPendingForRecipient: senderLimits.maxStored }),
+            })
+            if (!stored.stored) return { stored: false as const }
+            const pushedLive = await wsManager.deliverCapsule(
+              recipientRoute.userId,
+              lookupUsedGetClientByDevice ? recipientRoute.deviceId : null,
+              id,
+              JSON.parse(body),
+            )
+            return { stored: true as const, pushed: pushedLive }
+          })
         } catch {
+          reservation?.release()
           sendError(res, 503, { error: 'Storage unavailable' })
           return
         }
-        if (!samePrincipalRelay) {
-          rateLimiter.recordCapsuleSent(identity.userId)
+        if (!outcome.stored) {
+          reservation?.release()
+          sendError(res, 429, {
+            error: 'Rate limit exceeded',
+            limit: `${senderLimits.maxStored} stored`,
+            tier: identity.tier,
+            upgrade_url: 'https://optirando.com/pricing',
+          })
+          return
         }
 
-        const lookupUsedGetClientByDevice =
-          recipientRoute.deviceId != null && String(recipientRoute.deviceId).trim().length > 0
-        const recipientClient = lookupUsedGetClientByDevice
-          ? wsManager.getClientByDevice(recipientRoute.userId, recipientRoute.deviceId!)
-          : wsManager.getClient(recipientRoute.userId)
         const connectedDeviceIds = wsManager.listConnectedDeviceIdsForUser(recipientUserId)
         const targetRecv = (recipientRoute.deviceId ?? '').trim()
         const sameUserHasOtherDeviceSessions =
           targetRecv.length > 0
             ? connectedDeviceIds.some((id) => id !== targetRecv)
             : connectedDeviceIds.length > 0
-        let pushed = false
-        if (recipientClient) {
-          try {
-            recipientClient.ws.send(
-              JSON.stringify({ type: 'capsule', id, capsule: JSON.parse(body) }),
-            )
-            store.markPushed(id)
-            pushed = true
-          } catch {
-            pushed = false
-          }
-        }
+        const pushed = outcome.pushed
         const capType = typeof parsed?.capsule_type === 'string' ? parsed.capsule_type : null
         if (pushed) {
           console.log(
@@ -1221,8 +1230,8 @@ export async function createServer(config: CoordinationConfig): Promise<{
   server: http.Server | https.Server
   relay: RelayInstance
 }> {
-  const store = createStore(config)
-  store.init()
+  const store = createSqliteRelayStore(config)
+  await store.init()
 
   const auth = createAuth(store, {
     oidc_issuer: config.oidc_issuer,
@@ -1230,8 +1239,7 @@ export async function createServer(config: CoordinationConfig): Promise<{
     oidc_audience: config.oidc_audience,
   })
 
-  const handshakeRegistry = createHandshakeRegistry(store)
-  const pairingCodeRegistry = createPairingCodeRegistry(store)
+  const { handshakeRegistry, pairingCodeRegistry } = store.sync
   const rateLimiter = createRateLimiter()
   const wsManager = createWsManager(store)
   const health = createHealth(store, auth, wsManager)
@@ -1322,88 +1330,105 @@ export async function createServer(config: CoordinationConfig): Promise<{
         if (msg?.type === 'ack' && Array.isArray(msg.ids)) {
           const ids = msg.ids.filter((x): x is string => typeof x === 'string' && !hasNul(x))
           const userId = wsManager.getUserIdForWs(ws)
-          if (userId) wsManager.handleAck(userId, ids)
+          if (userId) {
+            wsManager.handleAck(userId, ids).catch(() => {
+              // storage failed: the capsules stay unacknowledged and are delivered again
+            })
+          }
           return
         }
         if (msg?.type === 'beap_ingest_ack') {
-          const relayId = typeof msg.relay_id === 'string' ? msg.relay_id.trim() : ''
-          const handshakeId = typeof msg.handshake_id === 'string' ? msg.handshake_id.trim() : ''
-          const rowId = typeof msg.row_id === 'string' ? msg.row_id.trim() : ''
-          const ackIdentity = wsManager.getIdentityForWs(ws)
-          if (!relayId || !handshakeId || !rowId || !ackIdentity) return
-          if (hasNul(relayId, handshakeId, rowId)) return
-          const route = store.getCapsuleRelayRoute(relayId)
-          if (!route || route.recipientUserId !== ackIdentity.userId) return
-          // The ack must name the handshake of the capsule it answers (a recipient cannot attribute
-          // a typed error to another handshake's sender).
-          if (route.handshakeId !== handshakeId) {
-            console.log(
-              '[RELAY-QUEUE] beap_ingest_ack_rejected',
-              JSON.stringify({ relay_id: relayId, handshake_id: handshakeId, reason: 'handshake_mismatch' }),
-            )
-            return
-          }
-          /**
-           * Full-claim ack binding [VII.3.8/3.10]: when the registry row for this
-           * handshake still exists, the acking connection's (sub, iss) must match a
-           * registered principal side — a same-sub connection from a different
-           * issuer is dropped here (the cross-SSO beap_ingest_ack defect class).
-           * If the row TTL-expired while the capsule was pending, the sub-only
-           * route match above remains the authority (legacy-compatible), logged.
-           */
-          const registryRow = handshakeRegistry.getHandshake(handshakeId)
-          if (registryRow) {
-            if (
-              !handshakeRegistry.identityMatchesRegisteredPrincipal(handshakeId, {
-                sub: ackIdentity.userId,
-                iss: ackIdentity.iss,
-              })
-            ) {
-              console.log(
-                '[RELAY-QUEUE] beap_ingest_ack_rejected',
-                JSON.stringify({
-                  relay_id: relayId,
-                  handshake_id: handshakeId,
-                  reason: 'full_claim_identity_mismatch',
-                }),
-              )
-              return
-            }
-          } else {
-            console.log(
-              '[RELAY-QUEUE] beap_ingest_ack_registry_row_absent',
-              JSON.stringify({ relay_id: relayId, handshake_id: handshakeId }),
-            )
-          }
-          const pushed = wsManager.pushBeapIngestAck(
-            route.senderUserId,
-            route.senderDeviceId,
-            {
-              relay_id: relayId,
-              handshake_id: handshakeId,
-              row_id: rowId,
-              status: msg.status === 'error' ? 'error' : 'ok',
-              ...(typeof msg.reason_code === 'string' ? { reason_code: msg.reason_code } : {}),
-              ...(msg.retryable === true ? { retryable: true } : {}),
-            },
-            ws,
-          )
-          if (pushed) {
-            console.log(
-              '[RELAY-QUEUE] beap_ingest_ack_forwarded',
-              JSON.stringify({
-                relay_id: relayId,
-                handshake_id: handshakeId,
-                sender_user_id: route.senderUserId,
-                sender_device_id: route.senderDeviceId,
-              }),
-            )
-          }
+          void forwardIngestAck(msg).catch(() => {
+            // storage failed: the ack is dropped (the sender's own retry rules apply)
+          })
         }
       } catch {
         // ignore malformed
       }
     })
+
+    async function forwardIngestAck(msg: {
+      relay_id?: unknown
+      handshake_id?: unknown
+      row_id?: unknown
+      status?: unknown
+      reason_code?: unknown
+      retryable?: unknown
+    }): Promise<void> {
+      const relayId = typeof msg.relay_id === 'string' ? msg.relay_id.trim() : ''
+      const handshakeId = typeof msg.handshake_id === 'string' ? msg.handshake_id.trim() : ''
+      const rowId = typeof msg.row_id === 'string' ? msg.row_id.trim() : ''
+      const ackIdentity = wsManager.getIdentityForWs(ws)
+      if (!relayId || !handshakeId || !rowId || !ackIdentity) return
+      if (hasNul(relayId, handshakeId, rowId)) return
+      const route = await store.getCapsuleRelayRoute(relayId)
+      if (!route || route.recipientUserId !== ackIdentity.userId) return
+      // The ack must name the handshake of the capsule it answers (a recipient cannot attribute
+      // a typed error to another handshake's sender).
+      if (route.handshakeId !== handshakeId) {
+        console.log(
+          '[RELAY-QUEUE] beap_ingest_ack_rejected',
+          JSON.stringify({ relay_id: relayId, handshake_id: handshakeId, reason: 'handshake_mismatch' }),
+        )
+        return
+      }
+      /**
+       * Full-claim ack binding [VII.3.8/3.10]: when the registry row for this
+       * handshake still exists, the acking connection's (sub, iss) must match a
+       * registered principal side — a same-sub connection from a different
+       * issuer is dropped here (the cross-SSO beap_ingest_ack defect class).
+       * If the row TTL-expired while the capsule was pending, the sub-only
+       * route match above remains the authority (legacy-compatible), logged.
+       */
+      const registryRow = await store.getHandshake(handshakeId)
+      if (registryRow) {
+        if (
+          !identityMatchesPrincipal(registryRow, {
+            sub: ackIdentity.userId,
+            iss: ackIdentity.iss,
+          })
+        ) {
+          console.log(
+            '[RELAY-QUEUE] beap_ingest_ack_rejected',
+            JSON.stringify({
+              relay_id: relayId,
+              handshake_id: handshakeId,
+              reason: 'full_claim_identity_mismatch',
+            }),
+          )
+          return
+        }
+      } else {
+        console.log(
+          '[RELAY-QUEUE] beap_ingest_ack_registry_row_absent',
+          JSON.stringify({ relay_id: relayId, handshake_id: handshakeId }),
+        )
+      }
+      const pushed = wsManager.pushBeapIngestAck(
+        route.senderUserId,
+        route.senderDeviceId,
+        {
+          relay_id: relayId,
+          handshake_id: handshakeId,
+          row_id: rowId,
+          status: msg.status === 'error' ? 'error' : 'ok',
+          ...(typeof msg.reason_code === 'string' ? { reason_code: msg.reason_code } : {}),
+          ...(msg.retryable === true ? { retryable: true } : {}),
+        },
+        ws,
+      )
+      if (pushed) {
+        console.log(
+          '[RELAY-QUEUE] beap_ingest_ack_forwarded',
+          JSON.stringify({
+            relay_id: relayId,
+            handshake_id: handshakeId,
+            sender_user_id: route.senderUserId,
+            sender_device_id: route.senderDeviceId,
+          }),
+        )
+      }
+    }
   })
 
   wsManager.startHeartbeat(config.ws_heartbeat_interval)

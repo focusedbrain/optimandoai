@@ -4,7 +4,7 @@
  * Otherwise returns 503. Does not depend on client traffic.
  */
 
-import type { StoreAdapter } from './store.js'
+import type { RelayStore } from './relayStore.js'
 import type { AuthAdapter } from './auth.js'
 import type { WsManagerAdapter } from './wsManager.js'
 import { P2P_SIGNAL_SCHEMA_VERSION } from './p2pSignal.js'
@@ -50,14 +50,16 @@ export interface HealthAdapter {
 }
 
 export function createHealth(
-  store: StoreAdapter,
+  store: Pick<RelayStore, 'checkHealth' | 'storageEncrypted' | 'countPending'>,
   auth: AuthAdapter,
   wsManager: WsManagerAdapter,
 ): HealthAdapter {
   return {
     async check(): Promise<HealthResult> {
       const [storageOk, jwksOk] = await Promise.all([
-        store.checkHealth(),
+        Promise.resolve()
+          .then(() => store.checkHealth())
+          .catch(() => false),
         auth.checkJwksHealth(),
       ])
 
@@ -71,14 +73,19 @@ export function createHealth(
 
       // Derived from the opened database file, not from configuration; a relay whose storage is
       // not encrypted is not healthy (fail closed).
-      const storageEncrypted = store.storageEncrypted()
+      let storageEncrypted = false
+      try {
+        storageEncrypted = await store.storageEncrypted()
+      } catch {
+        storageEncrypted = false
+      }
       const healthy = storageOk && storageEncrypted && jwksOk && eventLoopOk
       const statusCode = healthy ? 200 : 503
       const status = healthy ? 'ok' : 'degraded'
 
       let pendingCapsules = 0
       try {
-        pendingCapsules = store.countPending()
+        pendingCapsules = await store.countPending()
       } catch {
         // storage failed
       }
