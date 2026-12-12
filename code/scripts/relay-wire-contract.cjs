@@ -7,7 +7,7 @@
  *
  * packages/ingestion-core/src/relayWireContract.lock.json records the wire contract version, a hash
  * of every file that defines the contract, and a hash of the contract tests. `check` (run by
- * relayWireContract.lock.test.ts in the pre-commit set) fails when:
+ * packages/ingestion-core/__tests__/relayWireContract.lock.test.ts in the pre-commit set) fails when:
  *   - a contract file changed and the version did not (decide: raise the version, or record that the
  *     wire contract did not change with `accept --reason`), or
  *   - the version changed and the contract tests did not.

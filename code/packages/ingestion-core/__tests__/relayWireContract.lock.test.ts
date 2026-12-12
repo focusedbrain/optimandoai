@@ -7,7 +7,7 @@ import { describe, test, expect } from 'vitest'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { RELAY_WIRE_CONTRACT_VERSION, relayWireContractMismatchMessage, relayWireContractSupported } from './relayWireContract'
+import { RELAY_WIRE_CONTRACT_VERSION, relayWireContractMismatchMessage, relayWireContractSupported } from '../src/relayWireContract'
 
 const require = createRequire(import.meta.url)
 const here = path.dirname(fileURLToPath(import.meta.url))

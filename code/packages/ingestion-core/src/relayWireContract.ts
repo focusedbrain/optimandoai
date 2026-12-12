@@ -5,7 +5,7 @@
  * first frame of every /beap/ws session (`relay_hello`). The version changes only when a route, a
  * field, an error code or a limit that a client sees changes. The contract is pinned by the suite in
  * packages/coordination-service/__tests__/contract; relayWireContract.lock.json records which files
- * define it, and relayWireContract.lock.test.ts fails when one of them changes without a decision
+ * define it, and packages/ingestion-core/__tests__/relayWireContract.lock.test.ts fails when one of them changes without a decision
  * (see scripts/relay-wire-contract.cjs).
  *
  * Clients (the desktop app, and the extension through it) accept the versions in
