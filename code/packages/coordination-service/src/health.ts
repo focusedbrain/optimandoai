@@ -11,6 +11,14 @@ import { P2P_SIGNAL_SCHEMA_VERSION } from './p2pSignal.js'
 
 const startTime = Date.now()
 
+/** Deployed build: commit and build time, stamped into the image by scripts/ops/deploy-podman.sh. */
+export type RelayBuildStamp = { commit: string; built_at: string }
+
+export function relayBuildStamp(env: NodeJS.ProcessEnv = process.env): RelayBuildStamp {
+  const v = (s: string | undefined) => (typeof s === 'string' && s.trim() ? s.trim() : 'unknown')
+  return { commit: v(env.WRDESK_BUILD_COMMIT), built_at: v(env.WRDESK_BUILD_TIME) }
+}
+
 /** Additive capability advertisement for Host AI WebRTC signaling (POST /beap/p2p-signal + WS). */
 export type HostAiP2pSignalingCapability = {
   supported: true
@@ -30,6 +38,7 @@ export interface HealthResult {
     storage_ok?: boolean
     jwks_ok?: boolean
     event_loop_ok?: boolean
+    build: RelayBuildStamp
     host_ai_p2p_signaling?: HostAiP2pSignalingCapability
   }
 }
@@ -80,6 +89,8 @@ export function createHealth(
           storage_ok: storageOk,
           jwks_ok: jwksOk,
           event_loop_ok: eventLoopOk,
+          build: relayBuildStamp(),
+          build: relayBuildStamp(),
           host_ai_p2p_signaling: {
             supported: true,
             schema_version: P2P_SIGNAL_SCHEMA_VERSION,

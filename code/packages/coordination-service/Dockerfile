@@ -40,6 +40,12 @@ COPY --from=builder /build/node_modules/ node_modules/
 RUN mkdir -p /data && chown -R beap:beap /data
 VOLUME ["/data"]
 
+# Build stamp reported by /health (set by scripts/ops/deploy-podman.sh).
+ARG WRDESK_BUILD_COMMIT=unknown
+ARG WRDESK_BUILD_TIME=unknown
+ENV WRDESK_BUILD_COMMIT=${WRDESK_BUILD_COMMIT}
+ENV WRDESK_BUILD_TIME=${WRDESK_BUILD_TIME}
+
 ENV COORD_PORT=51249
 ENV COORD_HOST=0.0.0.0
 ENV COORD_DB_PATH=/data/coordination.db

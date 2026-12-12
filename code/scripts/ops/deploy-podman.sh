@@ -5,12 +5,13 @@
 # code/scripts/ops/deploy-podman.sh.
 #
 # Conservative deploy:
-# - pulls origin/<BRANCH> (default: integration/consolidated-current)
+# - pulls origin/<BRANCH> (default: main)
 # - verifies pnpm build approvals in pnpm-workspace.yaml
 # - builds image with Podman
 # - stops old container only after successful image build
 # - backs up the relay database while the container is stopped
 # - starts new container
+# - stamps the image with the commit and build time; /health must report that commit
 # - requires final HTTP 200 health result
 # - prints green Success 200 banner on success
 # - prints red Failed to Deploy banner on failure
@@ -27,7 +28,7 @@ set -Eeuo pipefail
 
 # --- Configuration ---
 CODE_DIR="${CODE_DIR:-/opt/beap/code}"
-BRANCH="${BRANCH:-integration/consolidated-current}"
+BRANCH="${BRANCH:-main}"
 
 CONTAINER="beap-coordination"
 IMAGE_NAME="beap-coordination"
@@ -278,6 +279,7 @@ git reset --hard "origin/${BRANCH}"
 
 COMMIT="$(git rev-parse --short HEAD)"
 FULL_COMMIT="$(git rev-parse HEAD)"
+BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NEW_IMAGE="${IMAGE_NAME}:${COMMIT}"
 
 log "Repo commit: $FULL_COMMIT"
@@ -334,6 +336,8 @@ log "Build log: $BUILD_LOG"
 if ! podman build \
   --no-cache \
   --build-arg "PNPM_VERSION=${PNPM_VERSION}" \
+  --build-arg "WRDESK_BUILD_COMMIT=${FULL_COMMIT}" \
+  --build-arg "WRDESK_BUILD_TIME=${BUILD_TIME}" \
   -t "$NEW_IMAGE" \
   -f "$DOCKERFILE_PATH" \
   . 2>&1 | tee "$BUILD_LOG"; then
@@ -390,6 +394,16 @@ if ! health_check; then
   rollback_previous || fail "Deploy failed and rollback failed."
   fail "Deploy failed. Rollback was attempted."
 fi
+
+# --- The running relay must report the commit that was just built ---
+DEPLOYED_HEALTH_BODY="$(curl -sS --max-time 10 "$HEALTH_URL" 2>/dev/null || true)"
+if ! grep -q "\"commit\":\"${FULL_COMMIT}\"" <<<"$DEPLOYED_HEALTH_BODY"; then
+  err "Health does not report the deployed commit ${FULL_COMMIT}."
+  err "Health body: ${DEPLOYED_HEALTH_BODY}"
+  rollback_previous || fail "Deploy failed and rollback failed."
+  fail "Deploy failed. Rollback was attempted."
+fi
+log "Health reports deployed commit: ${FULL_COMMIT} (built ${BUILD_TIME})"
 
 # --- Promote image after successful health ---
 log "Promoting $NEW_IMAGE to $IMAGE_LATEST"
