@@ -15,9 +15,9 @@ import { createRequire } from 'module'
 import { describe, it, expect, beforeEach } from 'vitest'
 
 const require = createRequire(import.meta.url)
-let Database: typeof import('better-sqlite3').default | null = null
+let Database: typeof import('better-sqlite3-multiple-ciphers').default | null = null
 try {
-  const D = require('better-sqlite3') as typeof import('better-sqlite3').default
+  const D = require('better-sqlite3-multiple-ciphers') as typeof import('better-sqlite3-multiple-ciphers').default
   const d = new D(':memory:')
   d.close()
   Database = D

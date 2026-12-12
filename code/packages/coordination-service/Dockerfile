@@ -5,24 +5,37 @@
 FROM node:22-bookworm-slim AS builder
 WORKDIR /build
 
-# Install build tools for better-sqlite3 native compilation
+# Build tools for the native SQLite driver (better-sqlite3-multiple-ciphers, compiled from its
+# bundled SQLite3 Multiple Ciphers sources for this image's Node ABI)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy workspace manifests first (no node_modules, no dist — .dockerignore excludes them)
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-# The root postinstall runs this desktop-only script. The relay does not use the cipher driver;
-# with apps/ excluded the script finds nothing to install, warns and exits 0.
-COPY scripts/install-sqlite-ciphers.cjs scripts/install-sqlite-ciphers.cjs
 COPY packages/ingestion-core/ packages/ingestion-core/
 COPY packages/coordination-service/ packages/coordination-service/
 
-# Install and build inside container — native modules compile for container Node ABI
+# Install without lifecycle scripts (the root postinstall only prepares desktop/Electron binaries),
+# then compile the relay's one native module, the cipher driver, for the container Node ABI.
 RUN corepack enable pnpm \
-  && pnpm install --no-frozen-lockfile \
+  && pnpm install --no-frozen-lockfile --ignore-scripts \
+  && DRIVER_DIR="$(cd packages/coordination-service && node -p "require('path').dirname(require.resolve('better-sqlite3-multiple-ciphers/package.json'))")" \
+  && (cd "$DRIVER_DIR" && npm run build-release -- --nodedir=/usr/local) \
   && pnpm --filter @repo/ingestion-core build \
   && pnpm --filter @repo/coordination-service build
+
+# The image must encrypt at rest: open a database with a key through the relay's own module and
+# check the file on disk is not plain SQLite. A driver that cannot encrypt fails the build.
+RUN node --input-type=module -e "\
+  const c = await import('/build/packages/coordination-service/dist/storageCrypto.js'); \
+  const { randomBytes } = await import('node:crypto'); \
+  const p = '/tmp/enc-check.db'; \
+  const db = c.openEncryptedRelayDb(p, randomBytes(32)); \
+  db.exec('CREATE TABLE t(x)'); db.prepare('INSERT INTO t VALUES (1)').run(); db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); \
+  if (!c.isEncryptedDatabaseFile(p)) { console.error('cipher driver does not encrypt'); process.exit(1) } \
+  console.log('[build] ' + c.RELAY_SQLITE_DRIVER + ' encrypts at rest')" \
+  && rm -f /tmp/enc-check.db*
 
 FROM node:22-bookworm-slim
 
@@ -49,6 +62,9 @@ ENV WRDESK_BUILD_TIME=${WRDESK_BUILD_TIME}
 ENV COORD_PORT=51249
 ENV COORD_HOST=0.0.0.0
 ENV COORD_DB_PATH=/data/coordination.db
+# The database key: a podman secret mounted read-only for the relay user (deploy-podman.sh).
+# Not in the image. Without it the relay refuses to start.
+ENV COORD_DB_KEY_FILE=/run/secrets/coord_db_key
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD node -e "const p=process.env.COORD_PORT||51249;fetch('http://127.0.0.1:'+p+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

@@ -12,9 +12,14 @@
 # - re-runs itself from the updated repository copy when that copy differs from the running one
 #   (bash keeps executing the file it opened; without this the first deploy after a change to
 #   this script would still run the old version)
-# - backs up the relay database while the container is stopped
-# - starts new container
+# - creates the relay database key once (podman secret, root-only, never printed)
+# - encrypts an existing plaintext relay database once (one-time migration: backup first, row
+#   counts per table verified, atomic swap, automatic restore if verification fails)
+# - backs up the relay database while the container is stopped (encrypted copies only)
+# - starts new container with the key secret mounted read-only for the relay user
 # - stamps the image with the commit and build time; /health must report that commit
+# - /health must report "storage_encrypted":true (read from the opened database)
+# - after a verified deploy, removes plaintext coordination.db.bak-* files and lists them
 # - requires final HTTP 200 health result
 # - prints green Success 200 banner on success
 # - prints red Failed to Deploy banner on failure
@@ -26,6 +31,8 @@
 #
 # Overrides (environment variables): BRANCH, CODE_DIR, COORD_OIDC_ISSUER,
 # COORD_OIDC_JWKS_URL, COORD_OIDC_AUDIENCE.
+#
+# Run as root (rootful podman): the relay database key is a root-only podman secret.
 
 set -Eeuo pipefail
 
@@ -48,6 +55,14 @@ HEALTH_URL="http://localhost:${PORT}/health"
 DOCKERFILE_PATH="packages/coordination-service/Dockerfile"
 
 DATA_VOLUME="beap-coordination-data"
+
+# Relay database key: 32 random bytes (64 hex) in a podman secret, created once on this server.
+# Mounted into the container at /run/secrets/${DB_KEY_TARGET}, mode 0400, owned by the relay user.
+DB_KEY_SECRET="beap-coordination-db-key"
+DB_KEY_TARGET="coord_db_key"
+DB_STORAGE_CLI="packages/coordination-service/dist/dbStorageCli.js"
+MIGRATED_THIS_DEPLOY=0
+MIGRATION_BACKUP=""
 
 # The app signs in at auth.optirando.com (src/auth/oidcConfig.ts); Keycloak puts that
 # host into the token's `iss`, and the relay verifies `iss` exactly. auth.wrdesk.com
@@ -181,17 +196,45 @@ show_build_failure_help() {
 }
 
 # --- Run container ---
+# The relay user of an image (USER beap) owns the mounted key file; nobody else can read it.
+key_secret_mount() {
+  local image="$1"
+  local uid gid
+  uid="$(podman run --rm --entrypoint id "$image" -u)" || return 1
+  gid="$(podman run --rm --entrypoint id "$image" -g)" || return 1
+  echo "${DB_KEY_SECRET},type=mount,target=${DB_KEY_TARGET},uid=${uid},gid=${gid},mode=0400"
+}
+
+# Storage commands of the relay (dbStorageCli.js) in a one-off container: same volume, same key.
+db_storage() {
+  local image="$1"
+  shift
+  local mount
+  mount="$(key_secret_mount "$image")" || return 1
+  podman run --rm \
+    -v "${DATA_VOLUME}:/data" \
+    --secret "$mount" \
+    -e COORD_DB_PATH=/data/coordination.db \
+    -e COORD_DB_KEY_FILE="/run/secrets/${DB_KEY_TARGET}" \
+    --entrypoint node \
+    "$image" "$DB_STORAGE_CLI" "$@"
+}
+
 run_container() {
   local image="$1"
+  local mount
+  mount="$(key_secret_mount "$image")" || return 1
 
   podman run -d \
     --name "$CONTAINER" \
     --restart=always \
     -p "${PORT}:${PORT}" \
     -v "${DATA_VOLUME}:/data" \
+    --secret "$mount" \
     -e COORD_HOST=0.0.0.0 \
     -e COORD_PORT="$PORT" \
     -e COORD_DB_PATH=/data/coordination.db \
+    -e COORD_DB_KEY_FILE="/run/secrets/${DB_KEY_TARGET}" \
     -e COORD_OIDC_ISSUER="$OIDC_ISSUER" \
     -e COORD_OIDC_JWKS_URL="$OIDC_JWKS_URL" \
     -e COORD_OIDC_AUDIENCE="$OIDC_AUDIENCE" \
@@ -199,12 +242,16 @@ run_container() {
 }
 
 # --- Database backup (container stopped, so the copy is consistent) ---
+# Only an encrypted database (or none) is copied: every backup is an encrypted copy.
 backup_database() {
   local image="$1"
   local stamp
   stamp="$(date +%Y%m%d-%H%M%S)"
 
-  log "Backing up relay database in volume ${DATA_VOLUME} (suffix .bak-${stamp})..."
+  db_storage "$image" assert-encrypted \
+    || fail "Relay database is not encrypted with the server key; no backup written. Old container is stopped; start it again with: podman start ${CONTAINER}"
+
+  log "Backing up relay database in volume ${DATA_VOLUME} (encrypted copy, suffix .bak-${stamp})..."
   podman run --rm \
     -v "${DATA_VOLUME}:/data" \
     --entrypoint sh \
@@ -220,6 +267,16 @@ backup_database() {
 
 # --- Rollback ---
 rollback_previous() {
+  if [[ "$MIGRATED_THIS_DEPLOY" -eq 1 ]]; then
+    # The previous image cannot open the encrypted database, and restoring the plaintext copy
+    # would be a fallback to plaintext. Stay down; nothing is lost.
+    err "This deploy encrypted the relay database; no automatic rollback (no fallback to plaintext)."
+    err "The encrypted database is in place. The plaintext backup was NOT removed: ${MIGRATION_BACKUP}"
+    err "Fix forward and deploy again, or restore by hand (container stopped):"
+    err "  podman run --rm -v ${DATA_VOLUME}:/data --entrypoint sh ${IMAGE_NAME}:<old> -c 'rm -f /data/coordination.db-wal /data/coordination.db-shm && cp ${MIGRATION_BACKUP} /data/coordination.db.restore && mv -f /data/coordination.db.restore /data/coordination.db'"
+    return 1
+  fi
+
   warn "Attempting rollback to previous image: $IMAGE_PREVIOUS"
 
   podman stop "$CONTAINER" 2>/dev/null || true
@@ -270,6 +327,12 @@ require_cmd podman
 require_cmd curl
 require_cmd sha256sum
 
+# The database key secret must be readable only by root: rootful podman keeps secrets in
+# /var/lib/containers/storage/secrets (root, 0600). A rootless store belongs to a normal user.
+if [[ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" != "false" ]]; then
+  fail "podman is not running rootful. The relay database key must be a root-only secret: run this deploy as root."
+fi
+
 [[ -d "$CODE_DIR" ]] || fail "Code dir does not exist: $CODE_DIR"
 cd "$CODE_DIR"
 
@@ -313,6 +376,16 @@ git log --oneline -5
 [[ -f "package.json" ]] || fail "Workspace root package.json not found"
 [[ -f "pnpm-lock.yaml" ]] || fail "pnpm-lock.yaml not found"
 [[ -f "pnpm-workspace.yaml" ]] || fail "pnpm-workspace.yaml not found"
+
+# --- Relay database key (created once, never printed) ---
+if podman secret inspect "$DB_KEY_SECRET" >/dev/null 2>&1; then
+  log "Database key secret present: ${DB_KEY_SECRET} (value not shown)"
+else
+  log "Creating database key secret ${DB_KEY_SECRET}: 32 random bytes from /dev/urandom (value not shown)..."
+  ( umask 077; head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' | podman secret create "$DB_KEY_SECRET" - >/dev/null ) \
+    || fail "Could not create the database key secret ${DB_KEY_SECRET}."
+  log "Database key secret created. Keep an offline copy: without it the relay database cannot be read."
+fi
 
 # --- Validate pnpm-workspace.yaml allowBuilds ---
 log "Checking pnpm-workspace.yaml allowBuilds..."
@@ -375,6 +448,13 @@ fi
 
 log "Build succeeded: $NEW_IMAGE"
 
+# --- Preflight with the new image, before anything is stopped: the relay user can read the key ---
+KEY_MOUNT="$(key_secret_mount "$NEW_IMAGE")" || fail "Cannot determine the relay user of ${NEW_IMAGE}."
+podman run --rm --secret "$KEY_MOUNT" --entrypoint sh "$NEW_IMAGE" -c \
+  "test -r /run/secrets/${DB_KEY_TARGET} && test \"\$(tr -d '[:space:]' < /run/secrets/${DB_KEY_TARGET} | wc -c)\" -eq 64" \
+  || fail "The relay user cannot read a 64-hex database key from secret ${DB_KEY_SECRET} (podman secret mount uid/gid/mode support?). Old container was not stopped."
+log "Database key secret readable by the relay user only (mode 0400); value not shown."
+
 # --- Prepare rollback image ---
 if podman image exists "$IMAGE_LATEST"; then
   log "Tagging current latest image as rollback image: $IMAGE_PREVIOUS"
@@ -386,6 +466,29 @@ fi
 # --- Replace running container ---
 log "Stopping old container..."
 podman stop "$CONTAINER" 2>/dev/null || true
+
+# --- One-time encryption of a plaintext relay database (no-op when encrypted or fresh) ---
+log "Relay database encryption check / one-time migration..."
+if ! MIGRATION_OUT="$(db_storage "$NEW_IMAGE" migrate 2>&1)"; then
+  echo "$MIGRATION_OUT" >&2
+  podman start "$CONTAINER" >/dev/null 2>&1 || true
+  fail "Relay database migration failed (the tool restored the original if it had swapped). Old container restarted if it could be."
+fi
+echo "$MIGRATION_OUT"
+MIGRATION_RESULT="$(sed -n 's/^\[DB_STORAGE\] MIGRATION_RESULT=//p' <<<"$MIGRATION_OUT")"
+case "$MIGRATION_RESULT" in
+  migrated)
+    MIGRATED_THIS_DEPLOY=1
+    MIGRATION_BACKUP="$(sed -n 's/^\[DB_STORAGE\] MIGRATION_BACKUP=//p' <<<"$MIGRATION_OUT")"
+    log "Relay database encrypted. Plaintext backup kept until the new relay is verified: ${MIGRATION_BACKUP}"
+    ;;
+  already_encrypted) log "Relay database is already encrypted." ;;
+  fresh) log "No relay database yet (fresh relay); it is created encrypted." ;;
+  *)
+    podman start "$CONTAINER" >/dev/null 2>&1 || true
+    fail "Unexpected migration result: '${MIGRATION_RESULT}'"
+    ;;
+esac
 
 backup_database "$NEW_IMAGE"
 
@@ -426,6 +529,25 @@ if ! grep -q "\"commit\":\"${FULL_COMMIT}\"" <<<"$DEPLOYED_HEALTH_BODY"; then
   fail "Deploy failed. Rollback was attempted."
 fi
 log "Health reports deployed commit: ${FULL_COMMIT} (built ${BUILD_TIME})"
+
+# --- The running relay must report encrypted storage (read from its opened database) ---
+if ! grep -q '"storage_encrypted":true' <<<"$DEPLOYED_HEALTH_BODY"; then
+  err "Health does not report storage_encrypted:true."
+  err "Health body: ${DEPLOYED_HEALTH_BODY}"
+  rollback_previous || fail "Deploy failed and rollback failed."
+  fail "Deploy failed. Rollback was attempted."
+fi
+log "Health reports storage_encrypted: true"
+
+# --- Verified: remove plaintext backups (coordination.db.bak-* that are plain SQLite) ---
+log "Removing plaintext relay database backups from volume ${DATA_VOLUME}..."
+if ! REMOVE_OUT="$(db_storage "$NEW_IMAGE" remove-plaintext-backups 2>&1)"; then
+  echo "$REMOVE_OUT" >&2
+  fail "Could not remove plaintext backups (relay is running and verified; nothing was rolled back)."
+fi
+echo "$REMOVE_OUT"
+log "Backups left in the volume (all encrypted):"
+podman run --rm -v "${DATA_VOLUME}:/data" --entrypoint sh "$NEW_IMAGE" -c "ls -l /data | grep 'bak-' || echo '(none)'"
 
 # --- Promote image after successful health ---
 log "Promoting $NEW_IMAGE to $IMAGE_LATEST"

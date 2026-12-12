@@ -336,9 +336,9 @@ importers:
       '@repo/ingestion-core':
         specifier: workspace:*
         version: link:../ingestion-core
-      better-sqlite3:
-        specifier: ^11.0.0
-        version: 11.10.0
+      better-sqlite3-multiple-ciphers:
+        specifier: 12.11.1
+        version: 12.11.1
       jose:
         specifier: ^5.2.0
         version: 5.10.0
@@ -346,9 +346,6 @@ importers:
         specifier: ^8.18.0
         version: 8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     devDependencies:
-      '@types/better-sqlite3':
-        specifier: ^7.6.13
-        version: 7.6.13
       '@types/node':
         specifier: ^20.0.0
         version: 20.19.11

@@ -10,6 +10,7 @@
  *   - input validation (non-6-digit, missing fields, mismatched user_id/sub)
  */
 
+import { randomBytes } from 'node:crypto'
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -30,6 +31,7 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     oidc_jwks_url: 'https://auth.wrdesk.com/realms/wrdesk/protocol/openid-connect/certs',
     oidc_audience: null,
     db_path: join(tmpdir(), `coord-pair-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`),
+    db_key: randomBytes(32),
     capsule_retention_days: 7,
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,

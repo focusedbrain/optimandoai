@@ -3,6 +3,7 @@
  * Shared helpers for two-box session bootstrap (test-infra only).
  */
 const { spawn, spawnSync } = require('node:child_process')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
 const os = require('node:os')
@@ -15,6 +16,15 @@ const RELAY_PORT = 51249
 const PID_FILE = '/tmp/coord-xmachine.pid'
 const RELAY_DB = '/tmp/coord-xmachine.db'
 const RELAY_LOG = path.join(os.homedir(), 'relay-xmachine.log')
+/** Key of the encrypted LAN relay database: 64 hex, created once, readable by this user only. */
+const RELAY_KEY_FILE = path.join(os.homedir(), '.wrdesk-relay-xmachine.key')
+
+function ensureRelayKeyFile() {
+  if (!fs.existsSync(RELAY_KEY_FILE)) {
+    fs.writeFileSync(RELAY_KEY_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' })
+  }
+  return RELAY_KEY_FILE
+}
 
 /**
  * Windows: `spawnSync('pnpm')` without `shell: true` fails with ENOENT (pnpm is a .cmd shim).
@@ -170,18 +180,30 @@ function startRelay() {
   if (!fs.existsSync(distEntry)) throw new Error(`Missing ${distEntry} after build`)
 
   const electronBin = require('electron')
+  const keyFile = ensureRelayKeyFile()
+  const relayEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    COORD_PORT: String(RELAY_PORT),
+    COORD_HOST: '0.0.0.0',
+    COORD_DB_PATH: RELAY_DB,
+    COORD_DB_KEY_FILE: keyFile,
+  }
+  // The relay opens only an encrypted database: encrypt a plaintext one left by an older build.
+  const migrate = spawnSync(electronBin, [path.join(COORD_PKG, 'dist', 'dbStorageCli.js'), 'migrate'], {
+    cwd: COORD_PKG,
+    env: relayEnv,
+    encoding: 'utf8',
+  })
+  if (migrate.status !== 0) {
+    throw new Error(`relay database migration failed:\n${migrate.stdout ?? ''}${migrate.stderr ?? ''}`)
+  }
   const logFd = fs.openSync(RELAY_LOG, 'a')
   const child = spawn(electronBin, [distEntry], {
     cwd: COORD_PKG,
     detached: true,
     stdio: ['ignore', logFd, logFd],
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      COORD_PORT: String(RELAY_PORT),
-      COORD_HOST: '0.0.0.0',
-      COORD_DB_PATH: RELAY_DB,
-    },
+    env: relayEnv,
   })
   fs.closeSync(logFd)
   child.unref()
@@ -236,6 +258,7 @@ module.exports = {
   RELAY_PORT,
   RELAY_LOG,
   RELAY_DB,
+  RELAY_KEY_FILE,
   PID_FILE,
   spawnPnpmSync,
   formatSpawnFailure,

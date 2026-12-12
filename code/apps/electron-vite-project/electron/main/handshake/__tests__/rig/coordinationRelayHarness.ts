@@ -11,6 +11,7 @@
  * must never touch relay.wrdesk.com.
  */
 
+import { randomBytes } from 'node:crypto'
 import http from 'http'
 import https from 'https'
 import { join } from 'path'
@@ -46,7 +47,7 @@ export interface RelayHarness {
   ) => Promise<{ status: number; body: string }>
 }
 
-function makeConfig(dbPath: string, port: number): CoordinationConfig {
+function makeConfig(dbPath: string, dbKey: Uint8Array, port: number): CoordinationConfig {
   return {
     port,
     host: '127.0.0.1',
@@ -56,6 +57,7 @@ function makeConfig(dbPath: string, port: number): CoordinationConfig {
     oidc_jwks_url: 'https://auth.wrdesk.com/realms/wrdesk/protocol/openid-connect/certs',
     oidc_audience: null,
     db_path: dbPath,
+    db_key: dbKey,
     capsule_retention_days: 7,
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
@@ -78,12 +80,14 @@ async function listen(server: http.Server | https.Server, port: number): Promise
 
 export async function startRelayHarness(): Promise<RelayHarness> {
   const dbPath = join(tmpdir(), `coord-rig-${Date.now()}-${Math.random().toString(36).slice(2)}.db`)
+  // One key per relay database, kept across stop/restart (the server's key secret).
+  const dbKey = randomBytes(32)
   let current: CreateServerResult | undefined
   let server: http.Server | https.Server | undefined
   let boundPort = 0
 
   const bootOnPort = async (desiredPort: number): Promise<void> => {
-    const result = await createServer(makeConfig(dbPath, desiredPort))
+    const result = await createServer(makeConfig(dbPath, dbKey, desiredPort))
     current = result
     server = result.server
     // Try the desired (stable) port first; if taken right after an outage, fall

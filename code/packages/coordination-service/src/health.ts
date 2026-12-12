@@ -36,6 +36,8 @@ export interface HealthResult {
     pending_capsules: number
     uptime: number
     storage_ok?: boolean
+    /** The open relay database is encrypted on disk (checked on the file at every call). */
+    storage_encrypted: boolean
     jwks_ok?: boolean
     event_loop_ok?: boolean
     build: RelayBuildStamp
@@ -67,7 +69,10 @@ export function createHealth(
         })
       })
 
-      const healthy = storageOk && jwksOk && eventLoopOk
+      // Derived from the opened database file, not from configuration; a relay whose storage is
+      // not encrypted is not healthy (fail closed).
+      const storageEncrypted = store.storageEncrypted()
+      const healthy = storageOk && storageEncrypted && jwksOk && eventLoopOk
       const statusCode = healthy ? 200 : 503
       const status = healthy ? 'ok' : 'degraded'
 
@@ -87,6 +92,7 @@ export function createHealth(
           pending_capsules: pendingCapsules,
           uptime: Math.round((Date.now() - startTime) / 1000),
           storage_ok: storageOk,
+          storage_encrypted: storageEncrypted,
           jwks_ok: jwksOk,
           event_loop_ok: eventLoopOk,
           build: relayBuildStamp(),

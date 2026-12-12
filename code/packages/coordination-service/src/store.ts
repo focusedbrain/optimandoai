@@ -3,8 +3,8 @@
  * Fail-close: throws when storage is unavailable.
  */
 
-import Database from 'better-sqlite3'
 import type { CoordinationConfig } from './config.js'
+import { isEncryptedDatabaseFile, openEncryptedRelayDb, type RelayDatabase } from './storageCrypto.js'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS coordination_capsules (
@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_health_reports (
 CREATE INDEX IF NOT EXISTS idx_coord_health_handshake ON coordination_handshake_health_reports (handshake_id);
 `
 
-function applyHandshakeRegistryMigrations(db: Database.Database): void {
+function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
   const cols = db
     .prepare(`PRAGMA table_info(coordination_handshake_registry)`)
     .all() as Array<{ name: string }>
@@ -170,13 +170,15 @@ export interface StoreAdapter {
     endpoint_kind: string | null
     updated_at: string
   } | null
-  getDb(): Database.Database
+  getDb(): RelayDatabase
+  /** True when the open database's file on disk is encrypted (read from the file, not config). */
+  storageEncrypted(): boolean
 }
 
 export function createStore(config: CoordinationConfig): StoreAdapter {
-  let db: Database.Database | null = null
+  let db: RelayDatabase | null = null
 
-  function ensureDb(): Database.Database {
+  function ensureDb(): RelayDatabase {
     if (!db) throw new Error('Storage unavailable')
     return db
   }
@@ -184,7 +186,9 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
   return {
     init() {
       if (db) return
-      db = new Database(config.db_path)
+      // Encrypted at rest, fail closed: no key, a plaintext file or a wrong key throws and the
+      // relay does not start (storageCrypto.ts).
+      db = openEncryptedRelayDb(config.db_path, config.db_key)
       db.exec(SCHEMA)
       try {
         db.exec('ALTER TABLE coordination_capsules ADD COLUMN recipient_device_id TEXT')
@@ -192,6 +196,17 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
         // Column already exists — SQLite throws on duplicate ADD COLUMN.
       }
       applyHandshakeRegistryMigrations(db)
+      // Write page 1 to the main file now, so the file on disk is encrypted from the first moment.
+      db.pragma('wal_checkpoint(TRUNCATE)')
+    },
+
+    storageEncrypted(): boolean {
+      if (!db || !db.open) return false
+      try {
+        return isEncryptedDatabaseFile(db.name)
+      } catch {
+        return false
+      }
     },
 
     close() {
@@ -457,7 +472,7 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
       return row ?? null
     },
 
-    getDb(): Database.Database {
+    getDb(): RelayDatabase {
       return ensureDb()
     },
   }
