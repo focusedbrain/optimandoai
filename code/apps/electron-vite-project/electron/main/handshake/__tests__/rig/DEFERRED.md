@@ -166,35 +166,9 @@ confuse future inbox-consistency checks.
 _Priority:_ low.  _Unblocks:_ product sign-off; implement as a one-shot migration in
 `migrateHandshakeTables` gated on `isSandboxMode()`.
 
-### relay.wrdesk.com — production deploy requirement
+### relay.wrdesk.com — production deploy requirement (withdrawn 2026-12-12)
 
-The relay-side routing fix (`/beap/device-register` endpoint, `host_only` column,
-`relay_device_registry` table) lives in `packages/relay-server`.  This package is
-deployed as a standalone Node.js server on `relay.wrdesk.com`.
-
-**The fix is a no-op for any account where neither device has registered a role.**
-Unregistered devices fan-out as before — backward compat is guaranteed.  New
-orchestrators (builds at/after this commit) call `POST /beap/device-register` on startup.
-
-_Deploy checklist:_
-1. Build `packages/relay-server` for production (`pnpm --filter @repo/relay-server build`).
-2. Deploy the new server binary to `relay.wrdesk.com` (zero-downtime swap or rolling restart).
-3. The SQLite migration (`ALTER TABLE relay_capsules ADD COLUMN host_only ...` and
-   `CREATE TABLE relay_device_registry ...`) runs automatically on first `initStore()` call.
-   Ensure the relay process has write access to the DB file.
-4. Verify: `GET /health` returns `200` with `capsules_pending` count.
-5. Smoke: register a device, ingest a `message_package` capsule, pull as sandbox →
-   confirm empty; pull without `device_id` → confirm present.
-
-_Durability note:_ the relay uses SQLite on disk.  `host_only` capsules persist across
-relay restarts until the host pulls and ACKs them.  **In-flight capsules in the relay's
-queue at deploy time have `host_only = 0` (legacy rows — no column yet).  The migration
-adds the column with `DEFAULT 0`, so existing rows fan-out as before** — they are not
-silently dropped.  Only new capsules ingested after both the relay deploy AND the
-orchestrator upgrade will be routed host-only.  This means a brief window exists where
-a new-orchestrator sandbox could receive a native BEAP from an old-relay or a legacy
-row; it will be processed (not silently dropped) due to `host_only = 0`.  This is the
-safe direction.
-
-_Window closure:_ the window closes once every device on the account has been upgraded
-to an orchestrator build at/after this commit AND the relay has been deployed.
+This item described deploying the relay-side routing fix (`/beap/device-register`,
+`host_only`, `relay_device_registry`) from `packages/relay-server`. That package was an
+abandoned earlier design and has been removed; the coordination service
+(`packages/coordination-service`) is the only relay. Nothing is left to deploy for this item.

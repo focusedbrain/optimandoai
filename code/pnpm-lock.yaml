@@ -373,28 +373,6 @@ importers:
         specifier: ^2.0.0
         version: 2.1.9(@types/node@20.19.11)(happy-dom@20.8.7(bufferutil@4.1.0)(utf-8-validate@6.0.6))(jsdom@26.1.0(bufferutil@4.1.0)(canvas@3.2.0)(utf-8-validate@6.0.6))
 
-  packages/relay-server:
-    dependencies:
-      '@repo/ingestion-core':
-        specifier: workspace:*
-        version: link:../ingestion-core
-      better-sqlite3:
-        specifier: ^11.0.0
-        version: 11.10.0
-    devDependencies:
-      '@types/better-sqlite3':
-        specifier: ^7.6.13
-        version: 7.6.13
-      '@types/node':
-        specifier: ^20.0.0
-        version: 20.19.11
-      typescript:
-        specifier: ^5.5.0
-        version: 5.9.2
-      vitest:
-        specifier: ^2.0.0
-        version: 2.1.9(@types/node@20.19.11)(happy-dom@20.8.7(bufferutil@4.1.0)(utf-8-validate@6.0.6))(jsdom@26.1.0(bufferutil@4.1.0)(canvas@3.2.0)(utf-8-validate@6.0.6))
-
   packages/shared: {}
 
   packages/shared-beap-ui:

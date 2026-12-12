@@ -2,7 +2,7 @@
 #
 # Windows checkouts default to core.autocrlf=true, which turns LF into CRLF in the
 # working tree. That breaks shell and Python scripts copied into Linux container
-# images (mail-edge, relay-server) and tests that read source files as text and
+# images (mail-edge, coordination-service) and tests that read source files as text and
 # match multi-line strings. The rules below force LF in the working tree for those
 # files on every platform, whatever core.autocrlf says.
 

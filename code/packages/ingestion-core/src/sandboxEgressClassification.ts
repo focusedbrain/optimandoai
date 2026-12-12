@@ -3,8 +3,7 @@
  *
  * One allowlist, used by both:
  *   - P1 (app/IPC layer): electron/main/sandbox/sandboxOutboundPolicy.ts
- *   - P2 (ingress backstop): coordination-service POST /beap/capsule and
- *     relay-server POST /beap/ingest.
+ *   - P2 (ingress backstop): coordination-service POST /beap/capsule.
  *
  * A sandbox-role node is data-plane receive-only: it may emit only control-plane /
  * plumbing capsules (handshake lifecycle, internal inference to the paired host,

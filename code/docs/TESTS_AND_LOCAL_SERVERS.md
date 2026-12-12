@@ -7,8 +7,8 @@ All commands run from `code/`.
 `better-sqlite3` is a native module. The desktop app's `postinstall` builds it for
 Electron's ABI, and the workspace hoists a single copy into `code/node_modules`.
 Plain `node` cannot load that binary (`NODE_MODULE_VERSION` mismatch), so under plain
-Node every database-backed test fails or skips itself, and `relay-server` /
-`coordination-service` fail at start-up.
+Node every database-backed test fails or skips itself, and `coordination-service` fails at
+start-up.
 
 ## Tests
 
@@ -33,42 +33,42 @@ WebMCP gates. Keep it free of failing or slow files; run `pnpm test run` before 
 Some suites need built packages: `pnpm test:prepare` builds `ingestion-core` and
 `coordination-service` first.
 
-## relay-server and coordination-service
+## coordination-service
+
+The coordination service is the only relay. The earlier standalone relay
+(`packages/relay-server`) has been removed.
 
 ### A. Inside this checkout (Electron's Node, no extra install)
 
 ```
-pnpm start:relay-server
 pnpm start:coordination-service
 ```
 
-Each builds `ingestion-core` and the server, then runs `dist/index.js` under Electron's
+This builds `ingestion-core` and the server, then runs `dist/index.js` under Electron's
 Node via `scripts/electron-node.cjs`. Configure with the usual variables, for example:
 
 ```
-RELAY_PORT=51871 RELAY_BIND_ADDRESS=127.0.0.1 RELAY_AUTH_SECRET=<test value> RELAY_DB_PATH=./relay-dev.db pnpm start:relay-server
 COORD_PORT=51872 COORD_HOST=127.0.0.1 COORD_DB_PATH=./coord-dev.db pnpm start:coordination-service
 ```
 
-(PowerShell: set `$env:RELAY_PORT = '51871'` etc. first.)
+(PowerShell: set `$env:COORD_PORT = '51872'` etc. first.)
 
 ### B. Outside Electron (plain Node, standalone folder)
 
-This gives each server its own `node_modules` with a `better-sqlite3` built for plain
-Node. It does not touch the checkout's Electron build.
+This gives the server its own `node_modules` with a SQLite driver built for plain Node. It does not touch the checkout's Electron build.
 
 ```
 pnpm --filter @repo/ingestion-core run build
-pnpm --filter @repo/relay-server run build
-pnpm --filter @repo/relay-server deploy --legacy --prod --ignore-scripts ../relay-standalone
-cd ../relay-standalone/node_modules/better-sqlite3
+pnpm --filter @repo/coordination-service run build
+pnpm --filter @repo/coordination-service deploy --legacy --prod --ignore-scripts ../coordination-standalone
+cd ../coordination-standalone/node_modules/better-sqlite3-multiple-ciphers
 node ../prebuild-install/bin.js --runtime node
 cd ../..
-RELAY_PORT=51871 RELAY_BIND_ADDRESS=127.0.0.1 RELAY_AUTH_SECRET=<test value> node dist/index.js
+COORD_PORT=51872 COORD_HOST=127.0.0.1 COORD_DB_PATH=./coord-dev.db node dist/index.js
 ```
 
-For `coordination-service`, replace `relay-server` with `coordination-service` and use the
-`COORD_*` variables (`COORD_PORT`, `COORD_HOST`, `COORD_DB_PATH`, `COORD_OIDC_ISSUER`, …).
+Configure it with the `COORD_*` variables (`COORD_PORT`, `COORD_HOST`, `COORD_DB_PATH`,
+`COORD_OIDC_ISSUER`, …).
 
 Keep `--ignore-scripts` on the `deploy` command. Without it, pnpm also runs the
 workspace root `postinstall`, which tries to replace the **checkout's**
@@ -81,6 +81,6 @@ same folder. That needs a C++ toolchain.
 
 ### C. Container images
 
-`packages/relay-server/Dockerfile` and `packages/coordination-service/Dockerfile` build
-images with their own Node 20 and their own `better-sqlite3`. Build them from `code/`, for example
-`docker build -f packages/relay-server/Dockerfile .`.
+`packages/coordination-service/Dockerfile` builds an image with its own Node 20 and its own
+SQLite driver. Build it from `code/`:
+`docker build -f packages/coordination-service/Dockerfile .`.

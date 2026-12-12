@@ -2,11 +2,11 @@
 /**
  * Run a Node script under Electron's embedded Node (ELECTRON_RUN_AS_NODE=1).
  *
- * Use this for workspace servers (relay-server, coordination-service) inside this
+ * Use this for workspace servers (coordination-service) inside this
  * checkout: the hoisted better-sqlite3 is built for Electron's ABI and does not load
  * under plain `node`. See docs/TESTS_AND_LOCAL_SERVERS.md.
  *
- *   node scripts/electron-node.cjs packages/relay-server/dist/index.js
+ *   node scripts/electron-node.cjs packages/coordination-service/dist/index.js
  */
 const { spawnSync } = require('node:child_process')
 
