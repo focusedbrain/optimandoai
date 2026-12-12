@@ -119,6 +119,24 @@ def check_url(key: str, value: str, errors: list[str], allow_loopback_http: bool
         errors.append(f"{key} must use https (plain http is allowed only to 127.0.0.1, ::1 or localhost)")
 
 
+def check_key_release_url(url: str, errors: list[str]) -> None:
+    """The relay host's key release (Tang on the main server), reached through the tunnel only."""
+    m = re.fullmatch(r"http://([0-9.]+):([0-9]{1,5})/?", url)
+    if not m:
+        errors.append("RELAY_KEY_RELEASE_URL must look like http://TUNNEL-ADDRESS:PORT (the tunnel's private "
+                      "IPv4 address of the main server)")
+        return
+    try:
+        addr = ipaddress.IPv4Address(m.group(1))
+    except ValueError:
+        errors.append("RELAY_KEY_RELEASE_URL: not an IPv4 address")
+        return
+    if not addr.is_private or addr.is_loopback:
+        errors.append("RELAY_KEY_RELEASE_URL must use the main server's private tunnel address")
+    if not 1 <= int(m.group(2)) <= 65535:
+        errors.append("RELAY_KEY_RELEASE_URL: port out of range")
+
+
 def check_alert_channel(cfg: Config, errors: list[str]) -> None:
     """The independent alert channel: a provider and a receiving address outside our servers."""
     ours = [cfg.str("PRIMARY_DOMAIN").lower()] + [d.lower() for d in cfg.list("ALIAS_DOMAINS")]
@@ -320,6 +338,10 @@ def check(cfg: Config, role: str) -> list[str]:
         cfg.bool("EXTERNAL_CHECKS", True)
     except ConfigError as exc:
         errors.append(str(exc))
+
+    url = cfg.values.get("RELAY_KEY_RELEASE_URL", "")
+    if url:
+        check_key_release_url(url, errors)
 
     if role in ("intake", "main"):
         check_prep(cfg, errors)

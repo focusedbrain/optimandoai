@@ -2,6 +2,11 @@
 # mail-edge installer for the two edge hosts.
 #
 #   install.sh --role intake|sender [--operator-extras] [--config FILE]
+#              [--relay-host | --no-relay-host]
+#
+# --relay-host marks the sender host (out1) as the coordination relay's host
+# too (a mark on this host, /etc/mail-edge/relay-host, not in the shared
+# config). It stays across runs until --no-relay-host; refused on intake.
 #
 # Idempotent: run it again after any change to the config or to this tree.
 # A host is rebuilt from this tree plus the config file alone. The sender's
@@ -19,18 +24,21 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$SRC/lib/common.sh"
 
 usage() {
-    sed -n '3,4p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '3,5p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
 ROLE=""
 EXTRAS=no
 NEW_CONFIG=""
+RELAY_MARK=keep
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --role) ROLE="${2:-}"; shift 2 ;;
         --operator-extras) EXTRAS=yes; shift ;;
         --config) NEW_CONFIG="${2:-}"; shift 2 ;;
+        --relay-host) RELAY_MARK=yes; shift ;;
+        --no-relay-host) RELAY_MARK=no; shift ;;
         -h|--help) usage ;;
         *) usage ;;
     esac
@@ -42,6 +50,9 @@ case "$ROLE" in intake|sender) ;; *) usage ;; esac
 [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = "24.04" ] || die "Ubuntu 24.04 required (found ${PRETTY_NAME:-unknown})"
 if [ "$EXTRAS" = yes ] && [ "$ROLE" != sender ]; then
     die "--operator-extras runs on the sender host (out1) only"
+fi
+if [ "$ROLE" != sender ] && { [ "$RELAY_MARK" = yes ] || [ -e "$ETC/relay-host" ]; }; then
+    die "the relay host mark is for the sender host (out1) only, never for intake"
 fi
 if [ -f "$ETC/role" ] && [ "$(cat "$ETC/role")" != "$ROLE" ]; then
     die "this host is already installed as $(cat "$ETC/role"); run uninstall.sh --purge first"
@@ -67,6 +78,10 @@ if [ -n "$NEW_CONFIG" ]; then
 fi
 [ -f "$CONFIG" ] || die "no config at $CONFIG; pass --config FILE (start from config.example.env)"
 "$SRC/bin/edge-config" --file "$CONFIG" "${LIMITS_ARGS[@]}" check "$ROLE" || die "config check failed"
+if [ "$RELAY_MARK" = yes ] || { [ "$RELAY_MARK" = keep ] && [ -e "$ETC/relay-host" ]; }; then
+    [ -n "$("$SRC/bin/edge-config" --file "$CONFIG" get RELAY_KEY_RELEASE_URL "")" ] \
+        || die "relay host: RELAY_KEY_RELEASE_URL is required in the config (the key release on the main server, through the tunnel)"
+fi
 
 # shellcheck source=lib/baseline.sh
 . "$SRC/lib/baseline.sh"
@@ -86,6 +101,10 @@ baseline_packages "$ROLE" "$EXTRAS"
 baseline_accounts
 install_tree
 echo "$ROLE" | write_file 0644 root:root "$ETC/role" || true
+case "$RELAY_MARK" in
+    yes) echo yes | write_file 0644 root:root "$ETC/relay-host" || true; log "relay host mark set" ;;
+    no) if [ -e "$ETC/relay-host" ]; then rm -f "$ETC/relay-host"; log "relay host mark removed"; fi ;;
+esac
 baseline_config_permissions
 baseline_host "$ROLE"
 baseline_ssh "$ROLE"

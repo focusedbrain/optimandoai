@@ -20,7 +20,20 @@ DATA = "/var/lib/mail-edge"
 STATE = f"{DATA}/state"
 ALERTS = f"{STATE}/alerts"
 ROLE_FILE = "/etc/mail-edge/role"
+# Host-local mark (not in the shared config file): this sender host also runs
+# the coordination relay. Set by install.sh --relay-host, refused on intake.
+RELAY_HOST_FILE = "/etc/mail-edge/relay-host"
 CONTAINER = "mail-edge"
+
+
+def relay_host() -> bool:
+    """True only on the sender host carrying the relay mark; never on intake."""
+    try:
+        with open(RELAY_HOST_FILE, encoding="utf-8") as fh:
+            marked = fh.read().strip() == "yes"
+    except FileNotFoundError:
+        return False
+    return marked and role() == "sender"
 
 
 def role() -> str:
