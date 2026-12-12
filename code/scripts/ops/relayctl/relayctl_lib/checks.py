@@ -310,6 +310,13 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
             else:
                 rep.ok(f"relay commit {c[:12]} present with Dockerfile, migration and role setup")
 
+    # --- pins: printed in full so the author can confirm them on the host before the first apply
+    rep.info(f"pin: PGDG repository key, primary fingerprint {pins.PGDG_KEY_FINGERPRINT} (from {pins.PGDG_KEY_URL})")
+    rep.info(f"pin: etcd {pins.ETCD_VERSION} {pins.etcd_tarball_name('amd64')} SHA-256 {pins.ETCD_SHA256['amd64']}")
+    rep.info("confirm both before the first apply: "
+             f"curl -fsSL {pins.PGDG_KEY_URL} | gpg --show-keys --with-fingerprint ; "
+             f"curl -fsSL https://github.com/etcd-io/etcd/releases/download/v{pins.ETCD_VERSION}/SHA256SUMS | grep linux-amd64")
+
     # --- backups: loud, never silent -----------------------------------------------------------
     rep.warn("NO BACKUP REPOSITORY CONFIGURED. A lost disk or volume loses every handshake registration, "
              "pairing code and pending capsule. The relay runs and /health says so (database.backup.note).")

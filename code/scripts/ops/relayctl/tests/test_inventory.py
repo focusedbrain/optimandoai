@@ -54,6 +54,18 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(InventoryError, "40-character"):
             validate(d)
 
+    def test_an_unquoted_numeric_hash_is_refused_with_a_hint(self):
+        d = doc()
+        d["relay"] = dict(d["relay"], commit=0)
+        with self.assertRaisesRegex(InventoryError, "in quotes"):
+            validate(d)
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed here")
+        text = "relay:\n  commit: 1234567890123456789012345678901234567890\n"
+        self.assertIsInstance(yaml.safe_load(text)["relay"]["commit"], int)
+
     def test_ports_must_be_distinct_and_valid(self):
         with self.assertRaisesRegex(InventoryError, "own port"):
             validate(doc(etcd={"client_port": 5432}))

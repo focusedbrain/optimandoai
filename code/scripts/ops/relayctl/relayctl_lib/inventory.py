@@ -102,7 +102,9 @@ def validate(doc: object) -> Inventory:
 
     relay = _section(top["relay"], "relay", {"commit", "code_dir", "port"}, {"commit", "code_dir"})
     commit = relay["commit"]
-    if not isinstance(commit, str) or not _COMMIT.match(commit):
+    if not isinstance(commit, str):
+        raise InventoryError('relay.commit: must be a string: write the hash in quotes ("...")')
+    if not _COMMIT.match(commit):
         raise InventoryError("relay.commit: must be a full 40-character commit hash")
 
     etcd = _section(top.get("etcd", {}), "etcd", {"client_port", "peer_port"}, set())

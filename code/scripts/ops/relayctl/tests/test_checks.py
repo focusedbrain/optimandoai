@@ -150,6 +150,14 @@ class ChecksTest(unittest.TestCase):
     def test_the_missing_backup_repository_is_always_loud(self):
         self.assertTrue(has(check(FakeHost()), "warn", "NO BACKUP REPOSITORY CONFIGURED"))
 
+    def test_both_pins_are_printed_in_full(self):
+        from relayctl_lib import pins
+        rep = check(FakeHost())
+        self.assertTrue(has(rep, "info", f"primary fingerprint {pins.PGDG_KEY_FINGERPRINT}"))
+        self.assertTrue(has(rep, "info", f"SHA-256 {pins.ETCD_SHA256['amd64']}"))
+        self.assertEqual(len(pins.PGDG_KEY_FINGERPRINT), 40)
+        self.assertEqual(len(pins.ETCD_SHA256["amd64"]), 64)
+
     def test_check_changes_nothing(self):
         h = FakeHost()
         check(h)

@@ -17,7 +17,9 @@ database:
     size_gib: 20
 
 relay:
-  commit: 0000000000000000000000000000000000000000   # full hash of the relay commit to build
+  # Full hash of the relay commit to build. Always in quotes: YAML reads an unquoted hash of
+  # digits (or digits and one "e") as a number.
+  commit: "0000000000000000000000000000000000000000"
   code_dir: /opt/wrdesk-relay/code                   # the code/ folder of a root-owned checkout
   port: 51249                                        # published on 127.0.0.1 only
 

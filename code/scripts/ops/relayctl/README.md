@@ -10,6 +10,9 @@ without Plesk; on a Plesk host its checks say what collides.
 
 ## Inventory
 
+The relay commit must be written in quotes: YAML reads an unquoted hash made of digits (or digits
+and one `e`) as a number, and relayctl refuses it.
+
 `/etc/wrdesk-relay/inventory.yaml`, owned by root, not writable by others. It holds no secret.
 Start from `inventory.example.yaml`. Unknown settings are refused. `replicas` must be empty and
 `backup_repository` null in this version.
@@ -38,6 +41,9 @@ Start from `inventory.example.yaml`. Unknown settings are refused. `replicas` mu
 - the PostgreSQL apt repository configured outside relayctl;
 - rootless podman;
 - the relay commit missing from the checkout, or lacking the Dockerfile, migration or role setup.
+
+It prints both pins in full (the PGDG key fingerprint and the etcd SHA-256) with the commands to
+confirm them on the host. Confirm them before the first `apply`.
 
 It always warns that no backup repository is configured. It reports Plesk, the users of
 `libpq5` and the use of ports 80/443.
