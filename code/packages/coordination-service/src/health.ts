@@ -4,7 +4,7 @@
  * Otherwise returns 503. Does not depend on client traffic.
  */
 
-import type { RelayStore } from './relayStore.js'
+import type { DatabaseHealth, RelayStore } from './relayStore.js'
 import type { AuthAdapter } from './auth.js'
 import type { WsManagerAdapter } from './wsManager.js'
 import { P2P_SIGNAL_SCHEMA_VERSION } from './p2pSignal.js'
@@ -42,6 +42,8 @@ export interface HealthResult {
     event_loop_ok?: boolean
     build: RelayBuildStamp
     host_ai_p2p_signaling?: HostAiP2pSignalingCapability
+    /** PostgreSQL store: database state (B6). Informational; see the status rule below. */
+    database?: DatabaseHealth
   }
 }
 
@@ -50,7 +52,8 @@ export interface HealthAdapter {
 }
 
 export function createHealth(
-  store: Pick<RelayStore, 'checkHealth' | 'storageEncrypted' | 'countPending'>,
+  store: Pick<RelayStore, 'checkHealth' | 'storageEncrypted' | 'countPending'> &
+    Partial<Pick<RelayStore, 'kind' | 'describeDatabase'>>,
   auth: AuthAdapter,
   wsManager: WsManagerAdapter,
 ): HealthAdapter {
@@ -79,7 +82,14 @@ export function createHealth(
       } catch {
         storageEncrypted = false
       }
-      const healthy = storageOk && storageEncrypted && jwksOk && eventLoopOk
+      // Status rule. SQLite: a relay whose database file is not encrypted is not healthy (fail
+      // closed). PostgreSQL (decision F4): the status code means only "can serve" — the database
+      // answers on the primary, JWKS and the event loop are fine. Volume encryption, archive age
+      // and backup age are body fields (and alerts of the provisioning tool), never the status.
+      const healthy =
+        store.kind === 'postgres'
+          ? storageOk && jwksOk && eventLoopOk
+          : storageOk && storageEncrypted && jwksOk && eventLoopOk
       const statusCode = healthy ? 200 : 503
       const status = healthy ? 'ok' : 'degraded'
 
@@ -88,6 +98,15 @@ export function createHealth(
         pendingCapsules = await store.countPending()
       } catch {
         // storage failed
+      }
+
+      let database: DatabaseHealth | undefined
+      if (store.describeDatabase) {
+        try {
+          database = await store.describeDatabase()
+        } catch {
+          database = undefined
+        }
       }
 
       return {
@@ -109,6 +128,7 @@ export function createHealth(
             ws_path: '/beap/ws',
             signal_path: '/beap/p2p-signal',
           },
+          ...(database ? { database } : {}),
         },
       }
     },

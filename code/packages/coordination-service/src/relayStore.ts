@@ -37,9 +37,23 @@ export interface StoreCapsuleInput {
    * than this (checked in the same transaction as the insert).
    */
   maxPendingForRecipient?: number
+  /**
+   * When set, the sender's monthly quota is consumed in the same transaction as the insert; the
+   * capsule is not stored when the quota is used up.
+   */
+  monthlyQuota?: MonthlyQuota
 }
 
-export type StoreCapsuleResult = { stored: true } | { stored: false; reason: 'recipient_full' }
+export interface MonthlyQuota {
+  userId: string
+  /** Calendar month of the relay's clock, YYYY-MM. */
+  monthKey: string
+  limit: number
+}
+
+export type StoreCapsuleResult =
+  | { stored: true }
+  | { stored: false; reason: 'recipient_full' | 'monthly_quota' }
 
 export interface HandshakeRegistration {
   handshakeId: string
@@ -63,6 +77,20 @@ export interface HandshakeHealthReport {
   reason: string | null
   endpoint_kind: string | null
   updated_at: string
+}
+
+/** Database state for /health (B6). Read live; never changes the status code by itself (F4). */
+export interface DatabaseHealth {
+  reachable: boolean
+  /** Role of the node the relay is connected to. */
+  role: 'primary' | 'replica' | null
+  schema_version: number | null
+  schema_expected: number
+  /** The connection to the database is TLS. */
+  tls: boolean | null
+  replication: { configured: boolean; connected_replicas: number | null }
+  archive: { configured: boolean; last_archived_age_seconds: number | null; failed_count: number | null }
+  backup: { configured: boolean; last_backup_age_seconds: number | null; note?: string }
 }
 
 export interface RelayStore {
@@ -89,6 +117,12 @@ export interface RelayStore {
   cleanupAcknowledged(): Promise<number>
   cleanupStaleHandshakes(ttlSeconds: number): Promise<number>
 
+  // ── monthly quota (decision F5: kept in the store, survives a restart) ────
+  /** Capsules and signals counted against this sender in this month. */
+  getMonthlyUsage(userId: string, monthKey: string): Promise<number>
+  /** Count one against the quota if it is below the limit; false when it is used up. */
+  consumeMonthlyQuota(userId: string, monthKey: string, limit: number): Promise<boolean>
+
   // ── handshake registry ────────────────────────────────────────────────────
   registerHandshake(reg: HandshakeRegistration, caller: CallerIdentity): Promise<RegisterHandshakeResult>
   getHandshake(handshakeId: string): Promise<HandshakeEntry | null>
@@ -112,4 +146,7 @@ export interface RelayStore {
   /** A cached identity for this token hash that has not expired, or null. */
   getCachedIdentity(tokenHash: string): Promise<Omit<ValidatedIdentity, 'iss'> | null>
   cacheIdentity(tokenHash: string, identity: ValidatedIdentity, ttlMs: number): Promise<void>
+
+  /** PostgreSQL: the database state reported by /health. */
+  describeDatabase?(): Promise<DatabaseHealth>
 }

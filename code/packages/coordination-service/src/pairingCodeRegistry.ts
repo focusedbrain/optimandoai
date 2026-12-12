@@ -78,6 +78,16 @@ export interface PairingCodeRegistryAdapter {
 
 const DIGIT_RE = /^[0-9]{6}$/
 
+/** A registration with these inputs can succeed (otherwise it is answered as a collision). */
+export function pairingRegistrationInputOk(userId: string, instanceId: string, pairingCode: string): boolean {
+  return Boolean(userId.trim() && instanceId.trim() && DIGIT_RE.test(pairingCode))
+}
+
+/** A lookup with these inputs can match (otherwise it is answered as no match). */
+export function pairingLookupInputOk(userId: string, pairingCode: string): boolean {
+  return Boolean(userId.trim() && DIGIT_RE.test(pairingCode))
+}
+
 export function createPairingCodeRegistry(store: StoreAdapter): PairingCodeRegistryAdapter {
   return {
     registerPairingCode(
@@ -86,7 +96,7 @@ export function createPairingCodeRegistry(store: StoreAdapter): PairingCodeRegis
       pairingCode: string,
       deviceName: string,
     ): RegisterResult {
-      if (!userId.trim() || !instanceId.trim() || !DIGIT_RE.test(pairingCode)) {
+      if (!pairingRegistrationInputOk(userId, instanceId, pairingCode)) {
         // Caller is expected to validate; treat malformed input as a hard
         // collision so callers don't accidentally insert junk.
         return { status: 'collision' }
@@ -136,7 +146,7 @@ export function createPairingCodeRegistry(store: StoreAdapter): PairingCodeRegis
     },
 
     resolvePairingCode(userId: string, pairingCode: string): PairingCodeEntry | null {
-      if (!userId.trim() || !DIGIT_RE.test(pairingCode)) return null
+      if (!pairingLookupInputOk(userId, pairingCode)) return null
       const db = store.getDb()
       const row = db
         .prepare(

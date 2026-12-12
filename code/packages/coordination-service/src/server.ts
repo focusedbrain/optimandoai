@@ -22,9 +22,12 @@ import {
   SEALED_SERVICE_RPC_CAPSULE_TYPE,
 } from '@repo/ingestion-core'
 import type { CoordinationConfig } from './config.js'
-import { createSqliteRelayStore, type SqliteRelayStore } from './sqliteRelayStore.js'
+import { createSqliteRelayStore } from './sqliteRelayStore.js'
+import { createPostgresRelayStore } from './postgresRelayStore.js'
+import type { RelayStore } from './relayStore.js'
+import type { RelayDatabase } from './storageCrypto.js'
 import { createAuth } from './auth.js'
-import { createRateLimiter, TIER_LIMITS } from './rateLimiter.js'
+import { createRateLimiter, currentMonthKey, limitsForTier } from './rateLimiter.js'
 import { hasSandboxEntitlement } from './entitlements.js'
 import {
   type HandshakeEntry,
@@ -147,12 +150,15 @@ function peerDeviceIdForHealth(h: HandshakeEntry, userId: string, deviceId: stri
 }
 
 export interface RelayInstance {
-  /** The relay's storage. All request handling goes through its asynchronous interface. */
-  store: SqliteRelayStore
+  /**
+   * The relay's storage. All request handling goes through its asynchronous interface. getDb()
+   * exists for the SQLite white-box and rig tests only and throws on PostgreSQL.
+   */
+  store: RelayStore & { getDb(): RelayDatabase }
   auth: ReturnType<typeof createAuth>
   /** SQLite only: the synchronous registries underneath the store (white-box tests). */
-  handshakeRegistry: HandshakeRegistryAdapter
-  pairingCodeRegistry: PairingCodeRegistryAdapter
+  handshakeRegistry?: HandshakeRegistryAdapter
+  pairingCodeRegistry?: PairingCodeRegistryAdapter
   rateLimiter: ReturnType<typeof createRateLimiter>
   wsManager: ReturnType<typeof createWsManager>
   health: ReturnType<typeof createHealth>
@@ -702,9 +708,35 @@ function createRequestHandler(
          */
         const skipRateLimitSignal = skipCapsuleRateLimitForIce || samePrincipal
         if (!skipRateLimitSignal) {
-          // Check and count in one step (nothing after this refuses the signal).
-          const rateCheck = rateLimiter.tryReserve(identity.userId, identity, recipientPending)
+          const monthKey = currentMonthKey()
+          let monthlyUsed: number
+          try {
+            monthlyUsed = await store.getMonthlyUsage(identity.userId, monthKey)
+          } catch {
+            sendError(res, 503, { error: 'Storage unavailable' })
+            return
+          }
+          // Check and count the minute window in one step.
+          const rateCheck = rateLimiter.tryReserve(identity.userId, identity, recipientPending, monthlyUsed)
           if (!rateCheck.ok) {
+            sendError(res, 429, { error: 'Rate limit exceeded' })
+            return
+          }
+          // The monthly quota is counted in the store, bound to its limit.
+          let counted: boolean
+          try {
+            counted = await store.consumeMonthlyQuota(
+              identity.userId,
+              monthKey,
+              limitsForTier(identity.tier).capsulesPerMonth,
+            )
+          } catch {
+            rateCheck.release()
+            sendError(res, 503, { error: 'Storage unavailable' })
+            return
+          }
+          if (!counted) {
+            rateCheck.release()
             sendError(res, 429, { error: 'Rate limit exceeded' })
             return
           }
@@ -1062,10 +1094,19 @@ function createRequestHandler(
          * registry row fetched above — the caller cannot influence it. isSenderAuthorized
          * (checked earlier) has already confirmed identity.userId is one of the principals.
          */
-        // Check and count in one step; given back if the capsule is refused further down.
+        // Check and count the minute window in one step; given back if the capsule is refused
+        // further down. The monthly quota is read here and counted by the store with the insert.
         let reservation: { release(): void } | null = null
+        const monthKey = currentMonthKey()
         if (!samePrincipalRelay) {
-          const rateCheck = rateLimiter.tryReserve(identity.userId, identity, recipientPending)
+          let monthlyUsed: number
+          try {
+            monthlyUsed = await store.getMonthlyUsage(identity.userId, monthKey)
+          } catch {
+            sendError(res, 503, { error: 'Storage unavailable' })
+            return
+          }
+          const rateCheck = rateLimiter.tryReserve(identity.userId, identity, recipientPending, monthlyUsed)
           if (!rateCheck.ok) {
             sendError(res, 429, {
               error: 'Rate limit exceeded',
@@ -1128,11 +1169,11 @@ function createRequestHandler(
         }
 
         const id = randomUUID()
-        const senderLimits = TIER_LIMITS[identity.tier.toLowerCase()] ?? TIER_LIMITS.free
+        const senderLimits = limitsForTier(identity.tier)
         const lookupUsedGetClientByDevice =
           recipientRoute.deviceId != null && String(recipientRoute.deviceId).trim().length > 0
         // Store and live push as one delivery event for the recipient (see wsManager).
-        let outcome: { stored: false } | { stored: true; pushed: boolean }
+        let outcome: { stored: false; reason: 'recipient_full' | 'monthly_quota' } | { stored: true; pushed: boolean }
         try {
           outcome = await wsManager.withRecipientLock(recipientUserId, async () => {
             const stored = await store.storeCapsule({
@@ -1143,10 +1184,16 @@ function createRequestHandler(
               recipientDeviceId: recipientRoute.deviceId ?? null,
               capsuleJson: body,
               retentionDays: config.capsule_retention_days,
-              // The stored-capsule limit, bound to the insert (same-principal traffic is unmetered).
-              ...(samePrincipalRelay ? {} : { maxPendingForRecipient: senderLimits.maxStored }),
+              // The stored-capsule limit and the monthly quota, bound to the insert
+              // (same-principal traffic is unmetered).
+              ...(samePrincipalRelay
+                ? {}
+                : {
+                    maxPendingForRecipient: senderLimits.maxStored,
+                    monthlyQuota: { userId: identity.userId, monthKey, limit: senderLimits.capsulesPerMonth },
+                  }),
             })
-            if (!stored.stored) return { stored: false as const }
+            if (!stored.stored) return { stored: false as const, reason: stored.reason }
             const pushedLive = await wsManager.deliverCapsule(
               recipientRoute.userId,
               lookupUsedGetClientByDevice ? recipientRoute.deviceId : null,
@@ -1164,7 +1211,10 @@ function createRequestHandler(
           reservation?.release()
           sendError(res, 429, {
             error: 'Rate limit exceeded',
-            limit: `${senderLimits.maxStored} stored`,
+            limit:
+              outcome.reason === 'monthly_quota'
+                ? `${senderLimits.capsulesPerMonth}/month`
+                : `${senderLimits.maxStored} stored`,
             tier: identity.tier,
             upgrade_url: 'https://optirando.com/pricing',
           })
@@ -1230,7 +1280,24 @@ export async function createServer(config: CoordinationConfig): Promise<{
   server: http.Server | https.Server
   relay: RelayInstance
 }> {
-  const store = createSqliteRelayStore(config)
+  const selected = config.store ?? 'sqlite'
+  let store: RelayInstance['store']
+  let handshakeRegistry: HandshakeRegistryAdapter | undefined
+  let pairingCodeRegistry: PairingCodeRegistryAdapter | undefined
+  if (selected === 'postgres') {
+    if (!config.pg) throw new Error('store postgres selected without database settings')
+    store = createPostgresRelayStore(config.pg, {
+      replicasExpected: config.pg_replicas_expected ?? 0,
+      backupRepositoryConfigured: config.backup_repository_configured === true,
+    })
+  } else {
+    const sqlite = createSqliteRelayStore(config)
+    store = sqlite
+    handshakeRegistry = sqlite.sync.handshakeRegistry
+    pairingCodeRegistry = sqlite.sync.pairingCodeRegistry
+  }
+  // Refuses to start (throws) when the store cannot serve: unreachable, wrong schema, TLS not as
+  // configured (PostgreSQL); missing key or plaintext file (SQLite).
   await store.init()
 
   const auth = createAuth(store, {
@@ -1239,7 +1306,6 @@ export async function createServer(config: CoordinationConfig): Promise<{
     oidc_audience: config.oidc_audience,
   })
 
-  const { handshakeRegistry, pairingCodeRegistry } = store.sync
   const rateLimiter = createRateLimiter()
   const wsManager = createWsManager(store)
   const health = createHealth(store, auth, wsManager)

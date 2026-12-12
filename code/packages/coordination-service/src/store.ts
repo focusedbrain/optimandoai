@@ -79,6 +79,14 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_health_reports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_coord_health_handshake ON coordination_handshake_health_reports (handshake_id);
+
+-- Monthly quota per sender (decision F5: survives a restart). Only ever rises within a month.
+CREATE TABLE IF NOT EXISTS coordination_monthly_quota (
+  user_id TEXT NOT NULL,
+  month_key TEXT NOT NULL,
+  used INTEGER NOT NULL,
+  PRIMARY KEY (user_id, month_key)
+);
 `
 
 function applyHandshakeRegistryMigrations(db: RelayDatabase): void {

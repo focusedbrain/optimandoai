@@ -342,6 +342,9 @@ importers:
       jose:
         specifier: ^5.2.0
         version: 5.10.0
+      pg:
+        specifier: 8.16.3
+        version: 8.16.3
       ws:
         specifier: ^8.18.0
         version: 8.18.3(bufferutil@4.1.0)(utf-8-validate@6.0.6)
@@ -349,6 +352,9 @@ importers:
       '@types/node':
         specifier: ^20.0.0
         version: 20.19.11
+      '@types/pg':
+        specifier: 8.16.0
+        version: 8.16.0
       '@types/ws':
         specifier: ^8.18.0
         version: 8.18.1

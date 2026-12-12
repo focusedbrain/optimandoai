@@ -32,6 +32,18 @@ node scripts/vitest-electron.cjs run packages/coordination-service/__tests__/con
 `RELAY_CONTRACT_STORE` selects the store the relay runs on. It is read only by
 `storeBackend.ts`; the default is `sqlite`.
 
+On PostgreSQL (needs podman; starts the pinned test container on 127.0.0.1:55432):
+
+```powershell
+pnpm test:relay-contract:pg
+```
+
+This runs the same suite, unchanged, with the relay on a fresh database per relay (set up by
+`db/bootstrap.sql` and the migrations, the relay connected as `relay_app`), plus the database
+tests in `../postgres` (rights per role and table, function transitions, invariants under
+parallel attempts, migrations and start refusals, `/health`). The rig tests of the required set
+stay on SQLite: they read the relay's SQLite tables directly.
+
 ## Files
 
 | File | What it covers |
@@ -45,6 +57,7 @@ node scripts/vitest-electron.cjs run packages/coordination-service/__tests__/con
 | `delivery.contract.test.ts` | WebSocket auth and limits, live push, drain on connect, ACK, flush, order, restart, races, `beap_ingest_ack`, system events. |
 | `p2pSignal.contract.test.ts` | `POST /beap/p2p-signal`: delivery, refusals, metering. |
 | `u0000Field.contract.test.ts` | Decision F6: U+0000 in a stored or looked-up field gives 400. |
+| `monthlyQuota.contract.test.ts` | Decision F5: the monthly quota is kept in the store and survives a restart. |
 | `knownDefects.contract.test.ts` | Known defects of today's relay. They are recorded, not fixed. |
 
 ## Delivery semantics pinned here

@@ -41,6 +41,19 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
   const handshakeRegistry = createHandshakeRegistry(store)
   const pairingCodeRegistry = createPairingCodeRegistry(store)
 
+  /** +1 while below the limit, in one statement; false when the quota is used up. */
+  function consumeQuota(userId: string, monthKey: string, limit: number): boolean {
+    if (!(limit >= 1)) return false
+    const r = store
+      .getDb()
+      .prepare(
+        `INSERT INTO coordination_monthly_quota (user_id, month_key, used) VALUES (?, ?, 1)
+         ON CONFLICT(user_id, month_key) DO UPDATE SET used = used + 1 WHERE used < ?`,
+      )
+      .run(userId, monthKey, limit)
+    return r.changes > 0
+  }
+
   return {
     kind: 'sqlite',
     sync: { store, handshakeRegistry, pairingCodeRegistry },
@@ -53,12 +66,19 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
 
     storeCapsule: (c: StoreCapsuleInput) =>
       run((): StoreCapsuleResult => {
-        // One synchronous call: the pending count and the insert cannot interleave with another request.
-        if (c.maxPendingForRecipient !== undefined && store.countPendingForRecipient(c.recipientUserId) >= c.maxPendingForRecipient) {
-          return { stored: false, reason: 'recipient_full' }
-        }
-        store.storeCapsule(c.id, c.handshakeId, c.senderUserId, c.recipientUserId, c.recipientDeviceId, c.capsuleJson, c.retentionDays)
-        return { stored: true }
+        // One synchronous transaction: the limits and the insert cannot interleave with another
+        // request, and a failed insert gives the quota back.
+        const tx = store.getDb().transaction((): StoreCapsuleResult => {
+          if (c.maxPendingForRecipient !== undefined && store.countPendingForRecipient(c.recipientUserId) >= c.maxPendingForRecipient) {
+            return { stored: false, reason: 'recipient_full' }
+          }
+          if (c.monthlyQuota && !consumeQuota(c.monthlyQuota.userId, c.monthlyQuota.monthKey, c.monthlyQuota.limit)) {
+            return { stored: false, reason: 'monthly_quota' }
+          }
+          store.storeCapsule(c.id, c.handshakeId, c.senderUserId, c.recipientUserId, c.recipientDeviceId, c.capsuleJson, c.retentionDays)
+          return { stored: true }
+        })
+        return tx()
       }),
     getPendingCapsules: (userId, email, deviceId) => run(() => store.getPendingCapsules(userId, email, deviceId)),
     markPushed: (id) => run(() => store.markPushed(id)),
@@ -70,6 +90,16 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
     cleanupExpired: () => run(() => store.cleanupExpired()),
     cleanupAcknowledged: () => run(() => store.cleanupAcknowledged()),
     cleanupStaleHandshakes: (ttl) => run(() => store.cleanupStaleHandshakes(ttl)),
+
+    getMonthlyUsage: (userId, monthKey) =>
+      run(() => {
+        const row = store
+          .getDb()
+          .prepare(`SELECT used FROM coordination_monthly_quota WHERE user_id = ? AND month_key = ?`)
+          .get(userId, monthKey) as { used: number } | undefined
+        return row?.used ?? 0
+      }),
+    consumeMonthlyQuota: (userId, monthKey, limit) => run(() => consumeQuota(userId, monthKey, limit)),
 
     registerHandshake: (r: HandshakeRegistration, caller: CallerIdentity) =>
       run(() =>
