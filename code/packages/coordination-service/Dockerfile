@@ -1,8 +1,12 @@
 # Production Docker image for wrdesk.com Coordination Service
 # Deterministic Node 22 build — native modules compile inside container.
 # Build from repo root: podman build -t coordination-test -f packages/coordination-service/Dockerfile .
+#
+# Base image pinned by digest (the multi-architecture index of node:22-bookworm-slim, Node 22.24.0,
+# image of 2026-12-09). To move it: pull the tag, read the index digest with
+# `podman image inspect node:22-bookworm-slim --format '{{.RepoDigests}}'`, replace both FROM lines.
 
-FROM node:22-bookworm-slim AS builder
+FROM docker.io/library/node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS builder
 WORKDIR /build
 
 # Build tools for the native SQLite driver (better-sqlite3-multiple-ciphers, compiled from its
@@ -16,10 +20,12 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/ingestion-core/ packages/ingestion-core/
 COPY packages/coordination-service/ packages/coordination-service/
 
-# Install without lifecycle scripts (the root postinstall only prepares desktop/Electron binaries),
-# then compile the relay's one native module, the cipher driver, for the container Node ABI.
+# Install exactly the committed lockfile (a lockfile out of step with package.json fails the
+# build), only the relay and what it depends on, without lifecycle scripts (the root postinstall
+# only prepares desktop/Electron binaries); then compile the relay's one native module, the cipher
+# driver, for the container Node ABI.
 RUN corepack enable pnpm \
-  && pnpm install --no-frozen-lockfile --ignore-scripts \
+  && pnpm install --frozen-lockfile --ignore-scripts --filter @repo/coordination-service... \
   && DRIVER_DIR="$(cd packages/coordination-service && node -p "require('path').dirname(require.resolve('better-sqlite3-multiple-ciphers/package.json'))")" \
   && (cd "$DRIVER_DIR" && npm run build-release -- --nodedir=/usr/local) \
   && pnpm --filter @repo/ingestion-core build \
@@ -37,7 +43,7 @@ RUN node --input-type=module -e "\
   console.log('[build] ' + c.RELAY_SQLITE_DRIVER + ' encrypts at rest')" \
   && rm -f /tmp/enc-check.db*
 
-FROM node:22-bookworm-slim
+FROM docker.io/library/node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 
 RUN apt-get update && apt-get install -y --no-install-recommends tini \
   && rm -rf /var/lib/apt/lists/*
