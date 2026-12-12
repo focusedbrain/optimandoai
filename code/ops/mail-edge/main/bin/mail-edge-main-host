@@ -11,6 +11,8 @@
 #                         item uses it
 #   set-token             Cloudflare token from stdin (hidden when typed)
 #   set-keycloak-secret   Keycloak client secret from stdin (hidden when typed)
+#   set-alert-password    password of the independent alert mailbox from stdin
+#                         (hidden when typed); then: mail-edge-main alert-test
 # Everything else runs inside the container mail-edge-main (see
 # 'mail-edge-main help').
 set -euo pipefail
@@ -101,8 +103,12 @@ case "${1:-}" in
         read_secret_to "$ETC/secrets/keycloak-client-secret" "" "Keycloak client secret (input hidden): "
         printf 'stored in %s (0600 root); next: mail-edge-main keycloak-check\n' "$ETC/secrets/keycloak-client-secret"
         ;;
+    set-alert-password)
+        read_secret_to "$ETC/secrets/alert-smtp-password" "" "Password of the alert mailbox (input hidden): "
+        printf 'stored in %s (0600 root); next: mail-edge-main alert-test\n' "$ETC/secrets/alert-smtp-password"
+        ;;
     ""|help|-h|--help)
-        sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
         podman exec "$CONTAINER" /opt/mail-edge-main/bin/mail-edge-main 2>&1 | sed '1,/^$/d' || true
         ;;
     *)

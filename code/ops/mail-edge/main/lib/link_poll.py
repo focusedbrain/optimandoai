@@ -4,8 +4,13 @@ Every POLL_MINUTES (5): `status` of intake (pull key) and out1 (submit key).
 Intake's alerts and the link's own alerts are mailed to ALERT_EMAIL through
 out1, like any other mail; a repeat goes out after ALERT_REPEAT_HOURS, and a
 resolved alert sends one RESOLVED line. out1 mails its own alerts itself.
-When out1 is unreachable nothing can be mailed: the link logs it (podman
-logs / journal) and out1's watch alerts about a silent main server.
+When out1 is unreachable nothing can be mailed through it: the link logs it
+(podman logs / journal) and out1's watch alerts about a silent main server.
+
+Alerts about out1 must not depend on out1's mail path: after the path through
+out1, the poll hands out1's status (or "does not answer") to the independent
+alert channel (link_alert_channel.py), which never raises and has its own
+timeouts.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ from __future__ import annotations
 import email.utils
 import hashlib
 
+import link_alert_channel as AC
 import link_common as C
 import link_edges as E
 from edge_alerts import active_alerts
@@ -56,7 +62,9 @@ def poll(cfg: Config) -> bool:
         if alert.get("severity") != "info":
             lines.append((f"main:{alert['key']}", f"[{alert['severity']}] {main_name} {alert['key']}: {alert['text']}"))
     if sender is None:
-        C.log(f"CRITICAL: {cfg.str('SENDER_HOSTNAME')} status call failed; alert mail is not possible until it answers")
+        C.log(f"CRITICAL: {cfg.str('SENDER_HOSTNAME')} status call failed; alert mail through it is not possible "
+              "until it answers")
+        AC.notify(cfg, None)
         return False
 
     notified = C.read_json(f"{C.STATE}/notified.json", {})
@@ -74,4 +82,5 @@ def poll(cfg: Config) -> bool:
             for k in resolved:
                 notified.pop(k, None)
             C.write_json(f"{C.STATE}/notified.json", notified)
+    AC.notify(cfg, sender)
     return intake is not None

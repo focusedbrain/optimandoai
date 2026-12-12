@@ -737,9 +737,48 @@ Alert path: intake has no outbound mail. The main server polls `status`
 on both edges every 5 minutes and mails intake alerts through out1. out1
 mails its own alerts (local injection, DKIM-signed) to `ALERT_EMAIL` and
 watches the main server and in1, so a main-server outage is reported too.
-If out1 is down, the link logs a critical line on the main server
-(`podman logs mail-edge-main`); feed that into the main server's own
-monitoring.
+
+Alerts about out1 must not depend on out1's own mail path. So the main
+server also sends, over the **independent alert channel** (below):
+- out1's alerts, read from out1's `status`. The gate answers over SSH even
+  while out1's mail container is down;
+- "out1 does not answer", when that status call fails. The link also logs a
+  critical line (`podman logs mail-edge-main`).
+
+Everything else keeps the path through out1. Texts on the independent
+channel carry host state only: an alert's text is sent only for the keys in
+`TEXT_KEYS` (`main/lib/link_alert_channel.py`), with any address replaced;
+other keys, such as `scan-<message-id>`, are only counted. A failed send is
+logged on the main server and retried at the next poll; it never holds up
+the poll. Not covered: the main server itself being down (an outside check
+of the relay's `/health` covers the relay).
+
+### Independent alert channel
+
+SMTP submission at a provider outside our servers. Two addresses, both
+outside `PRIMARY_DOMAIN` and `ALIAS_DOMAINS` (the config check refuses ours):
+- `ALERT_SMTP_FROM` / `ALERT_SMTP_USER`: one mailbox used for alerts only,
+  never a personal mailbox;
+- `ALERT_SMTP_TO`: the receiving address, also outside our servers, so an
+  alert does not depend on in1, out1 or the main server's mail to arrive.
+
+`ALERT_SMTP_HOST`, and port and TLS as 465 with `implicit` or 587 with
+`starttls`. The certificate and host name are always verified, TLS 1.2 or
+later, and the login happens only inside TLS.
+
+**Set the password** (on the main server, as root):
+```
+mail-edge-main set-alert-password
+mail-edge-main alert-test
+```
+The password is read at a hidden prompt, without spaces, and written to
+`/etc/mail-edge-main/secrets/alert-smtp-password` (root, 0600). It never
+appears on a command line, in a log, or in output. `alert-test` sends one
+test mail and prints whether the provider took it.
+
+**Rotate** the password at the provider, then run `set-alert-password` and
+`alert-test` again. If the test fails, the link logs each failed send and
+keeps retrying: nothing is lost, but out1 alerts wait until it works.
 
 | Key | Host | Meaning |
 |---|---|---|

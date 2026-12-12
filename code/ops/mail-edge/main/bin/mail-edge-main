@@ -30,6 +30,7 @@ passes everything else here with `podman exec`.
     cert-renew [--dry-run] | cert-push | cert-pause | cert-resume | tlsa
     verify-token                   the Cloudflare token's scope
     alerts | alert-clear KEY
+    alert-test                     one test mail over the independent alert channel
     audit-verify                   hash chain of the address audit log
     inbound-kids                   key ids of items still queued (prep-retire)
     run                            the scheduler (container entry point)
@@ -53,6 +54,7 @@ import uuid
 sys.path.insert(0, "/opt/mail-edge-main/lib")
 
 import link_addresses as A  # noqa: E402
+import link_alert_channel as AC  # noqa: E402
 from edge_config import missing_limits  # noqa: E402
 import link_cert as CERT  # noqa: E402
 import link_common as C  # noqa: E402
@@ -557,6 +559,14 @@ def cmd_alert_clear(args):
     return 0
 
 
+def cmd_alert_test(args):
+    cfg = C.config()
+    ok = AC.send(cfg, "[mail-edge out1] test of the independent alert channel",
+                 "Test mail from the main server over the independent alert channel. No action needed.\n")
+    say("sent over the independent alert channel" if ok else "FAILED; see the line above")
+    return 0 if ok else 1
+
+
 def cmd_audit_verify(args):
     ok, lines, detail = A.verify_audit()
     say(f"{detail} ({lines} lines)")
@@ -604,7 +614,7 @@ COMMANDS = {
     "cert-resume": cmd_cert("cert-resume"), "tlsa": cmd_cert("tlsa"),
     "pull-now": cmd_now(job_pull), "poll-now": cmd_now(job_poll), "sync-now": cmd_now(job_sync),
     "logcopy-now": cmd_now(job_logcopy),
-    "alerts": cmd_alerts, "alert-clear": cmd_alert_clear, "audit-verify": cmd_audit_verify, "inbound-kids": cmd_inbound_kids,
+    "alerts": cmd_alerts, "alert-clear": cmd_alert_clear, "alert-test": cmd_alert_test, "audit-verify": cmd_audit_verify, "inbound-kids": cmd_inbound_kids,
 }
 
 

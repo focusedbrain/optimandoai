@@ -43,7 +43,10 @@ ROLE_KEYS = {
     "sender": ["SUBMIT_SSH_KEY", "LOGDROP_SSH_KEY", "DKIM_SELECTOR"],
     "main": ["INTAKE_SSH_HOSTKEY", "SENDER_SSH_HOSTKEY", "ACME_EMAIL",
              "PREP_PUBLIC_KEY", "PREP_KEY_ID",
-             "KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_ISSUER"],
+             "KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_ISSUER",
+             # independent alert channel (main/lib/link_alert_channel.py)
+             "ALERT_SMTP_HOST", "ALERT_SMTP_PORT", "ALERT_SMTP_TLS", "ALERT_SMTP_USER",
+             "ALERT_SMTP_FROM", "ALERT_SMTP_TO"],
 }
 NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 JWS_ALGS = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"}
@@ -116,7 +119,42 @@ def check_url(key: str, value: str, errors: list[str], allow_loopback_http: bool
         errors.append(f"{key} must use https (plain http is allowed only to 127.0.0.1, ::1 or localhost)")
 
 
+def check_alert_channel(cfg: Config, errors: list[str]) -> None:
+    """The independent alert channel: a provider and a receiving address outside our servers."""
+    ours = [cfg.str("PRIMARY_DOMAIN").lower()] + [d.lower() for d in cfg.list("ALIAS_DOMAINS")]
+
+    def is_ours(name: str) -> bool:
+        name = name.lower()
+        return any(name == d or name.endswith("." + d) for d in ours)
+
+    host = cfg.str("ALERT_SMTP_HOST")
+    if not HOSTNAME.match(host):
+        errors.append("ALERT_SMTP_HOST is not a lowercase host name")
+    elif is_ours(host):
+        errors.append("ALERT_SMTP_HOST must be a provider outside our own domains")
+    tls = cfg.str("ALERT_SMTP_TLS")
+    if tls not in ("implicit", "starttls"):
+        errors.append("ALERT_SMTP_TLS must be implicit or starttls")
+    try:
+        port = cfg.int("ALERT_SMTP_PORT")
+        if (port, tls) not in ((465, "implicit"), (587, "starttls")):
+            errors.append("ALERT_SMTP_PORT and ALERT_SMTP_TLS must be 465 with implicit or 587 with starttls")
+    except ConfigError as exc:
+        errors.append(str(exc))
+    user = cfg.str("ALERT_SMTP_USER")
+    if len(user) > 254 or any(c.isspace() for c in user):
+        errors.append("ALERT_SMTP_USER must be one word of at most 254 characters")
+    for key in ("ALERT_SMTP_FROM", "ALERT_SMTP_TO"):
+        value = cfg.str(key)
+        if not EMAIL.match(value):
+            errors.append(f"{key} is not an e-mail address")
+        elif is_ours(value.rpartition("@")[2]):
+            errors.append(f"{key} must be outside our own domains (an alert must not depend on in1, out1 or "
+                          "the main server's mail)")
+
+
 def check_main(cfg: Config, errors: list[str]) -> None:
+    check_alert_channel(cfg, errors)
     check_url("KEYCLOAK_URL", cfg.str("KEYCLOAK_URL"), errors, allow_loopback_http=True)
     check_url("KEYCLOAK_ISSUER", cfg.str("KEYCLOAK_ISSUER"), errors, allow_loopback_http=False)
     realm = cfg.str("KEYCLOAK_REALM")

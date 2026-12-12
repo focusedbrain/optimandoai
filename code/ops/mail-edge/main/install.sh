@@ -309,4 +309,5 @@ log "public values for the config file:"
 echo
 [ -f "$ETC/secrets/keycloak-client-secret" ] || log "next: mail-edge-main set-keycloak-secret, then mail-edge-main keycloak-check"
 [ -f "$ETC/secrets/cloudflare.ini" ] || log "next: mail-edge-main set-token, then mail-edge-main verify-token and mail-edge-main cert-renew"
+[ -f "$ETC/secrets/alert-smtp-password" ] || log "next: mail-edge-main set-alert-password, then mail-edge-main alert-test (independent alert channel)"
 log "status: mail-edge-main status"
