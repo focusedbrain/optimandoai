@@ -9,6 +9,9 @@
 # - verifies pnpm build approvals in pnpm-workspace.yaml
 # - builds image with Podman
 # - stops old container only after successful image build
+# - re-runs itself from the updated repository copy when that copy differs from the running one
+#   (bash keeps executing the file it opened; without this the first deploy after a change to
+#   this script would still run the old version)
 # - backs up the relay database while the container is stopped
 # - starts new container
 # - stamps the image with the commit and build time; /health must report that commit
@@ -25,6 +28,10 @@
 # COORD_OIDC_JWKS_URL, COORD_OIDC_AUDIENCE.
 
 set -Eeuo pipefail
+
+# The script file as it was when this run started (see "Self-update" below).
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_SHA="$(sha256sum "$SELF_PATH" | cut -d' ' -f1)"
 
 # --- Configuration ---
 CODE_DIR="${CODE_DIR:-/opt/beap/code}"
@@ -261,6 +268,7 @@ log "pnpm version build arg: $PNPM_VERSION"
 require_cmd git
 require_cmd podman
 require_cmd curl
+require_cmd sha256sum
 
 [[ -d "$CODE_DIR" ]] || fail "Code dir does not exist: $CODE_DIR"
 cd "$CODE_DIR"
@@ -276,6 +284,20 @@ log "Updating repository from origin/${BRANCH}..."
 git fetch origin "$BRANCH"
 git checkout -B "$BRANCH" "origin/${BRANCH}" >/dev/null
 git reset --hard "origin/${BRANCH}"
+
+# --- Self-update: run the deploy script of the commit that is being deployed ---
+# bash keeps reading the script file it started with; after the reset above the repository copy
+# may be newer (that is how a deploy once ran without the build stamp and reported "unknown").
+REPO_SCRIPT="${CODE_DIR}/scripts/ops/deploy-podman.sh"
+if [[ -f "$REPO_SCRIPT" ]]; then
+  REPO_SHA="$(sha256sum "$REPO_SCRIPT" | cut -d' ' -f1)"
+  if [[ "$REPO_SHA" != "$SELF_SHA" ]]; then
+    [[ "${DEPLOY_SELF_UPDATED:-0}" == "1" ]] && fail "Deploy script changed again after re-exec; refusing to loop."
+    log "Deploy script differs from the running copy; re-running the copy from origin/${BRANCH}."
+    export DEPLOY_SELF_UPDATED=1 BRANCH CODE_DIR
+    exec bash "$REPO_SCRIPT" "$@"
+  fi
+fi
 
 COMMIT="$(git rev-parse --short HEAD)"
 FULL_COMMIT="$(git rev-parse HEAD)"
