@@ -1,0 +1,65 @@
+# Relay contract suite
+
+A black-box suite for the BEAP coordination relay. It drives a real relay only from outside,
+over HTTP and the `/beap/ws` WebSocket, the way the desktop app does. It never reads or writes
+the relay's store.
+
+The suite records what clients see today: status codes, error bodies and codes, frame shapes,
+routing, delivery semantics, limits, and how the relay behaves around a restart. **The store
+underneath may change; this suite may not.** If a test has to be edited so that it passes on a
+new store, that is a change of client-visible behaviour. Stop and decide it explicitly.
+
+## Running
+
+```powershell
+pnpm test:relay-contract
+```
+
+This is the required set. It runs:
+
+- the suite in this folder, and
+- the end-to-end paths through a real relay:
+  - handshake round trip: `v4.twoParty.rig`, `pairingActivation.rig`, `pairingCodeRelayGap.rig`, `revokeRepair.rig`, `relayFailureMode.rig`;
+  - message delivery: `qbeapTransports.rig`, `beapV3.receive.e2e`;
+  - Host AI: `hostAiSealedRpc.e2e.rig`.
+
+To run the suite alone:
+
+```powershell
+node scripts/vitest-electron.cjs run packages/coordination-service/__tests__/contract
+```
+
+`RELAY_CONTRACT_STORE` selects the store the relay runs on. It is read only by
+`storeBackend.ts`; the default is `sqlite`.
+
+## Files
+
+| File | What it covers |
+|------|----------------|
+| `harness.ts` | Starts, stops and restarts a relay. HTTP and WebSocket helpers, test identities, capsule builders. |
+| `storeBackend.ts` | The only store-aware file: the store configuration for one relay. |
+| `health.contract.test.ts` | `/health`, unknown routes and methods, the 401 gate. |
+| `handshake.contract.test.ts` | Handshake registration, health reports, health peer. |
+| `pairing.contract.test.ts` | Pairing codes, including concurrent registration. |
+| `capsule.contract.test.ts` | `POST /beap/capsule`: acceptance, refusals and their order, routing, entitlement, tier limits under concurrency. |
+| `delivery.contract.test.ts` | WebSocket auth and limits, live push, drain on connect, ACK, flush, order, restart, races, `beap_ingest_ack`, system events. |
+| `p2pSignal.contract.test.ts` | `POST /beap/p2p-signal`: delivery, refusals, metering. |
+| `u0000Field.contract.test.ts` | Decision F6: U+0000 in a stored or looked-up field gives 400. |
+| `knownDefects.contract.test.ts` | Known defects of today's relay. They are recorded, not fixed. |
+
+## Delivery semantics pinned here
+
+- A capsule is stored once. It is handed out on every connect, flush and handshake
+  registration until the recipient acknowledges it. The id is the same every time.
+- Within one delivery event a capsule is sent once. This holds even when a connect races
+  with posts.
+- Capsules queued one after another are delivered in the order they were accepted.
+- An acknowledgement retires a capsule for good, including across a restart. Only the
+  recipient account can acknowledge, from any of its devices.
+- P2P signals and system events are never stored.
+
+## Known defects
+
+`KNOWN_DEFECTS` in `knownDefects.contract.test.ts` lists them all. A defect is marked
+`test.fails` when it can be observed safely. In that case the test states the correct
+expectation and stays green while the defect exists. It turns red if the behaviour changes.
