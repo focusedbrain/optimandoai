@@ -62,6 +62,14 @@ const STATUS_MESSAGES: Record<number, string> = {
   503: 'Service unavailable',
 }
 
+/**
+ * U+0000 in a field the relay stores or looks up is refused with 400 (decision F6). PostgreSQL
+ * text cannot hold it, so one fixed answer on every store keeps the wire contract identical.
+ */
+export function hasNul(...values: unknown[]): boolean {
+  return values.some((v) => typeof v === 'string' && v.includes('\u0000'))
+}
+
 function getClientIp(req: http.IncomingMessage): string {
   const forwarded = req.headers['x-forwarded-for']
   if (typeof forwarded === 'string') return forwarded.split(',')[0].trim()
@@ -250,6 +258,24 @@ function createRequestHandler(
           sendError(res, 400)
           return
         }
+        if (
+          hasNul(
+            handshakeId,
+            initiatorUserId,
+            acceptorUserId,
+            initiatorEmail,
+            acceptorEmail,
+            initiatorDeviceId,
+            acceptorDeviceId,
+            initiatorDeviceRole,
+            acceptorDeviceRole,
+            initiatorDeviceName,
+            acceptorDeviceName,
+          )
+        ) {
+          sendError(res, 400)
+          return
+        }
         // Bind the authenticated caller to at least one principal in the registry row.
         // This closes the attack where a third party asserts two victim user IDs in the
         // body and obtains registry-derived trust (e.g. the same-principal unmetered path
@@ -405,6 +431,10 @@ function createRequestHandler(
           sendError(res, 400)
           return
         }
+        if (hasNul(handshakeId, deviceId, healthTier, reason, endpointKind)) {
+          sendError(res, 400)
+          return
+        }
         const allowedTiers = new Set(['OK', 'BROKEN', 'DEGRADED', 'SUBOPTIMAL'])
         if (!allowedTiers.has(healthTier)) {
           sendError(res, 400)
@@ -449,7 +479,7 @@ function createRequestHandler(
         const u = new URL(url, 'http://127.0.0.1')
         const handshakeId = (u.searchParams.get('handshake_id') ?? '').trim()
         const deviceId = (u.searchParams.get('device_id') ?? '').trim()
-        if (!handshakeId || !deviceId) {
+        if (!handshakeId || !deviceId || hasNul(handshakeId, deviceId)) {
           sendError(res, 400)
           return
         }
@@ -527,6 +557,10 @@ function createRequestHandler(
           })
           return
         }
+        if (hasNul(userId, instanceId, deviceName)) {
+          sendError(res, 400)
+          return
+        }
         if (userId !== identity.userId) {
           sendError(res, 403, { error: 'user_id must equal token.sub' })
           return
@@ -602,6 +636,10 @@ function createRequestHandler(
             `[P2P_SIGNAL] rejected handshake=(n/a) reason=${parsed.reason}`,
           )
           sendError(res, parsed.httpStatus, { error: 'P2P_SIGNAL_REJECTED', reason: parsed.reason })
+          return
+        }
+        if (hasNul(parsed.handshakeId, parsed.senderDeviceId, parsed.receiverDeviceId)) {
+          sendError(res, 400)
           return
         }
         if (!handshakeRegistry.isSenderAuthorized(parsed.handshakeId, identity.userId, identity.iss)) {
@@ -752,6 +790,10 @@ function createRequestHandler(
           return
         }
         handshakeId = handshakeId.trim()
+        if (hasNul(handshakeId, route?.sender_device_id, route?.receiver_device_id)) {
+          sendError(res, 400)
+          return
+        }
 
         if (!handshakeRegistry.isSenderAuthorized(handshakeId, identity.userId, identity.iss)) {
           sendError(res, 403, { error: 'RELAY_SENDER_UNAUTHORIZED' })
@@ -1217,7 +1259,19 @@ export async function createServer(config: CoordinationConfig): Promise<{
     server = http.createServer(handler)
   }
 
-  const wss = new WebSocketServer({ server, path: '/beap/ws' })
+  const wss = new WebSocketServer({
+    server,
+    path: '/beap/ws',
+    // U+0000 in the device id (a looked-up and stored field) is refused at the upgrade with 400 (F6).
+    verifyClient: (info, done) => {
+      const q = new URL(info.req.url ?? '/', 'ws://relay.invalid').searchParams
+      if (hasNul(q.get('device_id'), q.get('token'), q.get('access_token'))) {
+        done(false, 400, 'Bad Request')
+        return
+      }
+      done(true)
+    },
+  })
 
   wss.on('connection', async (ws: import('ws').WebSocket, req: http.IncomingMessage) => {
     const url = new URL(req.url ?? '/', `wss://${req.headers.host ?? 'localhost'}`)
@@ -1266,7 +1320,7 @@ export async function createServer(config: CoordinationConfig): Promise<{
           retryable?: unknown
         }
         if (msg?.type === 'ack' && Array.isArray(msg.ids)) {
-          const ids = msg.ids.filter((x): x is string => typeof x === 'string')
+          const ids = msg.ids.filter((x): x is string => typeof x === 'string' && !hasNul(x))
           const userId = wsManager.getUserIdForWs(ws)
           if (userId) wsManager.handleAck(userId, ids)
           return
@@ -1277,6 +1331,7 @@ export async function createServer(config: CoordinationConfig): Promise<{
           const rowId = typeof msg.row_id === 'string' ? msg.row_id.trim() : ''
           const ackIdentity = wsManager.getIdentityForWs(ws)
           if (!relayId || !handshakeId || !rowId || !ackIdentity) return
+          if (hasNul(relayId, handshakeId, rowId)) return
           const route = store.getCapsuleRelayRoute(relayId)
           if (!route || route.recipientUserId !== ackIdentity.userId) return
           // The ack must name the handshake of the capsule it answers (a recipient cannot attribute

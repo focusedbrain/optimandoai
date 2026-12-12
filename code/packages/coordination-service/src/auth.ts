@@ -137,6 +137,10 @@ export function createAuth(
           email: email || (payload.preferred_username as string) || sub,
           tier,
         }
+        // U+0000 cannot be stored in the token cache on every store (F6): such a token is not accepted.
+        if ([identity.userId, identity.email, identity.tier].some((v) => typeof v === 'string' && v.includes('\u0000'))) {
+          return null
+        }
 
         cacheIdentity(hash, identity, CACHE_TTL_MS)
         return identity
