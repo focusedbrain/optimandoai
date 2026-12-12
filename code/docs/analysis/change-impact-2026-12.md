@@ -389,31 +389,49 @@ Failing tests grouped by cause:
 
 ### 6.2 Manual two-device checklist
 
+Regenerated on 2026-12-12 for the decided layout. It replaces the earlier checklist (relay
+`4c635c6a`, wire contract 3, a relay chosen by `WRDESK_RELAY_STORE`).
+
 Setup:
-- Two machines, A and B, signed in to the same account for the internal steps. Use a second account on B for the cross-company steps.
-- The relay at `4c635c6a`. Run each step on both stores: `WRDESK_RELAY_STORE=sqlite` and `=postgres`.
-- Watch the app main log, and the relay log (`journalctl` / container log).
+- The relay runs on the mail-out host and is installed by `scripts/ops/relayctl`. The database
+  primary is on the same host. The relay is built from commit
+  `3f2689ec07e3bcd6e84055c37bfc6a8dd5b54da7` (wire contract 5) and reached at
+  `https://relay.optirando.com`. There is no LAN relay, sandbox relay or test environment.
+- **The checklist can only run once relayctl steps 3 to 6 are built and the switch is done.**
+  Built so far: step 1 (check) and step 2 (packages, etcd). Not built: the data volume, the
+  database, the relay unit, and switch/way back.
+- Two machines, A and B. Both are built from `3f2689ec` or a later commit that changes nothing
+  under `apps/`. For the internal steps both are signed in to the same account; for the
+  cross-company steps B uses a second account.
+- On each device, check that the relay setting is `https://relay.optirando.com`. An address
+  left behind by `session:configure-remote` is the wrong relay.
+- Logs to watch: the app main log on both devices, and the relay unit's journal on mail-out.
+- At `3f2689ec`, no surface can send a qBEAP or pBEAP message (R1, R3). The steps below use what
+  does send over the relay: pairing, accept, context sync, Host AI, revoke.
 
 | # | Step | Expected | Log markers |
 |---|---|---|---|
-| 1 | Start the relay. `GET /health`. | 200; `wire_contract_version: 3`; `storage_encrypted: true`; `build.commit` = the deployed commit | — |
-| 2 | Start the app on A and B. | Socket opens with the header; no token in any URL or log | `[RELAY_WS_LIFECYCLE] connect_begin`; `[RELAY-WIRE] relay wire_contract_version=3`; no `[RELAY_WS_LIFECYCLE] close` with 4400 |
-| 3 | Open `wss://<relay>/beap/ws?token=x` with any client. | Closed with 4400 `token_in_url_refused` | relay: none with the token |
-| 4 | Internal pairing: A shows its pairing code; B initiates "send to my device" with it. | Handshake ACTIVE on both within a minute; context sync done | `[HANDSHAKE] Internal initiate relay push`; `[HANDSHAKE] Relay registration succeeded`; relay `[RELAY_IDENTITY] register_handshake`, `[RELAY-QUEUE] push_live` |
-| 5 | Same, with a wrong pairing code. | Refused before sending, with a visible reason | `PAIRING_CODE_UNRESOLVED` |
-| 6 | Cross-company: A exports a handshake file to B's verified address; B imports and accepts. | ACTIVE; B's side holds B's account id, not a fingerprint | relay `[RELAY_IDENTITY] register_handshake` shows `[email address]` or `efp…`, never the address |
-| 7 | Same, but B signs in with a different verified address. | Accept refused; today the UI says only "HTTP 403" (R10) | relay 403 `email_route_mismatch` |
-| 8 | B goes offline; A sends a sealed message; B comes back. | Delivered once after reconnect; ACK; capsule removed 1 h after the ACK | `[RELAY-QUEUE] stored_offline`, `[RELAY-QUEUE] delivered_queued`, `[COORDINATION_WS] relay_ack_sent` |
-| 9 | Restart the relay with a capsule pending for B. | Delivered after restart, verified by B with real keys | as step 8 |
-| 10 | qBEAP send from the extension composer, the desktop inline composer and a reply. | **Today: refused at the UI gate (R1).** After the fix: delivered | `[BEAP_MSG_SEND]` |
-| 11 | Clone an inbox message to the sandbox. | **Today: `INCOMPLETE_SANDBOX_KEYING` (R2)** | — |
-| 12 | Host AI: sandbox B asks host A. | Answer arrives; tampering gives a typed error, not a timeout | `[HOST_AI_ROUTE_SELECT]`, `[SEALED_RPC_OUT]` |
-| 13 | Restart host A, then replay a captured sealed RPC envelope within its expiry. | **Today: accepted again (R5).** After the fix: refused as a replay | `E_SEALED_RPC_REPLAY` (expected after fix) |
-| 14 | Refresh with key rotation; drop B's network during the refresh. | Today: peers fall out of step (R16) | `[HANDSHAKE]` |
-| 15 | Revoke on A. | B shows revoked; later capsules refused. Relay (wire contract 5): the registration is removed when the revoke is stored; later sends and registrations get 403 `handshake_closed`, reason `revoked` | `[INGESTION] Handshake rejected`; relay removal log rule `revoked` |
-| 16 | Lock and reopen a standard vault on B with a deferred context sync. | Today: the sync stays pending until the next unlock from a window (R11) | `[Coordination] Replaying buffered context_sync` absent |
-| 17 | Stop the relay for 2 minutes. | Badge red, queue holds, drains once after restart | `[RELAY_WS_LIFECYCLE] close`, `relayFailureMode` behaviour |
-| 18 | Wait 30 days with an unmatched fingerprint (or set the clock). | Wire contract 5: the row stays, closed; accepting is refused with 403 `invitation_expired`; renewal is `renew_invitation` by the initiator (no app action yet). Removed 365 days after it closed, its id then closed | relay 403 `invitation_expired`; removal log rule `invitation_closed_365d` |
+| 0 | Before the switch, against the old relay: keep A and B online until the old relay's `/health` shows `pending_capsules: 0`. | Nothing is pending when the store changes | — |
+| 1 | `curl -sS https://relay.optirando.com/health` | 200. `build.commit` is `3f2689ec07e3…`, `wire_contract_version` is 5. `database.role` is `primary` and `schema_version` equals `schema_expected`. `database.backup.note` reads "no backup repository configured". `storage_encrypted` is true. | — |
+| 2 | Restart the app on A and on B. | WebSocket open; the pairing code shows as registered in Settings | `[RELAY_WS_LIFECYCLE] connect_begin`; `[RELAY-WIRE] relay wire_contract_version=5 … supported=true`; no close with 4400 |
+| 3 | Open `wss://relay.optirando.com/beap/ws?token=x` with any client. | Closed with 4400 `token_in_url_refused` | the token appears in no relay log line |
+| 4 | Internal pairing (new handshake): A shows its pairing code; B initiates "send to my device" with it. | ACTIVE on both within a minute; context sync done | `[HANDSHAKE] Internal initiate relay push`; `[HANDSHAKE] Relay registration succeeded`; relay `[RELAY_IDENTITY] register_handshake`, `[RELAY-QUEUE] push_live` |
+| 5 | Same as 4, with a wrong pairing code. | Refused before sending, with a visible reason | `PAIRING_CODE_UNRESOLVED` |
+| 6 | Host AI on the handshake from step 4: sandbox B asks host A. | The answer arrives | `[HOST_AI_ROUTE_SELECT]`, `[SEALED_RPC_OUT]` |
+| 7 | Host AI on an internal handshake made before the switch, with llama.cpp running on host A and at least one model installed. Restart A first. | A's capability advertisement gets 403, A registers the handshake again, and B's request is answered. Without a model on A nothing registers again: B's request fails with `E_INGESTION_POLL_AUTH`. Pair again in that case. | `[HOST_AI_HOST_BEAP_AD_PUBLISH]`; relay `[P2P_SIGNAL] rejected … sender_unauthorized`, then `[RELAY_IDENTITY] register_handshake` |
+| 8 | Cross-company (new handshake): A exports a handshake file to B's verified address; B imports it and accepts. | ACTIVE; B's side holds B's account id | relay `[RELAY_IDENTITY] register_handshake` shows `efp…` or a redacted address, never the address |
+| 9 | Same as 8, with B signed in under a different verified address. | Accept refused; the UI says only "HTTP 403" (R10) | relay 403 `email_route_mismatch` |
+| 10 | Offline delivery: B creates an invitation file for A and quits the app. A imports it and accepts. Then B starts. | The accept and the context sync are delivered once to B after it starts, then acknowledged; ACTIVE on B | relay `[RELAY-QUEUE] stored_offline`, then `delivered_queued`; B `relay_ack_sent` |
+| 11 | As 10, but restart the relay on mail-out (`systemctl restart` of the relay unit) while the capsule is pending; then start B. | Delivered after the restart, verified by B | as 10 |
+| 12 | Revoke on A, on the handshake from step 8. | B shows revoked. The relay removes the registration when the revoke is stored; any later send or registration on that handshake gets 403 `handshake_closed`, reason `revoked` | `[INGESTION] Handshake rejected` for later capsules; relay 403 `handshake_closed` |
+| 13 | Stop the relay unit on mail-out for 2 minutes (an outage for everyone on the relay). | Relay badge red, outbound queue holds, drains once after the start | `[RELAY_WS_LIFECYCLE] close`; the queue drains |
+| 14 | Known broken at `3f2689ec`; confirm they are unchanged: qBEAP send (R1), clone to sandbox (R2), pBEAP (R3), sealed-RPC replay after a host restart (R5), refresh with key rotation under network loss (R16), deferred context sync after a vault reopen (R11). | As described in 6.1 | — |
+| 15 | Way back, once it is built and decided (relayctl step 6): switch back, restart A and B, repeat step 2 against the old relay. | Both apps report the old relay's version with `supported=true`. Registrations come back as in step 7, or by pairing again. | `[RELAY-WIRE] relay wire_contract_version=<old>` |
+
+Not in a manual session: invitations closing after 30 days, renewal by the initiator, a party's
+values for the other side being ignored, and closed ids kept for 730 days. These are covered by
+`packages/coordination-service/__tests__/contract/handshakeRegistration.contract.test.ts` on both
+stores. The app has no renew action yet.
 
 ### 6.3 Proposed minimal end-to-end tests for pre-commit
 
