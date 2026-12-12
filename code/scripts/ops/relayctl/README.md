@@ -19,6 +19,8 @@ Start from `inventory.example.yaml`. Unknown settings are refused. `replicas` mu
 | Command | What it does |
 |---------|--------------|
 | `relayctl check` | Read-only preflight. Prints one line per finding (`[ok]`, `[info]`, `[WARN]`, `[FAIL]`) and ends with `check passed` or `check failed: N problem(s)`. Exit code 0 or 1. |
+| `relayctl apply --dry-run` | Runs `check`, then prints every change `apply` would make (with the apt files' contents) and changes nothing. |
+| `relayctl apply` | Runs `check`; on any `[FAIL]` it stops and changes nothing. Then installs what this version builds (step 2) and names the steps not built yet. Safe to run again. |
 
 `check` stops on:
 
@@ -39,6 +41,32 @@ Start from `inventory.example.yaml`. Unknown settings are refused. `replicas` mu
 
 It always warns that no backup repository is configured. It reports Plesk, the users of
 `libpq5` and the use of ports 80/443.
+
+## Step 2: packages and etcd
+
+- The PGDG signing key is downloaded over HTTPS and installed only if it holds exactly one primary
+  key with the pinned fingerprint (`/etc/apt/keyrings/wrdesk-relay-pgdg.asc`).
+- `/etc/apt/sources.list.d/wrdesk-relay-pgdg.sources`: `<codename>-pgdg`, signed by that key only.
+- `/etc/apt/preferences.d/wrdesk-relay-pgdg.pref`: every PGDG package at -1, except the pinned
+  versions of `postgresql-18`, `postgresql-client-18`, `libpq5`, `patroni`, `pgbackrest` (990:
+  chosen over Ubuntu, never a downgrade) and `postgresql-common`, `postgresql-client-common`,
+  `postgresql-common-dev` (600).
+- `/etc/postgresql-common/createcluster.d/wrdesk-relay.conf`: `create_main_cluster = false`.
+- The candidates must match the pins. PGDG keeps only the newest build of each release in its
+  index: once it publishes a newer PostgreSQL, Patroni or pgBackRest, the old one is no longer
+  offered and `apply` stops; the new version needs its own pin commit.
+- apt simulates the install first. A removal, an upgrade of a package outside the pinned set and
+  its PGDG dependencies, or any other package from PGDG stops the step. The plan is printed.
+- Install with `--no-install-recommends`, plus `python3-etcd` from Ubuntu (Patroni's etcd v3
+  store), then `apt-mark hold` on the four packages. Afterwards the versions are verified, no
+  PostgreSQL cluster may exist and `patroni.service` must not run.
+- etcd: the release tarball is downloaded, its SHA-256 compared with the pin, and only the three
+  regular files `etcd`, `etcdctl`, `etcdutl` are written to `/opt/etcd-v3.6.17/` (root, 0755).
+  A system user `etcd` is created (no login, no home). No unit yet (step 4).
+- `/var/lib/wrdesk-relay/relayctl-state.json` (root, 0600) records what relayctl installed;
+  `check` reads it to tell relayctl's etcd from a foreign one.
+
+`libpq5` becomes PGDG's 18.7 build for every program on the host; `check` lists its users.
 
 ## Pins
 

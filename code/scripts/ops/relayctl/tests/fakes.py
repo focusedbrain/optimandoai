@@ -74,6 +74,7 @@ class FakeHost(Host):
             ("dpkg-query", "-W"): Result(1, ""),
         }
         self.log: list[list[str]] = []
+        self.downloads: dict[str, bytes] = {}
 
     def _collect(self, line: str) -> None:
         self.lines.append(line)
@@ -156,8 +157,6 @@ class FakeHost(Host):
         self.changes.append(("rmtree", path))
         for p in [p for p in self.files if p.startswith(path + "/")]:
             del self.files[p]
-
-    downloads: dict[str, bytes] = {}
 
     def download(self, url, dest, what):
         if self.dry_run:
