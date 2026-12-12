@@ -6,7 +6,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { createTestDatabase, pgTestAvailable, withClient, type TestDatabase } from './pgTestDb'
 
 const WRITTEN_ONCE = ['capsule', 'removal_log'] as const
-const CHANGED = ['capsule_state', 'handshake', 'token_cache', 'pairing_code', 'health_report', 'monthly_quota', 'ops_status'] as const
+const CHANGED = ['capsule_state', 'handshake', 'pairing_code', 'health_report', 'monthly_quota', 'ops_status'] as const
 const ALL_TABLES = [...WRITTEN_ONCE, ...CHANGED]
 
 /** One valid row per table, as SQL (inserted by the owner for the refusal tests). */
@@ -15,7 +15,6 @@ const SEED = `
     VALUES ('c1', 'h1', 's', 'r', '{}', now() + interval '1 day');
   INSERT INTO relay.capsule_state (capsule_id) VALUES ('c1');
   INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id) VALUES ('h1', 's', 'r');
-  INSERT INTO relay.token_cache VALUES ('t1', 'u', 'u@x', 'free', now(), now() + interval '5 min');
   INSERT INTO relay.pairing_code (user_id, pairing_code, instance_id, device_name) VALUES ('u', '123456', 'i', 'n');
   INSERT INTO relay.health_report VALUES ('h1', 'd', 'u', 'ok', NULL, NULL, now());
   INSERT INTO relay.monthly_quota VALUES ('u', '2026-12', 1);
@@ -143,8 +142,7 @@ function firstColumn(table: string): string {
     capsule: 'handshake_id',
     removal_log: 'rule',
     capsule_state: 'pushed_at',
-    handshake: 'initiator_email',
-    token_cache: 'tier',
+    handshake: 'initiator_device_name',
     pairing_code: 'device_name',
     health_report: 'reason',
     monthly_quota: 'used',

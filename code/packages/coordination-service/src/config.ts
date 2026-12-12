@@ -5,6 +5,7 @@
 
 import { readDbKeyFile } from './storageCrypto.js'
 import { loadPgConnectionConfig, RelayDatabaseConfigError, type PgConnectionConfig } from './pgConfig.js'
+import { loadRoutingKeys, RoutingKeyError, type RoutingKeys } from './emailRoute.js'
 
 /**
  * The relay's store. Chosen explicitly (COORD_STORE); there is no fallback from one to the other.
@@ -35,12 +36,20 @@ export interface CoordinationConfig {
    * config (never serialized).
    */
   db_key: Uint8Array
+  /**
+   * Routing keys for e-mail fingerprints (decision D-A), read from COORD_ROUTING_KEY_FILE. Required:
+   * the relay does not start without them. Not enumerable on the loaded config (never serialized).
+   */
+  routing_keys: RoutingKeys
   capsule_retention_days: number
   ws_heartbeat_interval: number
   max_connections: number
   /** Session TTL in seconds — handshakes older than this are purged. */
   session_ttl_seconds: number
-  /** Handshake registry TTL in seconds — stale handshake entries cleaned after this. */
+  /**
+   * Handshake registry retention in seconds. PostgreSQL: a registration is removed this long after
+   * its last use (default 30 days, retention class c). SQLite (until its removal): after creation.
+   */
   handshake_ttl_seconds: number
 }
 
@@ -55,7 +64,7 @@ export function loadConfig(): CoordinationConfig {
   const heartbeat = parseInt(process.env.COORD_WS_HEARTBEAT_INTERVAL ?? '30000', 10)
   const maxConn = parseInt(process.env.COORD_MAX_CONNECTIONS ?? '10000', 10)
   const sessionTtl = parseInt(process.env.COORD_SESSION_TTL_SECONDS ?? '86400', 10) // 24h default
-  const handshakeTtl = parseInt(process.env.COORD_HANDSHAKE_TTL_SECONDS ?? '604800', 10) // 7d default
+  const handshakeTtl = parseInt(process.env.COORD_HANDSHAKE_TTL_SECONDS ?? '2592000', 10) // 30d default
 
   const storeSel = (process.env.COORD_STORE ?? 'sqlite').trim().toLowerCase()
   if (storeSel !== 'sqlite' && storeSel !== 'postgres') {
@@ -65,6 +74,10 @@ export function loadConfig(): CoordinationConfig {
   const dbKey = storeSel === 'sqlite' ? readDbKeyFile(process.env.COORD_DB_KEY_FILE) : new Uint8Array(0)
   // Fail closed: no password file, a readable-by-others file, or no TLS to a remote database.
   const pg = storeSel === 'postgres' ? loadPgConnectionConfig(process.env) : undefined
+  // Fail closed: no routing key file, readable by others, or malformed -> the relay does not start.
+  const keyFile = process.env.COORD_ROUTING_KEY_FILE?.trim()
+  if (!keyFile) throw new RoutingKeyError('COORD_ROUTING_KEY_FILE is not set: the relay needs its routing key file')
+  const routingKeys = loadRoutingKeys(keyFile)
   const replicas = parseInt(process.env.COORD_PG_REPLICAS_EXPECTED ?? '0', 10)
 
   const config = {
@@ -85,7 +98,8 @@ export function loadConfig(): CoordinationConfig {
     max_connections: maxConn,
     session_ttl_seconds: sessionTtl,
     handshake_ttl_seconds: handshakeTtl,
-  } as Omit<CoordinationConfig, 'db_key'> as CoordinationConfig
+  } as Omit<CoordinationConfig, 'db_key' | 'routing_keys'> as CoordinationConfig
   Object.defineProperty(config, 'db_key', { value: dbKey, enumerable: false, writable: false })
+  Object.defineProperty(config, 'routing_keys', { value: routingKeys, enumerable: false, writable: false })
   return config
 }

@@ -13,7 +13,6 @@
 
 import pg from 'pg'
 import type { PoolClient } from 'pg'
-import type { ValidatedIdentity } from './auth.js'
 import type { CallerIdentity, HandshakeEntry, RegisterHandshakeResult } from './handshakeRegistry.js'
 import { issuersForRegistration } from './handshakeRegistry.js'
 import {
@@ -81,7 +80,7 @@ const RETRY_DELAYS_MS = [100, 400, 1_200]
 const ISO = (col: string) => `to_char(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
 
 const HANDSHAKE_COLUMNS = `handshake_id, initiator_user_id, acceptor_user_id,
-  initiator_email, acceptor_email, initiator_device_id, acceptor_device_id,
+  initiator_device_id, acceptor_device_id,
   initiator_device_role, acceptor_device_role, initiator_device_name, acceptor_device_name,
   initiator_iss, acceptor_iss, ${ISO('created_at')} AS created_at`
 
@@ -232,8 +231,8 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       throw new Error(`relay.store_capsule returned an unknown outcome: ${String(outcome)}`)
     },
 
-    async getPendingCapsules(userId: string, email?: string | null, deviceId?: string | null): Promise<PendingCapsule[]> {
-      const recipients = email?.includes('@') ? [userId, email] : [userId]
+    async getPendingCapsules(userId: string, emailRoutes: readonly string[], deviceId?: string | null): Promise<PendingCapsule[]> {
+      const recipients = [userId, ...emailRoutes]
       const dev = typeof deviceId === 'string' && deviceId.trim().length > 0 ? deviceId.trim() : null
       const r = await q<PendingCapsule>(
         `SELECT c.id, c.capsule_json
@@ -277,15 +276,15 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       }
     },
 
-    async acknowledgeCapsules(ids: string[], userId: string, email?: string | null): Promise<number> {
+    async acknowledgeCapsules(ids: string[], userId: string, emailRoutes: readonly string[]): Promise<number> {
       if (ids.length === 0) return 0
-      const recipients = email?.includes('@') ? [userId, email] : [userId]
+      const recipients = [userId, ...emailRoutes]
       const r = await q<{ id: string }>(`SELECT relay.acknowledge_capsules($1::text[], $2::text[]) AS id`, [ids, recipients], true)
       const matched = new Set(r.rows.map((x) => x.id))
       const acknowledged = ids.filter((id) => matched.has(id)).length
       const unauthorized = ids.length - acknowledged
       if (unauthorized > 0) {
-        console.warn('[Coordination] ACK_UNAUTHORIZED', { user_id: userId, capsule_ids: ids, unauthorized })
+        console.warn('[Coordination] ACK_UNAUTHORIZED', { user_id: userId, capsule_count: ids.length, unauthorized })
       }
       return acknowledged
     },
@@ -337,6 +336,20 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       return Number(r.rows[0]?.n ?? 0)
     },
 
+    async cleanupUnmatchedEmailRoutes(ttlSeconds: number): Promise<number> {
+      const r = await q<{ n: number }>(`SELECT relay.remove_unmatched_email_routes($1) AS n`, [Math.floor(ttlSeconds)], true)
+      return Number(r.rows[0]?.n ?? 0)
+    },
+
+    async cleanupRetention(): Promise<number> {
+      let n = 0
+      for (const fn of ['remove_past_quota_months', 'remove_orphaned_health_reports', 'remove_old_removal_log']) {
+        const r = await q<{ n: number }>(`SELECT relay.${fn}() AS n`, [], true)
+        n += Number(r.rows[0]?.n ?? 0)
+      }
+      return n
+    },
+
     // ── monthly quota ─────────────────────────────────────────────────────────────────────
     async getMonthlyUsage(userId: string, monthKey: string): Promise<number> {
       const r = await q<{ used: number }>(
@@ -356,13 +369,11 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
     async registerHandshake(reg: HandshakeRegistration, caller: CallerIdentity): Promise<RegisterHandshakeResult> {
       const { initiatorIss, acceptorIss } = issuersForRegistration(reg.initiatorUserId, reg.acceptorUserId, caller)
       const r = await q<{ outcome: string }>(
-        `SELECT relay.register_handshake($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) AS outcome`,
+        `SELECT relay.register_handshake($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::text[], $15) AS outcome`,
         [
           reg.handshakeId,
           reg.initiatorUserId,
           reg.acceptorUserId,
-          reg.initiatorEmail ?? null,
-          reg.acceptorEmail ?? null,
           reg.initiatorDeviceId ?? null,
           reg.acceptorDeviceId ?? null,
           reg.initiatorDeviceRole ?? null,
@@ -373,13 +384,17 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
           acceptorIss,
           caller?.sub?.trim() || null,
           caller?.iss?.trim() || null,
+          [...(caller?.emailRoutes ?? [])],
+          caller?.emailVerified === true,
         ],
         // The same registration sent twice leaves the same row: safe to repeat.
         true,
       )
       const outcome = r.rows[0]?.outcome
       if (outcome === 'ok') return { ok: true }
-      if (outcome === 'issuer_mismatch') return { ok: false, reason: 'issuer_mismatch' }
+      if (outcome === 'issuer_mismatch' || outcome === 'email_not_verified' || outcome === 'email_route_mismatch') {
+        return { ok: false, reason: outcome }
+      }
       throw new Error(`relay.register_handshake returned an unknown outcome: ${String(outcome)}`)
     },
 
@@ -433,24 +448,6 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
       return r.rows[0] ?? null
     },
 
-    // ── token cache ───────────────────────────────────────────────────────────────────────
-    async getCachedIdentity(tokenHash: string) {
-      const r = await q<{ user_id: string; email: string; tier: string }>(
-        `SELECT user_id, email, tier FROM relay.token_cache WHERE token_hash = $1 AND expires_at > now()`,
-        [tokenHash],
-        true,
-      )
-      const row = r.rows[0]
-      return row ? { userId: row.user_id, email: row.email, tier: row.tier } : null
-    },
-
-    async cacheIdentity(tokenHash: string, identity: ValidatedIdentity, ttlMs: number): Promise<void> {
-      await q(
-        `SELECT relay.cache_identity($1, $2, $3, $4, $5)`,
-        [tokenHash, identity.userId, identity.email, identity.tier, Math.floor(ttlMs)],
-        true,
-      )
-    },
 
     // ── /health ───────────────────────────────────────────────────────────────────────────
     async describeDatabase(): Promise<DatabaseHealth> {

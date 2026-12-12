@@ -8,7 +8,6 @@
  */
 
 import type { CoordinationConfig } from './config.js'
-import type { ValidatedIdentity } from './auth.js'
 import { createStore, type StoreAdapter } from './store.js'
 import type { RelayDatabase } from './storageCrypto.js'
 import { createHandshakeRegistry, type HandshakeRegistryAdapter, type CallerIdentity } from './handshakeRegistry.js'
@@ -80,16 +79,18 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
         })
         return tx()
       }),
-    getPendingCapsules: (userId, email, deviceId) => run(() => store.getPendingCapsules(userId, email, deviceId)),
+    getPendingCapsules: (userId, routes, deviceId) => run(() => store.getPendingCapsules(userId, routes, deviceId)),
     markPushed: (id) => run(() => store.markPushed(id)),
     getCapsuleRelayRoute: (id) => run(() => store.getCapsuleRelayRoute(id)),
-    acknowledgeCapsules: (ids, userId, email) => run(() => store.acknowledgeCapsules(ids, userId, email)),
+    acknowledgeCapsules: (ids, userId, routes) => run(() => store.acknowledgeCapsules(ids, userId, routes)),
     countPending: () => run(() => store.countPending()),
     countPendingForRecipient: (userId) => run(() => store.countPendingForRecipient(userId)),
     getPendingDeviceAggregateForUser: (userId) => run(() => store.getPendingDeviceAggregateForUser(userId)),
     cleanupExpired: () => run(() => store.cleanupExpired()),
     cleanupAcknowledged: () => run(() => store.cleanupAcknowledged()),
     cleanupStaleHandshakes: (ttl) => run(() => store.cleanupStaleHandshakes(ttl)),
+    cleanupUnmatchedEmailRoutes: (ttl) => run(() => store.cleanupUnmatchedEmailRoutes(ttl)),
+    cleanupRetention: () => run(() => store.cleanupRetention()),
 
     getMonthlyUsage: (userId, monthKey) =>
       run(() => {
@@ -107,8 +108,8 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
           r.handshakeId,
           r.initiatorUserId,
           r.acceptorUserId,
-          r.initiatorEmail,
-          r.acceptorEmail,
+          undefined,
+          undefined,
           r.initiatorDeviceId,
           r.acceptorDeviceId,
           r.initiatorDeviceRole,
@@ -128,29 +129,5 @@ export function createSqliteRelayStore(config: CoordinationConfig): SqliteRelayS
       run(() => pairingCodeRegistry.registerPairingCode(userId, instanceId, code, name)),
     resolvePairingCode: (userId, code) => run(() => pairingCodeRegistry.resolvePairingCode(userId, code)),
 
-    getCachedIdentity: (tokenHash) =>
-      run(() => {
-        const row = store
-          .getDb()
-          .prepare(
-            `SELECT user_id, email, tier FROM coordination_token_cache
-             WHERE token_hash = ? AND expires_at > ?`,
-          )
-          .get(tokenHash, new Date().toISOString()) as { user_id: string; email: string; tier: string } | undefined
-        return row ? { userId: row.user_id, email: row.email, tier: row.tier } : null
-      }),
-    cacheIdentity: (tokenHash: string, identity: ValidatedIdentity, ttlMs: number) =>
-      run(() => {
-        const now = new Date()
-        const expires = new Date(now.getTime() + ttlMs).toISOString()
-        store
-          .getDb()
-          .prepare(
-            `INSERT INTO coordination_token_cache (token_hash, user_id, email, tier, validated_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, email=excluded.email, tier=excluded.tier, validated_at=excluded.validated_at, expires_at=excluded.expires_at`,
-          )
-          .run(tokenHash, identity.userId, identity.email, identity.tier, now.toISOString(), expires)
-      }),
   }
 }

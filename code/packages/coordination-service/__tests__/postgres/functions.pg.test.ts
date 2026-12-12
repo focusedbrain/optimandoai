@@ -104,7 +104,8 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL functions and invariants', () =>
     await withClient(db.owner, async (c) => {
       await c.query(`UPDATE relay.capsule SET received_at = now() - interval '9 days', expires_at = now() - interval '1 day' WHERE id = $1`, [expired])
       await c.query(`UPDATE relay.capsule_state SET acknowledged_at = now() - interval '2 hours' WHERE capsule_id = $1`, [acked])
-      await c.query(`INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, created_at) VALUES ('h-old', 'a', 'b', now() - interval '8 days'), ('h-new', 'a', 'b', now())`)
+      // Retention counts from the last use, in whole days (decided: 30 days after last use).
+      await c.query(`INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, created_at, last_used_day) VALUES ('h-old', 'a', 'b', now() - interval '40 days', current_date - 8), ('h-new', 'a', 'b', now() - interval '40 days', current_date)`)
     })
     expect((await app.query(`SELECT relay.remove_expired_capsules() AS n`)).rows[0].n).toBe(1)
     expect((await app.query(`SELECT relay.remove_acknowledged_capsules() AS n`)).rows[0].n).toBe(1)
@@ -119,7 +120,7 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL functions and invariants', () =>
     expect(log.rows).toEqual([
       { table_name: 'capsule', row_key: expired, rule: 'expired' },
       { table_name: 'capsule', row_key: acked, rule: 'acknowledged_1h' },
-      { table_name: 'handshake', row_key: 'h-old', rule: 'created_before_ttl' },
+      { table_name: 'handshake', row_key: 'h-old', rule: 'unused_for_ttl' },
     ])
   })
 
@@ -156,7 +157,7 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL functions and invariants', () =>
     const reg = (iss: string) =>
       app
         .query(
-          `SELECT relay.register_handshake($1, 'alice', 'bob', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, $2, NULL, 'alice', $2) AS o`,
+          `SELECT relay.register_handshake($1, 'alice', 'bob', NULL, NULL, NULL, NULL, NULL, NULL, $2, NULL, 'alice', $2, NULL, false) AS o`,
           [hs, iss],
         )
         .then((r) => r.rows[0].o as string)

@@ -65,6 +65,9 @@ ENV COORD_DB_PATH=/data/coordination.db
 # The database key: a podman secret mounted read-only for the relay user (deploy-podman.sh).
 # Not in the image. Without it the relay refuses to start.
 ENV COORD_DB_KEY_FILE=/run/secrets/coord_db_key
+# The routing key file (decision D-A: e-mail fingerprints), a podman secret too. Without it the
+# relay refuses to start.
+ENV COORD_ROUTING_KEY_FILE=/run/secrets/coord_routing_keys
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD node -e "const p=process.env.COORD_PORT||51249;fetch('http://127.0.0.1:'+p+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

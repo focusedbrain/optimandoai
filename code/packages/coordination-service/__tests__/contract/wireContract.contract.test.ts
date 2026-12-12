@@ -5,7 +5,8 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { startRelay, get, connect, token, uid, crossHandshake, postCapsule, v4Capsule, type Relay } from './harness'
 
-const PINNED_WIRE_CONTRACT_VERSION = 1
+// 2: decision D-A (e-mail fingerprints; see emailRoute.contract.test.ts).
+const PINNED_WIRE_CONTRACT_VERSION = 2
 
 let relay: Relay
 beforeAll(async () => {

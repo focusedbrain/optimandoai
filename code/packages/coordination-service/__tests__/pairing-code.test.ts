@@ -18,6 +18,7 @@ import http from 'http'
 import https from 'https'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
+import { routingKeysForTests } from './routingKeysForTests.js'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -37,6 +38,7 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     max_connections: 10000,
     session_ttl_seconds: 86400,
     handshake_ttl_seconds: 604800,
+    routing_keys: routingKeysForTests(),
   }
   return { ...base, ...overrides }
 }
@@ -117,8 +119,7 @@ describe('coordination-service: pairing codes', () => {
     const d = relay.store.getDb()
     if (d) {
       d.exec(
-        'DELETE FROM coordination_pairing_codes; ' +
-          'DELETE FROM coordination_token_cache;',
+        'DELETE FROM coordination_pairing_codes;',
       )
     }
   })

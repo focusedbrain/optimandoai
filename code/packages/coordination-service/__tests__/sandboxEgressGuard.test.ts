@@ -7,6 +7,7 @@ import https from 'https'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
+import { routingKeysForTests } from './routingKeysForTests.js'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -41,6 +42,7 @@ function makeConfig(): CoordinationConfig {
     max_connections: 10000,
     session_ttl_seconds: 86400,
     handshake_ttl_seconds: 604800,
+    routing_keys: routingKeysForTests(),
   }
 }
 
@@ -194,7 +196,7 @@ describe('coordination /beap/capsule — sandbox egress backstop (P2)', () => {
     const d = relay.store.getDb()
     if (d) {
       d.exec(
-        'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports; DELETE FROM coordination_token_cache;',
+        'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports;',
       )
     }
   })

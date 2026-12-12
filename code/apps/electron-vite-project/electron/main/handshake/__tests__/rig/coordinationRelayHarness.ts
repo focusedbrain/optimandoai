@@ -18,6 +18,7 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 import type { CoordinationConfig } from '../../../../../../../packages/coordination-service/src/config'
 import { createServer } from '../../../../../../../packages/coordination-service/src/server'
+import { makeRoutingKeys } from '../../../../../../../packages/coordination-service/src/emailRoute'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -63,6 +64,8 @@ function makeConfig(dbPath: string, dbKey: Uint8Array, port: number): Coordinati
     max_connections: 10000,
     session_ttl_seconds: 86400,
     handshake_ttl_seconds: 604800,
+    // Decision D-A: the relay's e-mail fingerprint key (one fixed test key).
+    routing_keys: makeRoutingKeys(1, new Map([[1, Buffer.alloc(32, 0x5a)]])),
   }
 }
 
@@ -128,7 +131,7 @@ export async function startRelayHarness(): Promise<RelayHarness> {
       const d = current.relay.store.getDb()
       if (d) {
         d.exec(
-          'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports; DELETE FROM coordination_token_cache; DELETE FROM coordination_pairing_codes;',
+          'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports; DELETE FROM coordination_pairing_codes;',
         )
       }
     },

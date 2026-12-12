@@ -15,6 +15,7 @@ import type { CoordinationConfig } from '../../src/config.js'
 import { createContractStore, type ContractStore } from './storeBackend.js'
 import { toV4Wire } from '../../../ingestion-core/test-fixtures/handshakeV4Wire'
 import { syntheticQBeapV3 } from '../../../ingestion-core/test-fixtures/beapV3Wire'
+import { routingKeysForTests } from '../routingKeysForTests.js'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -51,6 +52,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     max_connections: opts.maxConnections ?? 10_000,
     session_ttl_seconds: 86_400,
     handshake_ttl_seconds: 604_800,
+    routing_keys: routingKeysForTests(),
     ...store.config,
   } as unknown as CoordinationConfig
 

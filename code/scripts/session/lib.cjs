@@ -25,6 +25,20 @@ const RELAY_KEY_FILE = path.join(os.homedir(), '.wrdesk-relay-xmachine.key')
  */
 const RELAY_STORE = (process.env.WRDESK_RELAY_STORE || 'sqlite').trim().toLowerCase()
 
+/**
+ * Routing key file of the LAN relay (decision D-A: e-mail fingerprints): JSON, one 32-byte key,
+ * created once, readable by this user only. Never printed.
+ */
+const RELAY_ROUTING_KEY_FILE = path.join(os.homedir(), '.wrdesk-relay-xmachine-routing.json')
+
+function ensureRelayRoutingKeyFile() {
+  if (!fs.existsSync(RELAY_ROUTING_KEY_FILE)) {
+    const body = JSON.stringify({ active: 1, keys: { 1: crypto.randomBytes(32).toString('base64') } })
+    fs.writeFileSync(RELAY_ROUTING_KEY_FILE, body, { mode: 0o600, flag: 'wx' })
+  }
+  return RELAY_ROUTING_KEY_FILE
+}
+
 function ensureRelayKeyFile() {
   if (!fs.existsSync(RELAY_KEY_FILE)) {
     fs.writeFileSync(RELAY_KEY_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' })
@@ -197,6 +211,7 @@ function startRelay() {
       ELECTRON_RUN_AS_NODE: '1',
       COORD_PORT: String(RELAY_PORT),
       COORD_HOST: '0.0.0.0',
+      COORD_ROUTING_KEY_FILE: ensureRelayRoutingKeyFile(),
       ...prepareRelayPostgres({ coordPkg: COORD_PKG, electronBin }),
     }
   } else {
@@ -209,6 +224,7 @@ function startRelay() {
       COORD_HOST: '0.0.0.0',
       COORD_DB_PATH: RELAY_DB,
       COORD_DB_KEY_FILE: keyFile,
+      COORD_ROUTING_KEY_FILE: ensureRelayRoutingKeyFile(),
     }
     // The relay opens only an encrypted database: encrypt a plaintext one left by an older build.
     const migrate = spawnSync(electronBin, [path.join(COORD_PKG, 'dist', 'dbStorageCli.js'), 'migrate'], {

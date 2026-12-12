@@ -9,6 +9,7 @@ import { createServer } from '../../src/server.js'
 import type { CoordinationConfig } from '../../src/config.js'
 import { expectedSchemaVersion } from '../../src/pgMigrations.js'
 import { createTestDatabase, pgTestAvailable, withClient, type TestDatabase } from './pgTestDb'
+import { routingKeysForTests } from '../routingKeysForTests.js'
 
 // Test tokens and no JWKS fetch (as in the contract harness).
 process.env.COORD_TEST_MODE = '1'
@@ -48,6 +49,7 @@ describe.skipIf(!pgTestAvailable())('PostgreSQL /health', () => {
       max_connections: 100,
       session_ttl_seconds: 86_400,
       handshake_ttl_seconds: 604_800,
+      routing_keys: routingKeysForTests(),
     } as unknown as CoordinationConfig
     relay = await createServer(config)
     await new Promise<void>((r) => relay.server.listen(0, '127.0.0.1', () => r()))

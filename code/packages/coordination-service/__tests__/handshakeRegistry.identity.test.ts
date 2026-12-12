@@ -34,8 +34,6 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   handshake_id TEXT PRIMARY KEY,
   initiator_user_id TEXT NOT NULL,
   acceptor_user_id TEXT NOT NULL,
-  initiator_email TEXT,
-  acceptor_email TEXT,
   initiator_device_id TEXT,
   acceptor_device_id TEXT,
   initiator_device_role TEXT,
@@ -44,7 +42,8 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   acceptor_device_name TEXT,
   initiator_iss TEXT,
   acceptor_iss TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  last_used_day TEXT
 );
 `
 

@@ -13,6 +13,7 @@
 #   (bash keeps executing the file it opened; without this the first deploy after a change to
 #   this script would still run the old version)
 # - creates the relay database key once (podman secret, root-only, never printed)
+# - creates the relay routing key file once (podman secret, root-only, never printed; decision D-A)
 # - encrypts an existing plaintext relay database once (one-time migration: backup first, row
 #   counts per table verified, atomic swap, automatic restore if verification fails)
 # - backs up the relay database while the container is stopped (encrypted copies only)
@@ -60,6 +61,11 @@ DATA_VOLUME="beap-coordination-data"
 # Mounted into the container at /run/secrets/${DB_KEY_TARGET}, mode 0400, owned by the relay user.
 DB_KEY_SECRET="beap-coordination-db-key"
 DB_KEY_TARGET="coord_db_key"
+# Relay routing keys (decision D-A: e-mail fingerprints): JSON {"active":1,"keys":{"1":"<base64>"}}
+# in a podman secret, created once, mounted like the database key. Not in the database or its
+# backups. Rotation: add a version and make it active; drop the old one 7 days later.
+ROUTING_KEY_SECRET="beap-coordination-routing-keys"
+ROUTING_KEY_TARGET="coord_routing_keys"
 DB_STORAGE_CLI="packages/coordination-service/dist/dbStorageCli.js"
 MIGRATED_THIS_DEPLOY=0
 MIGRATION_BACKUP=""
@@ -205,6 +211,14 @@ key_secret_mount() {
   echo "${DB_KEY_SECRET},type=mount,target=${DB_KEY_TARGET},uid=${uid},gid=${gid},mode=0400"
 }
 
+routing_key_secret_mount() {
+  local image="$1"
+  local uid gid
+  uid="$(podman run --rm --entrypoint id "$image" -u)" || return 1
+  gid="$(podman run --rm --entrypoint id "$image" -g)" || return 1
+  echo "${ROUTING_KEY_SECRET},type=mount,target=${ROUTING_KEY_TARGET},uid=${uid},gid=${gid},mode=0400"
+}
+
 # Storage commands of the relay (dbStorageCli.js) in a one-off container: same volume, same key.
 db_storage() {
   local image="$1"
@@ -222,8 +236,9 @@ db_storage() {
 
 run_container() {
   local image="$1"
-  local mount
+  local mount routing_mount
   mount="$(key_secret_mount "$image")" || return 1
+  routing_mount="$(routing_key_secret_mount "$image")" || return 1
 
   podman run -d \
     --name "$CONTAINER" \
@@ -231,10 +246,12 @@ run_container() {
     -p "${PORT}:${PORT}" \
     -v "${DATA_VOLUME}:/data" \
     --secret "$mount" \
+    --secret "$routing_mount" \
     -e COORD_HOST=0.0.0.0 \
     -e COORD_PORT="$PORT" \
     -e COORD_DB_PATH=/data/coordination.db \
     -e COORD_DB_KEY_FILE="/run/secrets/${DB_KEY_TARGET}" \
+    -e COORD_ROUTING_KEY_FILE="/run/secrets/${ROUTING_KEY_TARGET}" \
     -e COORD_OIDC_ISSUER="$OIDC_ISSUER" \
     -e COORD_OIDC_JWKS_URL="$OIDC_JWKS_URL" \
     -e COORD_OIDC_AUDIENCE="$OIDC_AUDIENCE" \
@@ -385,6 +402,17 @@ else
   ( umask 077; head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' | podman secret create "$DB_KEY_SECRET" - >/dev/null ) \
     || fail "Could not create the database key secret ${DB_KEY_SECRET}."
   log "Database key secret created. Keep an offline copy: without it the relay database cannot be read."
+fi
+
+# --- Relay routing keys (created once, never printed) ---
+if podman secret inspect "$ROUTING_KEY_SECRET" >/dev/null 2>&1; then
+  log "Routing key secret present: ${ROUTING_KEY_SECRET} (value not shown)"
+else
+  log "Creating routing key secret ${ROUTING_KEY_SECRET}: 32 random bytes from /dev/urandom (value not shown)..."
+  ( umask 077; printf '{"active":1,"keys":{"1":"%s"}}' "$(head -c 32 /dev/urandom | base64 -w0)" \
+      | podman secret create "$ROUTING_KEY_SECRET" - >/dev/null ) \
+    || fail "Could not create the routing key secret ${ROUTING_KEY_SECRET}."
+  log "Routing key secret created. Losing it only stops delivery to parties not yet matched by account (at most 7 days)."
 fi
 
 # --- Validate pnpm-workspace.yaml allowBuilds ---

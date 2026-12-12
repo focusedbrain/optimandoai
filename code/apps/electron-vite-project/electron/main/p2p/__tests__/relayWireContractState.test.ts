@@ -7,6 +7,7 @@ import {
   relayWireContractRefusal,
   resetRelayWireContractForTests,
 } from '../relayWireContractState'
+import { RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED } from '@repo/ingestion-core'
 
 beforeEach(() => resetRelayWireContractForTests())
 
@@ -22,7 +23,7 @@ describe('relay wire contract state', () => {
     expect(relayWireContractDiagnostics()).toMatchObject({
       relay_commit: 'abc123',
       relay_wire_contract_version: 1,
-      app_wire_contract_versions: [1],
+      app_wire_contract_versions: [...RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED],
       relay_wire_contract_mismatch: null,
     })
     expect(recordRelayWireContract(undefined, undefined, 'health')).toBe(true)
@@ -33,7 +34,9 @@ describe('relay wire contract state', () => {
     expect(recordRelayWireContract(0, 'old', 'ws_hello')).toBe(false)
     const r = relayWireContractRefusal()
     expect(r?.code).toBe('relay_wire_contract_mismatch')
-    expect(r?.message).toMatch(/wire contract version 0; this app supports version 1\. The relay has to be updated/)
+    expect(r?.message).toContain(
+      `wire contract version 0; this app supports version ${RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED.join(', ')}. The relay has to be updated`,
+    )
     expect(r?.message).not.toMatch(/signature|round.trip|no host/i)
     expect(relayWireContractDiagnostics().relay_wire_contract_mismatch).toBe(r?.message)
     noteRelaySessionStarted()

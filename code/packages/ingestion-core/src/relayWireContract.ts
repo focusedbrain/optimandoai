@@ -14,11 +14,20 @@
  * has to be updated. It is never reported as a signature error, a round-trip error or "no host".
  */
 
-/** The version this relay build serves. */
-export const RELAY_WIRE_CONTRACT_VERSION = 1
+/**
+ * The version this relay build serves.
+ *   1: the contract pinned when versioning was added.
+ *   2: decision D-A. A user id sent as an e-mail address is stored as its keyed fingerprint and
+ *      reached only through a verified address; new refusals 400 invalid_email_route,
+ *      403 email_route_mismatch and 403 email_not_verified on /beap/register-handshake.
+ */
+export const RELAY_WIRE_CONTRACT_VERSION = 2
 
-/** The versions this client build can talk to. */
-export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1]
+/**
+ * The versions this client build can talk to. The client sends nothing that version 1 refused, and
+ * reads the new refusals of version 2 as a failed registration.
+ */
+export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2]
 
 /** Type of the first frame of every relay WebSocket session. */
 export const RELAY_HELLO_FRAME_TYPE = 'relay_hello'

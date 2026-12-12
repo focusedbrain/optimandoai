@@ -9,6 +9,7 @@ import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
 import { syntheticQBeapV3 } from '../../ingestion-core/test-fixtures/beapV3Wire'
+import { routingKeysForTests } from './routingKeysForTests.js'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -85,6 +86,7 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     max_connections: 10000,
     session_ttl_seconds: 86400,
     handshake_ttl_seconds: 604800,
+    routing_keys: routingKeysForTests(),
   }
   return { ...base, ...overrides }
 }
@@ -180,7 +182,7 @@ describe('coordination-service', () => {
     const d = relay.store.getDb()
     if (d) {
       d.exec(
-        'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports; DELETE FROM coordination_token_cache;',
+        'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports;',
       )
     }
   })
@@ -1059,8 +1061,9 @@ describe('coordination-service', () => {
     })
 
     const db = relay!.store.getDb()
-    const oldDate = new Date(Date.now() - (config.handshake_ttl_seconds + 1) * 1000).toISOString()
-    db.prepare(`UPDATE coordination_handshake_registry SET created_at = ? WHERE handshake_id = ?`).run(oldDate, hsId)
+    // Retention counts from the last use (registration, capsule, health report), in whole days.
+    const oldDate = new Date(Date.now() - (config.handshake_ttl_seconds + 86_400) * 1000).toISOString()
+    db.prepare(`UPDATE coordination_handshake_registry SET created_at = ?, last_used_day = ? WHERE handshake_id = ?`).run(oldDate, oldDate.slice(0, 10), hsId)
 
     const before = db.prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`).get(hsId) as { c: number }
     expect(before?.c ?? 0).toBe(1)

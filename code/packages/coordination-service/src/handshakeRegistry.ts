@@ -12,13 +12,12 @@
 
 import { fullClaimIdentityMatch } from '@repo/ingestion-core'
 import type { StoreAdapter } from './store.js'
+import { isEmailRoute } from './emailRoute.js'
 
 export interface HandshakeEntry {
   handshake_id: string
   initiator_user_id: string
   acceptor_user_id: string
-  initiator_email: string | null
-  acceptor_email: string | null
   initiator_device_id: string | null
   acceptor_device_id: string | null
   /** Optional audit / ops (same-principal internal) */
@@ -38,11 +37,42 @@ export type RecipientRoute = { userId: string; deviceId: string | null }
 export interface CallerIdentity {
   sub: string
   iss: string
+  /** Fingerprints of the caller's verified address (D-A); empty when it has none. */
+  emailRoutes?: readonly string[]
+  emailVerified?: boolean
 }
 
 export type RegisterHandshakeResult =
   | { ok: true }
-  | { ok: false; reason: 'issuer_mismatch' }
+  | { ok: false; reason: 'issuer_mismatch' | 'email_not_verified' | 'email_route_mismatch' }
+
+/**
+ * Decision D-A: the value a registration leaves on one side of a row.
+ * - An e-mail route (fingerprint) is replaced by an account id. When the caller claims that side as
+ *   its own account, its verified address must have that fingerprint; otherwise a typed refusal.
+ * - An account id is never replaced by an e-mail route (the route is dropped).
+ * - Otherwise the new value wins, as before.
+ */
+export function resolveRegisteredSide(
+  existing: string | null | undefined,
+  incoming: string,
+  caller: CallerIdentity | undefined,
+):
+  | { ok: true; value: string; matchedEmailRoute: boolean }
+  | { ok: false; reason: 'email_not_verified' | 'email_route_mismatch' } {
+  if (!existing || existing === incoming) return { ok: true, value: incoming, matchedEmailRoute: false }
+  const existingIsRoute = isEmailRoute(existing)
+  const incomingIsRoute = isEmailRoute(incoming)
+  if (!existingIsRoute && incomingIsRoute) return { ok: true, value: existing, matchedEmailRoute: false }
+  if (existingIsRoute && !incomingIsRoute) {
+    if (caller?.sub && incoming === caller.sub) {
+      if (!caller.emailVerified) return { ok: false, reason: 'email_not_verified' }
+      if (!caller.emailRoutes?.includes(existing)) return { ok: false, reason: 'email_route_mismatch' }
+    }
+    return { ok: true, value: incoming, matchedEmailRoute: true }
+  }
+  return { ok: true, value: incoming, matchedEmailRoute: false }
+}
 
 /**
  * Full-claim check of an authenticated caller against one registry side.
@@ -168,7 +198,9 @@ export interface HandshakeRegistryAdapter {
     handshakeId: string,
     initiatorUserId: string,
     acceptorUserId: string,
+    /** Ignored: the relay never stores an e-mail address (D-A). Kept for the positional signature until SQLite is removed. */
     initiatorEmail?: string,
+    /** Ignored, see initiatorEmail. */
     acceptorEmail?: string,
     initiatorDeviceId?: string,
     acceptorDeviceId?: string,
@@ -252,23 +284,31 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
           return { ok: false, reason: 'issuer_mismatch' }
         }
       }
+      void initiatorEmail
+      void acceptorEmail
+      // D-A: an e-mail route is replaced by an account id only for the matching verified address.
+      const existing = this.getHandshake(handshakeId)
+      const ini = resolveRegisteredSide(existing?.initiator_user_id, initiatorUserId, callerIdentity)
+      if (!ini.ok) return { ok: false, reason: ini.reason }
+      const acc = resolveRegisteredSide(existing?.acceptor_user_id, acceptorUserId, callerIdentity)
+      if (!acc.ok) return { ok: false, reason: acc.reason }
+      initiatorUserId = ini.value
+      acceptorUserId = acc.value
 
       db.prepare(
         `INSERT INTO coordination_handshake_registry (
            handshake_id, initiator_user_id, acceptor_user_id,
-           initiator_email, acceptor_email,
            initiator_device_id, acceptor_device_id,
            initiator_device_role, acceptor_device_role,
            initiator_device_name, acceptor_device_name,
            initiator_iss, acceptor_iss,
-           created_at
+           created_at, last_used_day
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(handshake_id) DO UPDATE SET
            initiator_user_id = COALESCE(excluded.initiator_user_id, coordination_handshake_registry.initiator_user_id),
            acceptor_user_id = COALESCE(excluded.acceptor_user_id, coordination_handshake_registry.acceptor_user_id),
-           initiator_email = COALESCE(excluded.initiator_email, coordination_handshake_registry.initiator_email),
-           acceptor_email = COALESCE(excluded.acceptor_email, coordination_handshake_registry.acceptor_email),
+           last_used_day = excluded.last_used_day,
            initiator_device_id = COALESCE(excluded.initiator_device_id, coordination_handshake_registry.initiator_device_id),
            acceptor_device_id = COALESCE(excluded.acceptor_device_id, coordination_handshake_registry.acceptor_device_id),
            initiator_device_role = COALESCE(excluded.initiator_device_role, coordination_handshake_registry.initiator_device_role),
@@ -281,8 +321,6 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
         handshakeId,
         initiatorUserId,
         acceptorUserId,
-        initiatorEmail ?? null,
-        acceptorEmail ?? null,
         initiatorDeviceId ?? null,
         acceptorDeviceId ?? null,
         initiatorDeviceRole ?? null,
@@ -292,6 +330,7 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
         initiatorIss,
         acceptorIss,
         now,
+        now.slice(0, 10),
       )
       return { ok: true }
     },
@@ -300,7 +339,7 @@ export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryA
       const db = store.getDb()
       const row = db.prepare(
         `SELECT handshake_id, initiator_user_id, acceptor_user_id,
-                initiator_email, acceptor_email,
+                
                 initiator_device_id, acceptor_device_id,
                 initiator_device_role, acceptor_device_role,
                 initiator_device_name, acceptor_device_name,

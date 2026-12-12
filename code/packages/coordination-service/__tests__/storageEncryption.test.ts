@@ -33,6 +33,7 @@ import {
   migrateRelayDbToEncrypted,
   removePlaintextBackups,
 } from '../src/dbEncryptionMigration.js'
+import { routingKeysForTests, TEST_ROUTING_KEY } from './routingKeysForTests.js'
 
 const require = createRequire(import.meta.url)
 const Driver = require('better-sqlite3-multiple-ciphers') as typeof import('better-sqlite3-multiple-ciphers').default
@@ -59,6 +60,7 @@ function config(overrides: Partial<CoordinationConfig> = {}): CoordinationConfig
     max_connections: 100,
     session_ttl_seconds: 86_400,
     handshake_ttl_seconds: 604_800,
+    routing_keys: routingKeysForTests(),
     ...overrides,
   }
 }
@@ -119,10 +121,16 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'coord-enc-'))
   dbPath = join(dir, 'coordination.db')
   key = randomBytes(32)
+  // loadConfig also needs the routing key file (decision D-A); its own tests are in emailRoute.test.ts.
+  // (in its own folder: some tests list the database folder)
+  const rk = join(mkdtempSync(join(tmpdir(), 'coord-rk-')), 'routing-keys.json')
+  writeFileSync(rk, JSON.stringify({ active: 1, keys: { '1': TEST_ROUTING_KEY.toString('base64') } }), { mode: 0o600 })
+  process.env.COORD_ROUTING_KEY_FILE = rk
 })
 
 afterEach(() => {
   delete process.env.COORD_DB_KEY_FILE
+  delete process.env.COORD_ROUTING_KEY_FILE
 })
 
 describe('relay starts with a key: storage encrypted at rest', () => {

@@ -59,6 +59,7 @@ stay on SQLite: they read the relay's SQLite tables directly.
 | `u0000Field.contract.test.ts` | Decision F6: U+0000 in a stored or looked-up field gives 400. |
 | `wireContract.contract.test.ts` | S3.1: `wire_contract_version` in `/health`; `relay_hello` is the first frame of every WebSocket session. The harness keeps `relay_hello` apart from `frames`. |
 | `monthlyQuota.contract.test.ts` | Decision F5: the monthly quota is kept in the store and survives a restart. |
+| `emailRoute.contract.test.ts` | Decision D-A: a side named by its e-mail address is stored as a fingerprint, reached through a verified address, taken over only by the matching account; typed refusals. |
 | `knownDefects.contract.test.ts` | Known defects of today's relay. They are recorded, not fixed. |
 
 ## Wire contract version
@@ -69,6 +70,9 @@ this suite; `node scripts/relay-wire-contract.cjs check` (run in the pre-commit 
 contract file changes without a version change, or the version changes without a change here.
 When a contract file changed but the wire did not, record that decision with
 `node scripts/relay-wire-contract.cjs accept --reason "..."`.
+
+Versions: 1 when versioning was added; 2 for decision D-A (e-mail fingerprints, new typed
+refusals on `/beap/register-handshake`).
 
 ## Delivery semantics pinned here
 

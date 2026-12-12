@@ -5,8 +5,8 @@
 
 import * as jose from 'jose'
 import { createHash } from 'node:crypto'
-import type { RelayStore } from './relayStore.js'
 import { resolveRelayTier } from './tierResolution.js'
+import { normalizeEmailForRouting, type RoutingKeys } from './emailRoute.js'
 
 // Production startup guard — refuse to run with TEST_MODE in production
 if (process.env.COORD_TEST_MODE === '1') {
@@ -25,11 +25,19 @@ export interface ValidatedIdentity {
    * `userId` (sub) alone across realms.
    */
   iss: string
-  email: string
+  /**
+   * Fingerprints of the caller's address under every routing key version (decision D-A), empty when
+   * the identity provider reports no verified address. The address itself is not kept.
+   */
+  emailRoutes: readonly string[]
+  /** Whether the token carried an address the identity provider reports as verified. */
+  emailVerified: boolean
   tier: string
 }
 
+/** Validated identities are cached in memory only (one relay instance, F5); never in the database. */
 const CACHE_TTL_MS = 5 * 60 * 1000
+const CACHE_MAX_ENTRIES = 10_000
 
 /**
  * Increment when the identity/tier-resolution algorithm changes.
@@ -50,10 +58,18 @@ export interface AuthAdapter {
 }
 
 export function createAuth(
-  store: Pick<RelayStore, 'getCachedIdentity' | 'cacheIdentity'>,
   config: { oidc_issuer: string; oidc_jwks_url: string; oidc_audience: string | null },
+  routingKeys: RoutingKeys,
 ): AuthAdapter {
   let jwksCache: jose.JWTVerifyGetKey | null = null
+  const cache = new Map<string, { identity: ValidatedIdentity; until: number }>()
+
+  /** Fingerprints of a verified address; nothing for a missing, unverified or malformed one. */
+  function emailRoutesFor(address: unknown, verified: boolean): { emailRoutes: string[]; emailVerified: boolean } {
+    if (!verified) return { emailRoutes: [], emailVerified: false }
+    const n = normalizeEmailForRouting(address)
+    return n.ok ? { emailRoutes: routingKeys.candidates(n.value), emailVerified: true } : { emailRoutes: [], emailVerified: false }
+  }
 
   async function fetchJwks(jwksUrl: string): Promise<jose.JWTVerifyGetKey> {
     const res = await fetch(jwksUrl)
@@ -75,14 +91,26 @@ export function createAuth(
     return createHash('sha256').update(`v${RESOLVER_VERSION}:${config.oidc_issuer}:${token}`).digest('hex')
   }
 
-  async function getCachedIdentity(tokenHashVal: string): Promise<ValidatedIdentity | null> {
-    try {
-      const row = await store.getCachedIdentity(tokenHashVal)
-      if (!row) return null
-      return { userId: row.userId, iss: config.oidc_issuer, email: row.email, tier: row.tier }
-    } catch {
+  function getCachedIdentity(tokenHashVal: string): ValidatedIdentity | null {
+    const hit = cache.get(tokenHashVal)
+    if (!hit) return null
+    if (hit.until <= Date.now()) {
+      cache.delete(tokenHashVal)
       return null
     }
+    return hit.identity
+  }
+
+  function cacheIdentity(tokenHashVal: string, identity: ValidatedIdentity, expUnixSeconds: unknown): void {
+    const exp = typeof expUnixSeconds === 'number' ? expUnixSeconds * 1000 : Infinity
+    const until = Math.min(Date.now() + CACHE_TTL_MS, exp)
+    if (until <= Date.now()) return
+    if (cache.size >= CACHE_MAX_ENTRIES) {
+      const now = Date.now()
+      for (const [k, v] of cache) if (v.until <= now) cache.delete(k)
+      while (cache.size >= CACHE_MAX_ENTRIES) cache.delete(cache.keys().next().value as string)
+    }
+    cache.set(tokenHashVal, { identity, until })
   }
 
   return {
@@ -96,11 +124,12 @@ export function createAuth(
         const parts = token.slice(5).split('-')
         const userId = parts[0] || 'test-user'
         const tier = parts[1] || 'pro'
-        return { userId, iss: config.oidc_issuer, email: `${userId}@test.com`, tier }
+        // Test identities carry a verified address <user>@test.com.
+        return { userId, iss: config.oidc_issuer, ...emailRoutesFor(`${userId}@test.com`, true), tier }
       }
 
       const hash = tokenHash(token)
-      const cached = await getCachedIdentity(hash)
+      const cached = getCachedIdentity(hash)
       if (cached) return cached
 
       try {
@@ -114,20 +143,18 @@ export function createAuth(
         const tier = resolveRelayTier(payload as Record<string, unknown>)
 
         if (!sub || typeof sub !== 'string') return null
+        // U+0000 in an identity field is not accepted (F6).
+        if ([sub, email, tier].some((v) => typeof v === 'string' && v.includes('\u0000'))) return null
 
         const identity: ValidatedIdentity = {
           userId: sub,
           // jwtVerify enforced issuer === config.oidc_issuer above.
           iss: config.oidc_issuer,
-          email: email || (payload.preferred_username as string) || sub,
+          // D-A: only an address the identity provider reports as verified routes anything.
+          ...emailRoutesFor(email, payload.email_verified === true),
           tier,
         }
-        // U+0000 cannot be stored in the token cache on every store (F6): such a token is not accepted.
-        if ([identity.userId, identity.email, identity.tier].some((v) => typeof v === 'string' && v.includes('\u0000'))) {
-          return null
-        }
-
-        await store.cacheIdentity(hash, identity, CACHE_TTL_MS)
+        cacheIdentity(hash, identity, payload.exp)
         return identity
       } catch {
         return null

@@ -6,7 +6,6 @@
  * never compose a check and a write out of two calls.
  */
 
-import type { ValidatedIdentity } from './auth.js'
 import type { HandshakeEntry, RegisterHandshakeResult, CallerIdentity } from './handshakeRegistry.js'
 import type { PairingCodeEntry, RegisterResult } from './pairingCodeRegistry.js'
 
@@ -59,8 +58,6 @@ export interface HandshakeRegistration {
   handshakeId: string
   initiatorUserId: string
   acceptorUserId: string
-  initiatorEmail?: string
-  acceptorEmail?: string
   initiatorDeviceId?: string
   acceptorDeviceId?: string
   initiatorDeviceRole?: string
@@ -105,17 +102,21 @@ export interface RelayStore {
   // ── capsules ──────────────────────────────────────────────────────────────
   storeCapsule(input: StoreCapsuleInput): Promise<StoreCapsuleResult>
   /** Unacknowledged, unexpired capsules for a recipient (and device), oldest first. */
-  getPendingCapsules(userId: string, email?: string | null, deviceId?: string | null): Promise<PendingCapsule[]>
+  getPendingCapsules(userId: string, emailRoutes: readonly string[], deviceId?: string | null): Promise<PendingCapsule[]>
   markPushed(id: string): Promise<void>
   getCapsuleRelayRoute(id: string): Promise<CapsuleRelayRoute | null>
-  /** Acknowledge capsules addressed to this recipient; returns how many matched. */
-  acknowledgeCapsules(ids: string[], userId: string, email?: string | null): Promise<number>
+  /** Acknowledge capsules addressed to this recipient (account id or one of its e-mail routes); returns how many matched. */
+  acknowledgeCapsules(ids: string[], userId: string, emailRoutes: readonly string[]): Promise<number>
   countPending(): Promise<number>
   countPendingForRecipient(recipientUserId: string): Promise<number>
   getPendingDeviceAggregateForUser(userId: string): Promise<Array<{ recipient_device_id: string | null; count: number }>>
   cleanupExpired(): Promise<number>
   cleanupAcknowledged(): Promise<number>
   cleanupStaleHandshakes(ttlSeconds: number): Promise<number>
+  /** Remove handshake registrations whose e-mail route was not matched within the period (D-A). */
+  cleanupUnmatchedEmailRoutes(ttlSeconds: number): Promise<number>
+  /** Other retention rules of the store (quota months, removal log, orphaned health reports). */
+  cleanupRetention(): Promise<number>
 
   // ── monthly quota (decision F5: kept in the store, survives a restart) ────
   /** Capsules and signals counted against this sender in this month. */
@@ -141,11 +142,6 @@ export interface RelayStore {
   // ── pairing codes ─────────────────────────────────────────────────────────
   registerPairingCode(userId: string, instanceId: string, pairingCode: string, deviceName: string): Promise<RegisterResult>
   resolvePairingCode(userId: string, pairingCode: string): Promise<PairingCodeEntry | null>
-
-  // ── token cache ───────────────────────────────────────────────────────────
-  /** A cached identity for this token hash that has not expired, or null. */
-  getCachedIdentity(tokenHash: string): Promise<Omit<ValidatedIdentity, 'iss'> | null>
-  cacheIdentity(tokenHash: string, identity: ValidatedIdentity, ttlMs: number): Promise<void>
 
   /** PostgreSQL: the database state reported by /health. */
   describeDatabase?(): Promise<DatabaseHealth>

@@ -1,20 +1,20 @@
 {
-  "version": 1,
+  "version": 2,
   "files": {
-    "packages/ingestion-core/src/relayWireContract.ts": "d39cff07c761f54dd94c0966d528981e9a2f812f1b486630adb0af68f572ab6a",
-    "packages/coordination-service/src/server.ts": "8a8dcb3e0f449517998b5e8b4ba12048bfb61b9bb21a1bf88ab04b21a61b8616",
-    "packages/coordination-service/src/wsManager.ts": "71336f0a417117027ca6a3980e9f6091a808d78aa58f026cc56463b3d5979af2",
-    "packages/coordination-service/src/auth.ts": "3c572f82e34883ccf6a30c95c5309a475f36282c279ac43396ac65fba074e19a",
+    "packages/ingestion-core/src/relayWireContract.ts": "c15931b220066d5a73a2bde22822a7547ecf98503f33ff5329e938b500f9b281",
+    "packages/coordination-service/src/server.ts": "195d9a3c2b0e814f75f9cf4b5f115057f67983fec6e7e77bfe5a627a7bf20fe7",
+    "packages/coordination-service/src/wsManager.ts": "48933952e1b7f641a16b2b059278d78cb3f0b5386f1cfdf695b2704afa1af59d",
+    "packages/coordination-service/src/auth.ts": "47b29b5aace010c1ee3e265726651f38ccabb74f93ca8712f7192b7878988dfa",
     "packages/coordination-service/src/rateLimiter.ts": "46b38b77d2cec3c1b2970316c06f4e072f71f42b0a79a5afcbb90affe74bfcf0",
     "packages/coordination-service/src/health.ts": "b371e1cae0e642f1e6ee1fe31d6bac3d265636b201d6d05f96207c042adb2309",
     "packages/coordination-service/src/p2pSignal.ts": "0ede2889d507e5847541c7c81144dc243dee4b0f001eec3f1f09fa615822b601",
-    "packages/coordination-service/src/handshakeRegistry.ts": "cea49b33ff814cdda0305f8f7683abe0d6c756e559b68228647922134ab78bc2",
+    "packages/coordination-service/src/handshakeRegistry.ts": "d94016e4700016ee5bf6a60dc85e9ee5093e56d7abc6a87cf37b9dd60dc39204",
     "packages/coordination-service/src/pairingCodeRegistry.ts": "508152f0e0e002192faa8966f6af2b9a11de6f0b52f1843405bf384cf3fd2230",
-    "packages/coordination-service/src/config.ts": "cd2328112610134b395d30c0dbc4adfee7d33d85f8c8e52bfd04a3ce6b928c9d"
+    "packages/coordination-service/src/config.ts": "df7bf1894b6a282266b3c24e18efbec63048da7750e85dd46c0d4255eed4df1d"
   },
-  "contract_tests": "a82a14e5850aac66858443d01444e03ccdff89f819caa93b7dcdaf91c5ef43f4",
+  "contract_tests": "b58216d645065dc589fc04c412a0010f0816873bbb9e0681f581405c9975f796",
   "decision": {
-    "reason": "comment only: the lock test moved to packages/ingestion-core/__tests__ (it broke the ingestion-core build in src); wire unchanged",
-    "version": 1
+    "reason": "Version 2 (decision D-A): a user id sent as an e-mail address is stored as its keyed fingerprint and reached only through a verified address; /beap/register-handshake gains 400 invalid_email_route, 403 email_route_mismatch and 403 email_not_verified. e-mail fields are accepted and not kept. Also: token cache in memory only, handshake retention counts from last use (not visible on the wire).",
+    "version": 2
   }
 }

@@ -47,11 +47,44 @@ Replication belongs to the cluster manager and is not set up here.
 | `COORD_PG_CONNECT_TIMEOUT_MS`, `COORD_PG_STATEMENT_TIMEOUT_MS` | Defaults 5 s and 15 s. |
 | `COORD_PG_REPLICAS_EXPECTED` | Replicas in the inventory, for `/health`. |
 | `COORD_BACKUP_REPOSITORY_CONFIGURED` | `1` when the inventory has a backup repository, for `/health`. |
+| `COORD_ROUTING_KEY_FILE` | Routing key file (both stores), readable by its owner only; the relay does not start without it. See below. |
+| `COORD_HANDSHAKE_TTL_SECONDS` | A handshake registration is removed this long after its last use (default 30 days). |
 
 A statement that is safe to repeat (reads, acknowledgements, idempotent writes) is retried up to
 three times after a connection loss or failover (100 ms, 400 ms, 1.2 s). Storing a capsule,
 counting the monthly quota and registering a pairing code are never repeated; they fail at once
 and the route answers 503.
+
+## E-mail routing without addresses (decision D-A)
+
+The relay never stores an e-mail address. When a handshake names the other company's party by its
+address (its account id is not known yet), the relay stores `efp<version>:<hex>`, the
+HMAC-SHA-256 of the normalised address (Unicode NFC, surrounding whitespace removed, lower case)
+under a relay key. The recipient's login reaches that side through the fingerprints of the address
+its identity provider reports as **verified** (`email_verified: true`); an unverified address
+routes nothing. When that account registers the handshake with its own id, the fingerprint is
+replaced by the account id; another account, or one without a verified matching address, is
+refused with `403 email_route_mismatch` or `403 email_not_verified`. An account id is never
+replaced by a fingerprint. A side still named by a fingerprint 7 days after registration is
+removed with its registration. The address is not written to any log.
+
+The key file is JSON: `{"active": 2, "keys": {"1": "<base64, 32 bytes>", "2": "..."}}`. New
+fingerprints use the active version; lookups try every version in the file. The address is not
+kept, so a fingerprint cannot be computed again under a new key. To rotate, add a version and make
+it active, then remove the old version 7 days later, when no unmatched fingerprint can use it any
+more. Losing the file stops delivery only to parties not yet matched by account.
+
+## Retention
+
+| Data | Removed |
+|------|---------|
+| capsule | one hour after its ACK, or at expiry (7 days) |
+| handshake registration | `COORD_HANDSHAKE_TTL_SECONDS` (default 30 days) after its last use (registration, capsule or health report; counted in days) |
+| handshake registration with an unmatched e-mail fingerprint | 7 days after registration |
+| health report | with its handshake registration |
+| monthly quota | rows of months before last month |
+| removal_log | 90 days |
+| validated tokens | not stored: cached in the relay's memory only, at most 5 minutes and never past the token's expiry |
 
 ## /health
 
@@ -69,11 +102,10 @@ recorded (`relay.record_volume_status`); it does not change the status code.
 | `relay.capsule` | written once | `store_capsule` (insert); removal functions |
 | `relay.removal_log` | written once | removal functions and pairing replacement (insert only) |
 | `relay.capsule_state` | changed | `mark_pushed` (pushed_at forward), `acknowledge_capsules` (acknowledged_at set or forward) |
-| `relay.handshake` | changed | `register_handshake` (issuer never replaced), `remove_stale_handshakes` |
+| `relay.handshake` | changed | `register_handshake` (issuer never replaced; e-mail fingerprint replaced only by the matching verified account; last use), `store_capsule` and `upsert_health_report` (last use), `remove_stale_handshakes`, `remove_unmatched_email_routes` |
 | `relay.pairing_code` | changed | `register_pairing_code` (one code per device, one device per code) |
 | `relay.health_report` | changed | `upsert_health_report` |
-| `relay.token_cache` | changed | `cache_identity` |
-| `relay.monthly_quota` | changed | `consume_monthly_quota` (+1 while below the limit, never down) |
+| `relay.monthly_quota` | changed | `consume_monthly_quota` (+1 while below the limit, never down), `remove_past_quota_months` |
 | `relay.ops_status` | changed | `record_volume_status` (owner), `record_backup` (backup role; time forward) |
 
 The written-once tables refuse UPDATE, DELETE and TRUNCATE by trigger for every role except

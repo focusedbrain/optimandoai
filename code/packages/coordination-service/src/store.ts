@@ -27,8 +27,6 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   handshake_id TEXT PRIMARY KEY,
   initiator_user_id TEXT NOT NULL,
   acceptor_user_id TEXT NOT NULL,
-  initiator_email TEXT,
-  acceptor_email TEXT,
   initiator_device_id TEXT,
   acceptor_device_id TEXT,
   initiator_device_role TEXT,
@@ -37,16 +35,9 @@ CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
   acceptor_device_name TEXT,
   initiator_iss TEXT,
   acceptor_iss TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS coordination_token_cache (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL,
-  email TEXT NOT NULL,
-  tier TEXT NOT NULL,
-  validated_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  -- Day (YYYY-MM-DD, UTC) of the last registration, capsule or health report.
+  last_used_day TEXT
 );
 
 -- Per-user 6-digit pairing codes for device handshake routing.
@@ -94,6 +85,14 @@ function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
     .prepare(`PRAGMA table_info(coordination_handshake_registry)`)
     .all() as Array<{ name: string }>
   const names = new Set(cols.map((c) => c.name))
+  // D-A: the relay never stores an e-mail address. Earlier databases kept them in two columns, in
+  // e-mail routed user ids and in the token cache; those go (no customer data yet, no migration).
+  for (const col of ['initiator_email', 'acceptor_email'] as const) {
+    if (names.has(col)) db.exec(`ALTER TABLE coordination_handshake_registry DROP COLUMN ${col}`)
+  }
+  db.exec(`DELETE FROM coordination_handshake_registry WHERE instr(initiator_user_id, '@') > 0 OR instr(acceptor_user_id, '@') > 0`)
+  db.exec(`DELETE FROM coordination_capsules WHERE instr(recipient_user_id, '@') > 0`)
+  db.exec('DROP TABLE IF EXISTS coordination_token_cache')
   if (!names.has('initiator_device_id')) {
     db.exec(
       'ALTER TABLE coordination_handshake_registry ADD COLUMN initiator_device_id TEXT DEFAULT NULL',
@@ -114,6 +113,7 @@ function applyHandshakeRegistryMigrations(db: RelayDatabase): void {
     // register-handshake from each principal; first recorded iss wins.
     'initiator_iss',
     'acceptor_iss',
+    'last_used_day',
   ] as const) {
     if (!names.has(col)) {
       db.exec(
@@ -138,7 +138,7 @@ export interface StoreAdapter {
   ): void
   getPendingCapsules(
     userId: string,
-    email?: string | null,
+    emailRoutes?: readonly string[],
     deviceId?: string | null,
   ): Array<{ id: string; capsule_json: string }>
   markPushed(id: string): void
@@ -148,7 +148,7 @@ export interface StoreAdapter {
     senderDeviceId: string | null
     recipientUserId: string
   } | null
-  acknowledgeCapsules(ids: string[], userId: string, email?: string | null): number
+  acknowledgeCapsules(ids: string[], userId: string, emailRoutes?: readonly string[]): number
   countPending(): number
   countPendingForRecipient(recipientUserId: string): number
   /** Unacked, non-expired pending rows grouped by recipient_device_id (for relay drain diagnostics). */
@@ -158,6 +158,8 @@ export interface StoreAdapter {
   cleanupExpired(): number
   cleanupAcknowledged(): number
   cleanupStaleHandshakes(ttlSeconds: number): number
+  cleanupUnmatchedEmailRoutes(ttlSeconds: number): number
+  cleanupRetention(): number
   upsertHandshakeHealthReport(
     handshakeId: string,
     reporterDeviceId: string,
@@ -259,53 +261,36 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
         now,
         expires,
       )
+      d.prepare(`UPDATE coordination_handshake_registry SET last_used_day = ? WHERE handshake_id = ? AND (last_used_day IS NULL OR last_used_day < ?)`).run(now.slice(0, 10), handshakeId, now.slice(0, 10))
     },
 
     getPendingCapsules(
       userId: string,
-      email?: string | null,
+      emailRoutes: readonly string[] = [],
       deviceId?: string | null,
     ): Array<{ id: string; capsule_json: string }> {
       const d = ensureDb()
       const now = new Date().toISOString()
       const dev =
         typeof deviceId === 'string' && deviceId.trim().length > 0 ? deviceId.trim() : null
-
+      const recipients = [userId, ...emailRoutes]
+      const inList = recipients.map(() => '?').join(', ')
       if (dev) {
-        if (email?.includes('@')) {
-          const rows = d
-            .prepare(
-              `SELECT id, capsule_json FROM coordination_capsules
-               WHERE (recipient_user_id = ? OR recipient_user_id = ?) AND (recipient_device_id = ? OR recipient_device_id IS NULL) AND acknowledged_at IS NULL AND expires_at > ?
-               ORDER BY received_at ASC`,
-            )
-            .all(userId, email, dev, now) as Array<{ id: string; capsule_json: string }>
-          return rows
-        }
-        const rows = d
+        return d
           .prepare(
             `SELECT id, capsule_json FROM coordination_capsules
-             WHERE recipient_user_id = ? AND (recipient_device_id = ? OR recipient_device_id IS NULL) AND acknowledged_at IS NULL AND expires_at > ?
+             WHERE recipient_user_id IN (${inList}) AND (recipient_device_id = ? OR recipient_device_id IS NULL) AND acknowledged_at IS NULL AND expires_at > ?
              ORDER BY received_at ASC`,
           )
-          .all(userId, dev, now) as Array<{ id: string; capsule_json: string }>
-        return rows
+          .all(...recipients, dev, now) as Array<{ id: string; capsule_json: string }>
       }
-
-      if (email?.includes('@')) {
-        const rows = d.prepare(
+      return d
+        .prepare(
           `SELECT id, capsule_json FROM coordination_capsules
-           WHERE (recipient_user_id = ? OR recipient_user_id = ?) AND acknowledged_at IS NULL AND expires_at > ?
+           WHERE recipient_user_id IN (${inList}) AND acknowledged_at IS NULL AND expires_at > ?
            ORDER BY received_at ASC`,
-        ).all(userId, email, now) as Array<{ id: string; capsule_json: string }>
-        return rows
-      }
-      const rows = d.prepare(
-        `SELECT id, capsule_json FROM coordination_capsules
-         WHERE recipient_user_id = ? AND acknowledged_at IS NULL AND expires_at > ?
-         ORDER BY received_at ASC`,
-      ).all(userId, now) as Array<{ id: string; capsule_json: string }>
-      return rows
+        )
+        .all(...recipients, now) as Array<{ id: string; capsule_json: string }>
     },
 
     markPushed(id: string): void {
@@ -351,22 +336,18 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
       }
     },
 
-    acknowledgeCapsules(ids: string[], userId: string, email?: string | null): number {
+    acknowledgeCapsules(ids: string[], userId: string, emailRoutes: readonly string[] = []): number {
       const d = ensureDb()
       if (ids.length === 0) return 0
       const now = new Date().toISOString()
-      const allowedRecipients = email?.includes('@') ? [userId, email] : [userId]
+      const allowedRecipients = [userId, ...emailRoutes]
+      const inList = allowedRecipients.map(() => '?').join(', ')
+      const upd = d.prepare(
+        `UPDATE coordination_capsules SET acknowledged_at = ? WHERE id = ? AND recipient_user_id IN (${inList})`,
+      )
       let acknowledged = 0
       for (const id of ids) {
-        for (const recipient of allowedRecipients) {
-          const r = d.prepare(
-            `UPDATE coordination_capsules SET acknowledged_at = ? WHERE id = ? AND recipient_user_id = ?`,
-          ).run(now, id, recipient)
-          if (r.changes > 0) {
-            acknowledged++
-            break
-          }
-        }
+        if (upd.run(now, id, ...allowedRecipients).changes > 0) acknowledged++
       }
       const unauthorized = ids.length - acknowledged
       if (unauthorized > 0) {
@@ -420,9 +401,43 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
 
     cleanupStaleHandshakes(ttlSeconds: number): number {
       const d = ensureDb()
-      const cutoff = new Date(Date.now() - ttlSeconds * 1000).toISOString()
-      const r = d.prepare(`DELETE FROM coordination_handshake_registry WHERE created_at < ?`).run(cutoff)
+      // Counted in whole days from the last use (as the PostgreSQL store does).
+      const cutoffDay = new Date(Date.now() - ttlSeconds * 1000).toISOString().slice(0, 10)
+      const r = d
+        .prepare(
+          `DELETE FROM coordination_handshake_registry
+           WHERE COALESCE(last_used_day, substr(created_at, 1, 10)) < ?`,
+        )
+        .run(cutoffDay)
       return r.changes
+    },
+
+    cleanupUnmatchedEmailRoutes(ttlSeconds: number): number {
+      const d = ensureDb()
+      const cutoff = new Date(Date.now() - ttlSeconds * 1000).toISOString()
+      const r = d
+        .prepare(
+          `DELETE FROM coordination_handshake_registry
+           WHERE created_at < ? AND (initiator_user_id LIKE 'efp%:%' OR acceptor_user_id LIKE 'efp%:%')`,
+        )
+        .run(cutoff)
+      return r.changes
+    },
+
+    cleanupRetention(): number {
+      const d = ensureDb()
+      // Quota months before last month are removed (same month key as currentMonthKey: local time).
+      const now = new Date()
+      const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+      const keepFrom = `${lastMonth.getFullYear()}-${String(lastMonth.getMonth() + 1).padStart(2, '0')}`
+      let n = d.prepare(`DELETE FROM coordination_monthly_quota WHERE month_key < ?`).run(keepFrom).changes
+      n += d
+        .prepare(
+          `DELETE FROM coordination_handshake_health_reports
+           WHERE handshake_id NOT IN (SELECT handshake_id FROM coordination_handshake_registry)`,
+        )
+        .run().changes
+      return n
     },
 
     upsertHandshakeHealthReport(
@@ -455,6 +470,7 @@ export function createStore(config: CoordinationConfig): StoreAdapter {
         endpointKind,
         now,
       )
+      d.prepare(`UPDATE coordination_handshake_registry SET last_used_day = ? WHERE handshake_id = ? AND (last_used_day IS NULL OR last_used_day < ?)`).run(now.slice(0, 10), handshakeId, now.slice(0, 10))
     },
 
     getHandshakeHealthReport(handshakeId: string, reporterDeviceId: string) {

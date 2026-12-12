@@ -14,6 +14,7 @@ import { relayHelloFrame } from '@repo/ingestion-core'
 import { relayBuildStamp } from './health.js'
 import type { ValidatedIdentity } from './auth.js'
 import type { RelayStore } from './relayStore.js'
+import { isEmailRoute, routeForLog } from './emailRoute.js'
 
 /** The part of the relay store the connection manager uses. */
 export type WsStore = Pick<
@@ -23,7 +24,8 @@ export type WsStore = Pick<
 
 export interface ConnectedClient {
   userId: string
-  email: string
+  /** Fingerprints of the account's verified address (D-A); the address itself is not kept. */
+  emailRoutes: readonly string[]
   /** OIDC issuer from the validated connection token — part of the full-claim identity [VII.3.8]. */
   iss: string
   deviceId: string
@@ -89,16 +91,16 @@ async function logOrphanedPendingForUser(
   }
 }
 
-/** One WebSocket: send all pending rows matching this (user, email, device) per store.getPendingCapsules. */
+/** One WebSocket: send all pending rows matching this (user, e-mail routes, device) per store.getPendingCapsules. */
 async function deliverPendingToWs(
   store: WsStore,
   userId: string,
-  email: string | null | undefined,
+  emailRoutes: readonly string[],
   deviceId: string,
   send: (jsonUtf8: string) => void,
   sentIds?: Set<string>,
 ): Promise<number> {
-  const pending = await store.getPendingCapsules(userId, email, deviceId)
+  const pending = await store.getPendingCapsules(userId, emailRoutes, deviceId)
   let n = 0
   for (const { id, capsule_json } of pending) {
     try {
@@ -136,7 +138,7 @@ export interface WsManagerAdapter {
    */
   flushPendingToConnectedClientsForUser(
     userId: string,
-    email: string | null | undefined,
+    emailRoutes: readonly string[],
     reason: 'register_handshake' | 'http_flush' | 'ws_connect',
   ): Promise<{ delivered: number }>
   /**
@@ -247,9 +249,9 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
     }
     const direct = getClient(recipientUserId)
     if (direct) return direct
-    if (recipientUserId.includes('@')) {
+    if (isEmailRoute(recipientUserId)) {
       for (const client of clients.values()) {
-        if (client.email === recipientUserId) return client
+        if (client.emailRoutes.includes(recipientUserId)) return client
       }
     }
     return undefined
@@ -257,7 +259,7 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
 
   async function flushLocked(
     userId: string,
-    email: string | null | undefined,
+    emailRoutes: readonly string[],
     reason: 'register_handshake' | 'http_flush' | 'ws_connect',
   ): Promise<{ delivered: number }> {
       const list = getClientsByUser(userId)
@@ -270,7 +272,8 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
       }
       let delivered = 0
       for (const client of list) {
-        delivered += await deliverPendingToWs(store, userId, email, client.deviceId, (payload) => {
+        const routes = [...new Set([...emailRoutes, ...client.emailRoutes])]
+        delivered += await deliverPendingToWs(store, userId, routes, client.deviceId, (payload) => {
           try {
             client.ws.send(payload)
           } catch {
@@ -296,7 +299,8 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
 
   return {
     handleConnection(ws: WebSocket, identity: ValidatedIdentity, deviceId?: string): void {
-      const { userId, email } = identity
+      const { userId } = identity
+      const emailRoutes = identity.emailRoutes ?? []
       const did = deviceId?.trim() || DEFAULT_DEVICE_ID
       const clientKey = compositeKey(userId, did)
       if (clients.has(clientKey)) {
@@ -310,7 +314,7 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
       }
       const client: ConnectedClient = {
         userId,
-        email,
+        emailRoutes,
         iss: identity.iss,
         deviceId: did,
         ws,
@@ -337,7 +341,7 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
           const deliveredOnConnect = await deliverPendingToWs(
             store,
             userId,
-            email,
+            emailRoutes,
             did,
             (payload) => {
               ws.send(payload)
@@ -375,10 +379,10 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
 
     flushPendingToConnectedClientsForUser(
       userId: string,
-      email: string | null | undefined,
+      emailRoutes: readonly string[],
       reason: 'register_handshake' | 'http_flush' | 'ws_connect',
     ): Promise<{ delivered: number }> {
-      return withRecipientLock(userId, () => flushLocked(userId, email, reason))
+      return withRecipientLock(userId, () => flushLocked(userId, emailRoutes, reason))
     },
 
     async deliverCapsule(
@@ -471,11 +475,11 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
           ...payload,
           timestamp: new Date().toISOString(),
         }))
-        console.log(`[Coordination] System event '${event}' pushed to user ${recipientUserId}`)
+        console.log(`[Coordination] System event '${event}' pushed to user ${routeForLog(recipientUserId)}`)
         return true
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
-        console.warn(`[Coordination] Failed to push system event to ${recipientUserId}:`, msg)
+        console.warn(`[Coordination] Failed to push system event to ${routeForLog(recipientUserId)}:`, msg)
         return false
       }
     },
@@ -483,7 +487,7 @@ export function createWsManager(store: WsStore): WsManagerAdapter {
     async handleAck(userId: string, ids: string[]): Promise<void> {
       if (ids.length === 0) return
       const first = getClient(userId)
-      await store.acknowledgeCapsules(ids, userId, first?.email)
+      await store.acknowledgeCapsules(ids, userId, first?.emailRoutes ?? [])
     },
 
     getConnectedCount(): number {

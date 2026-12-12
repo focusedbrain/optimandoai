@@ -27,6 +27,7 @@ import { createPostgresRelayStore } from './postgresRelayStore.js'
 import type { RelayStore } from './relayStore.js'
 import type { RelayDatabase } from './storageCrypto.js'
 import { createAuth } from './auth.js'
+import { looksLikeEmailAddress, normalizeEmailForRouting, routeForLog } from './emailRoute.js'
 import { createRateLimiter, currentMonthKey, limitsForTier } from './rateLimiter.js'
 import { hasSandboxEntitlement } from './entitlements.js'
 import {
@@ -291,6 +292,30 @@ function createRequestHandler(
           sendError(res, 400)
           return
         }
+        // D-A: the relay never stores an e-mail address. A side named by its address (the other
+        // company's account id is not known yet) is stored as the address's fingerprint; the
+        // address goes no further than this block. The e-mail fields are accepted and not kept.
+        {
+          const sides = [
+            ['initiator_user_id', initiatorUserId],
+            ['acceptor_user_id', acceptorUserId],
+          ] as const
+          const routed: string[] = []
+          for (const [field, value] of sides) {
+            if (!looksLikeEmailAddress(value)) {
+              routed.push(value)
+              continue
+            }
+            const n = normalizeEmailForRouting(value)
+            if (!n.ok) {
+              sendError(res, 400, { error: 'invalid_email_route', field, reason: n.reason })
+              return
+            }
+            routed.push(config.routing_keys.fingerprint(n.value))
+          }
+          initiatorUserId = routed[0]!
+          acceptorUserId = routed[1]!
+        }
         // Bind the authenticated caller to at least one principal in the registry row.
         // This closes the attack where a third party asserts two victim user IDs in the
         // body and obtains registry-derived trust (e.g. the same-principal unmetered path
@@ -303,8 +328,8 @@ function createRequestHandler(
           log.info('register-handshake principal mismatch', {
             route: '/beap/register-handshake',
             authenticated_user: identity.userId,
-            initiator_user_id: initiatorUserId,
-            acceptor_user_id: acceptorUserId,
+            initiator_user_id: routeForLog(initiatorUserId),
+            acceptor_user_id: routeForLog(acceptorUserId),
           })
           sendError(res, 403, { error: 'handshake_principal_mismatch' })
           return
@@ -357,8 +382,6 @@ function createRequestHandler(
               handshakeId,
               initiatorUserId,
               acceptorUserId,
-              initiatorEmail,
-              acceptorEmail,
               initiatorDeviceId,
               acceptorDeviceId,
               initiatorDeviceRole,
@@ -366,15 +389,28 @@ function createRequestHandler(
               initiatorDeviceName,
               acceptorDeviceName,
             },
-            { sub: identity.userId, iss: identity.iss },
+            {
+              sub: identity.userId,
+              iss: identity.iss,
+              emailRoutes: identity.emailRoutes,
+              emailVerified: identity.emailVerified,
+            },
           )
           if (!regResult.ok) {
-            log.info('register-handshake issuer mismatch', {
+            log.info(`register-handshake refused: ${regResult.reason}`, {
               route: '/beap/register-handshake',
               handshake_id: handshakeId,
               authenticated_user: identity.userId,
             })
-            sendError(res, 403, { error: 'handshake_principal_mismatch' })
+            // D-A: a side named by an e-mail fingerprint is taken over only by the account whose
+            // verified address has that fingerprint. A failed match is a typed refusal, not silence.
+            sendError(
+              res,
+              403,
+              regResult.reason === 'issuer_mismatch'
+                ? { error: 'handshake_principal_mismatch' }
+                : { error: regResult.reason },
+            )
             return
           }
         } catch {
@@ -385,8 +421,8 @@ function createRequestHandler(
           '[RELAY_IDENTITY] register_handshake',
           JSON.stringify({
             handshake_id: handshakeId,
-            initiator_user_id: initiatorUserId,
-            acceptor_user_id: acceptorUserId,
+            initiator_user_id: routeForLog(initiatorUserId),
+            acceptor_user_id: routeForLog(acceptorUserId),
             same_principal: samePrincipalReg,
             handshake_type: handshakeTypeForLog,
             initiator_device_id: initiatorDeviceId ?? null,
@@ -394,20 +430,13 @@ function createRequestHandler(
           }),
         )
         try {
-          const dInit = await wsManager.flushPendingToConnectedClientsForUser(
-            initiatorUserId,
-            initiatorEmail ?? null,
-            'register_handshake',
-          )
-          const dAcc = await wsManager.flushPendingToConnectedClientsForUser(
-            acceptorUserId,
-            acceptorEmail ?? null,
-            'register_handshake',
-          )
+          // Each connected socket is flushed with its own account's e-mail routes (wsManager).
+          const dInit = await wsManager.flushPendingToConnectedClientsForUser(initiatorUserId, [], 'register_handshake')
+          const dAcc = await wsManager.flushPendingToConnectedClientsForUser(acceptorUserId, [], 'register_handshake')
           log.info('register-handshake post-flush', {
             handshake_id: handshakeId,
-            initiator_user_id: initiatorUserId,
-            acceptor_user_id: acceptorUserId,
+            initiator_user_id: routeForLog(initiatorUserId),
+            acceptor_user_id: routeForLog(acceptorUserId),
             flush_initiator_delivered: dInit.delivered,
             flush_acceptor_delivered: dAcc.delivered,
           })
@@ -541,7 +570,7 @@ function createRequestHandler(
           sendError(res, 401)
           return
         }
-        const out = await wsManager.flushPendingToConnectedClientsForUser(identity.userId, identity.email, 'http_flush')
+        const out = await wsManager.flushPendingToConnectedClientsForUser(identity.userId, identity.emailRoutes, 'http_flush')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, delivered: out.delivered, user_id: identity.userId }))
         return
@@ -1237,7 +1266,7 @@ function createRequestHandler(
               capsule_type: capType,
               sender_user_id: identity.userId,
               sender_device_id: senderDeviceId ?? null,
-              receiver_user_id: recipientUserId,
+              receiver_user_id: routeForLog(recipientUserId),
               receiver_device_id: recipientRoute.deviceId ?? null,
               lookup_used_get_client_by_device: lookupUsedGetClientByDevice,
               connected_device_ids_for_recipient_user: connectedDeviceIds,
@@ -1255,7 +1284,7 @@ function createRequestHandler(
               capsule_type: capType,
               sender_user_id: identity.userId,
               sender_device_id: senderDeviceId ?? null,
-              receiver_user_id: recipientUserId,
+              receiver_user_id: routeForLog(recipientUserId),
               receiver_device_id: recipientRoute.deviceId ?? null,
               lookup_used_get_client_by_device: lookupUsedGetClientByDevice,
               any_client_connected_for_recipient_user: connectedDeviceIds.length > 0,
@@ -1300,11 +1329,11 @@ export async function createServer(config: CoordinationConfig): Promise<{
   // configured (PostgreSQL); missing key or plaintext file (SQLite).
   await store.init()
 
-  const auth = createAuth(store, {
+  const auth = createAuth({
     oidc_issuer: config.oidc_issuer,
     oidc_jwks_url: config.oidc_jwks_url,
     oidc_audience: config.oidc_audience,
-  })
+  }, config.routing_keys)
 
   const rateLimiter = createRateLimiter()
   const wsManager = createWsManager(store)
