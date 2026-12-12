@@ -836,7 +836,9 @@ export function createCoordinationWsClient(
       const separator = wsUrlForConnect.includes('?') ? '&' : '?'
       wsUrlForConnect = `${wsUrlForConnect}${separator}${deviceIdParam}`
     }
-    const url = `${wsUrlForConnect}${wsUrlForConnect.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+    // Decision D-B: the login token goes in the Authorization header, never in the URL (relays of
+    // wire contract version 3 refuse a URL token; older relays accept the header as well).
+    const url = wsUrlForConnect
     console.log(
       '[RELAY_WS_LIFECYCLE] connect_begin',
       JSON.stringify({
@@ -864,7 +866,7 @@ export function createCoordinationWsClient(
     return new Promise((resolve, reject) => {
       let sock: WebSocket
       try {
-        sock = new WebSocket(url)
+        sock = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } })
         ws = sock
       } catch (err: any) {
         setP2PHealthCoordinationError(err?.message ?? 'WebSocket connect failed')

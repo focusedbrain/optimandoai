@@ -111,7 +111,7 @@ describe('pairing → ACTIVE over a real relay (two real instances)', () => {
 
     // (a) Live: the recipient (alice) is online via WS → expect 200 + pushed capsule.
     const wsCapsule: any = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${relay.wsUrl()}?token=${encodeURIComponent(ALICE_TOKEN)}`)
+      const ws = new WebSocket(relay.wsUrl(), { headers: { Authorization: `Bearer ${ALICE_TOKEN}` } })
       const timer = setTimeout(() => { ws.close(); reject(new Error('no WS push')) }, 4000)
       ws.on('message', (data) => {
         const msg = JSON.parse(data.toString())

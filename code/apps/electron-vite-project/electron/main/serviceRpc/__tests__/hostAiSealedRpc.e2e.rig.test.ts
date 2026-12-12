@@ -127,8 +127,8 @@ type Inbox = { capsules: Array<{ id: string; capsule: Record<string, unknown> }>
 
 function connectDevice(relay: RelayHarness, token: string, deviceId: string): Promise<{ ws: WebSocket; inbox: Inbox }> {
   return new Promise((resolve, reject) => {
-    const q = new URLSearchParams({ token, device_id: deviceId })
-    const ws = new WebSocket(`${relay.wsUrl()}?${q.toString()}`)
+    const q = new URLSearchParams({ device_id: deviceId })
+    const ws = new WebSocket(`${relay.wsUrl()}?${q.toString()}`, { headers: { Authorization: `Bearer ${token}` } })
     const inbox: Inbox = { capsules: [], ingestAcks: [] }
     ws.on('message', (data) => {
       const msg = JSON.parse(data.toString()) as Record<string, unknown>

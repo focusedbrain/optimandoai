@@ -20,14 +20,17 @@
  *   2: decision D-A. A user id sent as an e-mail address is stored as its keyed fingerprint and
  *      reached only through a verified address; new refusals 400 invalid_email_route,
  *      403 email_route_mismatch and 403 email_not_verified on /beap/register-handshake.
+ *   3: decision D-B. The /beap/ws login token is accepted only in the Authorization header; a
+ *      token in the URL (?token=, ?access_token=) closes the socket with 4400 token_in_url_refused.
  */
-export const RELAY_WIRE_CONTRACT_VERSION = 2
+export const RELAY_WIRE_CONTRACT_VERSION = 3
 
 /**
- * The versions this client build can talk to. The client sends nothing that version 1 refused, and
- * reads the new refusals of version 2 as a failed registration.
+ * The versions this client build can talk to. The client sends its token in the Authorization
+ * header, which every version accepts, sends nothing that version 1 refused, and reads the new
+ * refusals of version 2 as a failed registration.
  */
-export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2]
+export const RELAY_WIRE_CONTRACT_VERSIONS_SUPPORTED: readonly number[] = [1, 2, 3]
 
 /** Type of the first frame of every relay WebSocket session. */
 export const RELAY_HELLO_FRAME_TYPE = 'relay_hello'

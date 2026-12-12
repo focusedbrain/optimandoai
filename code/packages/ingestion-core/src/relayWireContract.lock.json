@@ -1,8 +1,8 @@
 {
-  "version": 2,
+  "version": 3,
   "files": {
-    "packages/ingestion-core/src/relayWireContract.ts": "c15931b220066d5a73a2bde22822a7547ecf98503f33ff5329e938b500f9b281",
-    "packages/coordination-service/src/server.ts": "195d9a3c2b0e814f75f9cf4b5f115057f67983fec6e7e77bfe5a627a7bf20fe7",
+    "packages/ingestion-core/src/relayWireContract.ts": "367a70ef2499395af35d3ec04ab25922fb8f34ad0160298dc574a503e5ba5caf",
+    "packages/coordination-service/src/server.ts": "ca2d218807a72702291336ec3a8eadaaa1c1a693a1e3a0640ecdec84575f5927",
     "packages/coordination-service/src/wsManager.ts": "48933952e1b7f641a16b2b059278d78cb3f0b5386f1cfdf695b2704afa1af59d",
     "packages/coordination-service/src/auth.ts": "47b29b5aace010c1ee3e265726651f38ccabb74f93ca8712f7192b7878988dfa",
     "packages/coordination-service/src/rateLimiter.ts": "46b38b77d2cec3c1b2970316c06f4e072f71f42b0a79a5afcbb90affe74bfcf0",
@@ -12,9 +12,9 @@
     "packages/coordination-service/src/pairingCodeRegistry.ts": "508152f0e0e002192faa8966f6af2b9a11de6f0b52f1843405bf384cf3fd2230",
     "packages/coordination-service/src/config.ts": "df7bf1894b6a282266b3c24e18efbec63048da7750e85dd46c0d4255eed4df1d"
   },
-  "contract_tests": "b58216d645065dc589fc04c412a0010f0816873bbb9e0681f581405c9975f796",
+  "contract_tests": "9639bd8772226ebca6d98e97ac300c40f0f025b264bb7d00c78d00ba815b1e77",
   "decision": {
-    "reason": "Version 2 (decision D-A): a user id sent as an e-mail address is stored as its keyed fingerprint and reached only through a verified address; /beap/register-handshake gains 400 invalid_email_route, 403 email_route_mismatch and 403 email_not_verified. e-mail fields are accepted and not kept. Also: token cache in memory only, handshake retention counts from last use (not visible on the wire).",
-    "version": 2
+    "reason": "Version 3 (decision D-B): the /beap/ws login token is accepted only in the Authorization header; ?token= and ?access_token= close the socket with 4400 token_in_url_refused, also with a valid header. No dual mode.",
+    "version": 3
   }
 }

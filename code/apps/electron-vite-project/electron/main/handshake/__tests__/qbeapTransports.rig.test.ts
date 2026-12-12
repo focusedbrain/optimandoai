@@ -76,7 +76,7 @@ describe('qBEAP message_package over relay transports (real relay)', () => {
     const pkg = makeMessagePackage(hsId)
 
     const pushed: any = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${relay.wsUrl()}?token=${encodeURIComponent(BOB_TOKEN)}`)
+      const ws = new WebSocket(relay.wsUrl(), { headers: { Authorization: `Bearer ${BOB_TOKEN}` } })
       const timer = setTimeout(() => { ws.close(); reject(new Error('no WS push')) }, 4000)
       ws.on('message', (data) => {
         const msg = JSON.parse(data.toString())

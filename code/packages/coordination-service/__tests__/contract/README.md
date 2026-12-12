@@ -72,7 +72,8 @@ When a contract file changed but the wire did not, record that decision with
 `node scripts/relay-wire-contract.cjs accept --reason "..."`.
 
 Versions: 1 when versioning was added; 2 for decision D-A (e-mail fingerprints, new typed
-refusals on `/beap/register-handshake`).
+refusals on `/beap/register-handshake`); 3 for decision D-B (the WebSocket login token only in
+the Authorization header; a token in the URL closes with 4400 `token_in_url_refused`).
 
 ## Delivery semantics pinned here
 

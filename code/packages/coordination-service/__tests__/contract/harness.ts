@@ -210,7 +210,10 @@ export interface Client {
 export interface ConnectOptions {
   token?: string
   deviceId?: string
-  /** Put the token in this query parameter (default `token`), or in the Authorization header. */
+  /**
+   * Where the token goes: the Authorization header (default; the only place the relay accepts,
+   * decision D-B), or a query parameter (refused; used to pin the refusal).
+   */
   tokenIn?: 'token' | 'access_token' | 'header'
 }
 
@@ -222,7 +225,7 @@ export function wsUrl(relay: Relay, params: Record<string, string> = {}): string
 /** Open a socket and resolve on `open` (the relay authenticates after the upgrade). */
 export function connect(relay: Relay, opts: ConnectOptions = {}): Promise<Client> {
   const params: Record<string, string> = {}
-  const where = opts.tokenIn ?? 'token'
+  const where = opts.tokenIn ?? 'header'
   if (opts.token && where !== 'header') params[where] = opts.token
   if (opts.deviceId !== undefined) params.device_id = opts.deviceId
   const ws = new WebSocket(wsUrl(relay, params), {

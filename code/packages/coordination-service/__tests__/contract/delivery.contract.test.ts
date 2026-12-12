@@ -23,6 +23,7 @@ import {
   messagePackage,
   sealedRpc,
   connect,
+  wsUrl,
   connectReady,
   settle,
   sleep,
@@ -52,17 +53,32 @@ describe('WebSocket authentication', () => {
     expect(await c.closed).toEqual({ code: 4001, reason: 'Unauthorized' })
   })
 
-  test.each(['token', 'access_token', 'header'] as const)('token accepted in %s', async (where) => {
+  test('token accepted in the Authorization header', async () => {
     const h = await crossHandshake(relay)
-    const c = await connect(relay, { token: token(h.acceptor), tokenIn: where })
+    const c = await connect(relay, { token: token(h.acceptor), tokenIn: 'header' })
     await get(relay, '/health')
     expect((await postCapsule(relay, token(h.initiator), v4Capsule(h.id))).status).toBe(200)
     await c.waitForCount('capsule', 1)
     await c.close()
   })
 
+  // Decision D-B (wire contract version 3): a token in the URL is refused, valid or not, also
+  // when a valid header is sent as well. Before, ?token= and ?access_token= were accepted.
+  test.each(['token', 'access_token'] as const)('token in the URL (%s) → closed with 4400 token_in_url_refused', async (where) => {
+    const h = await crossHandshake(relay)
+    const c = await connect(relay, { token: token(h.acceptor), tokenIn: where })
+    expect(await c.closed).toEqual({ code: 4400, reason: 'token_in_url_refused: send the token in the Authorization header' })
+    const both = new WebSocket(`${wsUrl(relay, { [where]: token(h.acceptor) })}`, {
+      headers: { Authorization: `Bearer ${token(h.acceptor)}` },
+    })
+    const closed = await new Promise<{ code: number; reason: string }>((resolve) =>
+      both.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') })),
+    )
+    expect(closed.code).toBe(4400)
+  })
+
   test('only the /beap/ws path upgrades', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${relay.port()}/beap/other?token=${token(uid())}`)
+    const ws = new WebSocket(`ws://127.0.0.1:${relay.port()}/beap/other`, { headers: { Authorization: `Bearer ${token(uid())}` } })
     const err = await new Promise<unknown>((resolve) => {
       ws.once('error', resolve)
       ws.once('open', () => resolve(null))

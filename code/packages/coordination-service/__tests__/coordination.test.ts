@@ -129,7 +129,7 @@ async function request(
 
 function wsConnect(port: number, token: string, onMessage?: (data: Buffer | string) => void): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/beap/ws?token=${encodeURIComponent(token)}`)
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/beap/ws`, { headers: { Authorization: `Bearer ${token}` } })
     if (onMessage) ws.on('message', onMessage)
     ws.on('open', () => resolve(ws))
     ws.on('error', reject)
@@ -143,8 +143,8 @@ function wsConnectWithDevice(
   onMessage?: (data: Buffer | string) => void,
 ): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const q = new URLSearchParams({ token, device_id: deviceId })
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/beap/ws?${q.toString()}`)
+    const q = new URLSearchParams({ device_id: deviceId })
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/beap/ws?${q.toString()}`, { headers: { Authorization: `Bearer ${token}` } })
     if (onMessage) ws.on('message', onMessage)
     ws.on('open', () => resolve(ws))
     ws.on('error', reject)

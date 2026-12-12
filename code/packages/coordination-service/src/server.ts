@@ -47,6 +47,9 @@ import {
   p2pSignalMessageId,
 } from './p2pSignal.js'
 
+/** WebSocket close code for a login token sent in the URL (decision D-B). */
+export const WS_CLOSE_TOKEN_IN_URL = 4400
+
 const log = {
   info(message: string, meta?: Record<string, unknown>): void {
     if (meta !== undefined) console.log(`[Coordination] ${message}`, meta)
@@ -1378,10 +1381,15 @@ export async function createServer(config: CoordinationConfig): Promise<{
 
   wss.on('connection', async (ws: import('ws').WebSocket, req: http.IncomingMessage) => {
     const url = new URL(req.url ?? '/', `wss://${req.headers.host ?? 'localhost'}`)
-    const tokenFromUrl = url.searchParams.get('token') ?? url.searchParams.get('access_token')
     const deviceId = url.searchParams.get('device_id') || 'default'
-    const authHeader = req.headers.authorization
-    const token = tokenFromUrl ?? auth.extractBearerToken(authHeader)
+    // Decision D-B: the login token travels only in the Authorization header. A token in the URL
+    // (where proxies and access logs keep it) is refused, whatever else the request carries; there
+    // is no second way in. The URL is never logged.
+    if (url.searchParams.has('token') || url.searchParams.has('access_token')) {
+      ws.close(WS_CLOSE_TOKEN_IN_URL, 'token_in_url_refused: send the token in the Authorization header')
+      return
+    }
+    const token = auth.extractBearerToken(req.headers.authorization)
 
     if (!token) {
       ws.close(4001, 'Unauthorized')
