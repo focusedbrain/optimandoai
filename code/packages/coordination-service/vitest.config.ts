@@ -19,12 +19,12 @@ export default defineConfig({
     },
   },
   ssr: {
-    external: ['ws', 'better-sqlite3-multiple-ciphers'],
+    external: ['ws'],
   },
   deps: {
     optimizer: {
       ssr: {
-        exclude: ['ws', 'better-sqlite3-multiple-ciphers'],
+        exclude: ['ws'],
       },
     },
   },

@@ -10,7 +10,6 @@
  * tmpfs, fsync off (test data only). Passwords are random per machine and kept in files readable by
  * this user only under <tmp>/wrdesk-relay-pg-test; they are passed to the tests as file paths, never
  * as values. The env given to <cmd>:
- *   RELAY_CONTRACT_STORE=postgres
  *   RELAY_TEST_PG_HOST / RELAY_TEST_PG_PORT
  *   RELAY_TEST_PG_ADMIN_PASSWORD_FILE   superuser "postgres" (creates a database per relay)
  *   RELAY_TEST_PG_ROLES_PASSWORD_FILE   password given to relay_owner / relay_app / relay_monitor / relay_backup
@@ -47,12 +46,25 @@ function secretFile(p) {
   return fs.readFileSync(p, 'utf8').trim()
 }
 
+/** One line naming what to start when no container runtime answers. */
+function requireContainerRuntime() {
+  const r = spawnSync(CLI, ['info'], { encoding: 'utf8' })
+  if (r.error || r.status !== 0) {
+    console.error(
+      `relay tests need PostgreSQL in a container and ${CLI} does not answer: start it first ` +
+        `(${CLI === 'podman' ? 'podman machine start' : `start ${CLI}`}), or set RELAY_TEST_CONTAINER_CLI=docker with Docker running`,
+    )
+    process.exit(1)
+  }
+}
+
 function running() {
   const r = sh(['inspect', '--format', '{{.State.Running}}', NAME])
   return r.status === 0 && r.stdout.trim() === 'true'
 }
 
 function up() {
+  requireContainerRuntime()
   const adminPw = secretFile(ADMIN_PW)
   secretFile(ROLES_PW)
   if (running()) return
@@ -90,7 +102,6 @@ function down() {
 function testEnv() {
   return {
     ...process.env,
-    RELAY_CONTRACT_STORE: 'postgres',
     RELAY_TEST_PG_HOST: '127.0.0.1',
     RELAY_TEST_PG_PORT: String(PORT),
     RELAY_TEST_PG_ADMIN_PASSWORD_FILE: ADMIN_PW,

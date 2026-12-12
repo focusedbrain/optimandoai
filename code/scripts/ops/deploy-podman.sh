@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # BEAP Coordination Service - Safe Podman Deploy
 #
+# RETIRED for new deployments. This script deployed the relay on its SQLite store, as the container
+# beap-coordination on main. The relay is now PostgreSQL only and is provisioned by relayctl
+# (scripts/ops/relayctl). The existing container is the way back and needs no deploy: it keeps
+# running from its image. Before it touches anything this script now refuses
+#   - unless relay.optirando.com resolves to an address of the host it runs on (once the record
+#     points at the new relay, no deploy here may replace the way back), and
+#   - when the checkout has no SQLite store (any commit after the store was removed): an image
+#     built from it would not start without PostgreSQL settings and would replace the way back.
+# The rest of this file is the deploy as it was, for the record.
+#
 # Run on the relay server. The canonical copy lives in the repository at
 # code/scripts/ops/deploy-podman.sh.
 #
@@ -352,6 +362,25 @@ fi
 
 [[ -d "$CODE_DIR" ]] || fail "Code dir does not exist: $CODE_DIR"
 cd "$CODE_DIR"
+
+# --- Guards: nothing below may replace the way back (see the header) ---
+RELAY_NAME="relay.optirando.com"
+require_cmd getent
+require_cmd ip
+RELAY_ADDRS="$(getent ahosts "$RELAY_NAME" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+[[ -n "$RELAY_ADDRS" ]] || fail "${RELAY_NAME} does not resolve. Refusing to deploy: this script may only replace the relay that ${RELAY_NAME} points at."
+HOST_ADDRS="$(ip -o addr show | awk '{print $4}' | cut -d/ -f1 | sort -u)"
+RELAY_HERE=0
+while read -r a; do
+  if [[ -n "$a" ]] && grep -qxF "$a" <<<"$HOST_ADDRS"; then RELAY_HERE=1; fi
+done <<<"$RELAY_ADDRS"
+if [[ "$RELAY_HERE" -ne 1 ]]; then
+  fail "${RELAY_NAME} resolves to $(tr '\n' ' ' <<<"$RELAY_ADDRS")- not to this host. The relay has moved; the container ${CONTAINER} here is the way back and stays as it is. Refusing to deploy."
+fi
+log "${RELAY_NAME} resolves to this host"
+if [[ ! -f "packages/coordination-service/src/sqliteRelayStore.ts" ]]; then
+  fail "The checkout at $(git rev-parse --short HEAD) has no SQLite store: the relay is PostgreSQL only and is provisioned by relayctl (scripts/ops/relayctl). An image built from it would not start here and would replace the way back. The container ${CONTAINER} is left as it is. Refusing to deploy."
+fi
 
 # The relay must be able to fetch the signing keys, otherwise it rejects every token.
 JWKS_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 "$OIDC_JWKS_URL" 2>/dev/null || echo "000")"

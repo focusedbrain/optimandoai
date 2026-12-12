@@ -126,7 +126,7 @@ describe('BEAP v3 between two instances over the real relay', () => {
   })
 
   beforeEach(async () => {
-    relay.resetState()
+    await relay.resetState()
     installInMemoryConnectOffers()
     files.store.clear()
     files.failNext = false
@@ -251,11 +251,11 @@ describe('BEAP v3 between two instances over the real relay', () => {
     return { r, posted }
   }
 
-  function stored(hsId: string): string {
-    const row = relay
-      .db()
-      .prepare('SELECT capsule_json FROM coordination_capsules WHERE handshake_id = ? ORDER BY received_at DESC, rowid DESC LIMIT 1')
-      .get(hsId) as { capsule_json: string } | undefined
+  async function stored(hsId: string): Promise<string> {
+    const [row] = await relay.db().query<{ capsule_json: string }>(
+      'SELECT capsule_json FROM relay.capsule WHERE handshake_id = $1 ORDER BY seq DESC LIMIT 1',
+      [hsId],
+    )
     expect(row, 'relay stored the capsule').toBeTruthy()
     return row!.capsule_json
   }
@@ -273,7 +273,7 @@ describe('BEAP v3 between two instances over the real relay', () => {
     const { aliceDb, bobDb, bob, hsId } = await formActive()
     const { r, posted } = await sendViaRelay(aliceDb, qParams(hsId))
     expect(r.success, JSON.stringify(r)).toBe(true)
-    const wire = stored(hsId)
+    const wire = await stored(hsId)
     expect(JSON.parse(wire)).toEqual(posted)
     expect(wire).not.toContain('secret body')
 

@@ -1,8 +1,10 @@
 # Relay store on PostgreSQL
 
-The relay keeps its state in PostgreSQL 18 (`COORD_STORE=postgres`). Until SQLite is removed
-(next step of the move), `COORD_STORE=sqlite` remains selectable; there is no fallback from one
-store to the other.
+The relay keeps its state in PostgreSQL 18, its only store. It refuses to start without its
+PostgreSQL settings (`COORD_PG_*`, at least `COORD_PG_PASSWORD_FILE`), and it refuses the settings of
+the removed SQLite store (`COORD_STORE=sqlite`, `COORD_DB_PATH`, `COORD_DB_KEY_FILE`) instead of
+ignoring them. The old relay on main (container `beap-coordination`, built from an older commit)
+keeps its SQLite database: it is the way back, and nothing here changes it.
 
 ## Database setup (done by the provisioning tool)
 
@@ -37,7 +39,7 @@ Replication belongs to the cluster manager and is not set up here.
 
 | Variable | Meaning |
 |----------|---------|
-| `COORD_STORE` | `postgres` |
+| `COORD_STORE` | Optional; only `postgres` is accepted. |
 | `COORD_PG_HOST`, `COORD_PG_PORT`, `COORD_PG_DATABASE` | The one connection target (defaults `127.0.0.1`, `5432`, `relay`). |
 | `COORD_PG_USER` | Default `relay_app`. |
 | `COORD_PG_PASSWORD_FILE` | Password file, readable by its owner only. `COORD_PG_PASSWORD` and URLs are refused. |
@@ -77,7 +79,8 @@ from then). A closed invitation is removed 365 days after it closed, and its id 
 
 ## Who may change a handshake registration (wire contract 5)
 
-`relay.register_handshake` (and the same rule in the SQLite store, `decideRegistration`):
+`relay.register_handshake` (the same rule as the pure function `decideRegistration`, which the tests
+check it against):
 
 - A new registration is created as given; the caller must be named on one side.
 - An existing registration is changed only by a party, an account already on one side, and only on

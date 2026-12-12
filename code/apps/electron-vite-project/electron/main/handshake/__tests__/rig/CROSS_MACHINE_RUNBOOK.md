@@ -94,7 +94,8 @@ pnpm session:start
 
 Under the hood (no manual steps): full `electron-vite-project` build (stale binaries
 impossible), `coordination-service` build + start on port **51249** with
-`COORD_DB_PATH=/tmp/coord-xmachine.db`, logs to `~/relay-xmachine.log`, relay pid at
+its store in PostgreSQL (the local container `wrdesk-relay-pg-dev`, data in a named volume;
+needs podman running), logs to `~/relay-xmachine.log`, relay pid at
 `/tmp/coord-xmachine.pid`. Real SSO JWT validation (needs internet). **Do NOT** set
 `COORD_TEST_MODE=1` — harness-only.
 
@@ -259,7 +260,7 @@ For each step below, note the **timestamp** when you act so log lines can be mat
 ### F1. Relay down → queue holds → drains on recovery
 - **Do:** With both apps online and a message mid-send, **stop the relay**
   (`Ctrl-C` on the relay box). Send a host→sandbox message. Restart the relay
-  (`pnpm session:start` reuses the same `COORD_DB_PATH=/tmp/coord-xmachine.db`). Wait ~30 s.
+  (`pnpm session:start` reuses the same database in the `wrdesk-relay-pg-dev` container). Wait ~30 s.
 - **Expect:** the message is held while the relay is down and delivered after recovery,
   exactly once.
 - **Look:** host log `stored_offline` / outbound queue retains the row; after restart
@@ -298,7 +299,7 @@ Save, into `rig-evidence/<date>/`:
 3. App logs from both machines (paths above), trimmed to the session window.
 4. A filled copy of this checklist with PASS/FAIL + timestamp per step.
 5. For step 1: the relay registry row dump:
-   `sqlite3 /tmp/coord-xmachine.db 'SELECT handshake_id,initiator_device_id,acceptor_device_id,handshake_type FROM coordination_handshake_registry;'`
+   `podman exec wrdesk-relay-pg-dev psql -U postgres -d relay -c 'SELECT handshake_id,initiator_device_id,acceptor_device_id,initiator_device_role,acceptor_device_role FROM relay.handshake;'`
 6. Note for the final-smoke section: deployed relay version (if obtainable) + skew verdict.
 
 **INV-5:** before committing logs, confirm no plaintext message/content bodies are present

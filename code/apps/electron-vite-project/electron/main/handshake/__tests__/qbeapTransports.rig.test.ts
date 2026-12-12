@@ -62,8 +62,8 @@ describe('qBEAP message_package over relay transports (real relay)', () => {
     if (relay) await relay.dispose()
   })
 
-  beforeEach(() => {
-    relay.resetState()
+  beforeEach(async () => {
+    await relay.resetState()
     _resetEmailSendFn()
     setEmailSendFn(vi.fn().mockResolvedValue({ success: true, messageId: 'm1' }))
   })
@@ -103,7 +103,7 @@ describe('qBEAP message_package over relay transports (real relay)', () => {
     const res = await relay.request('POST', '/beap/capsule', { auth: ALICE_TOKEN, contentType: 'application/json', body: JSON.stringify(pkg) })
     expect(res.status).toBe(202) // no recipient WS → stored offline
 
-    const row = relay.db().prepare('SELECT capsule_json FROM coordination_capsules WHERE handshake_id=? ORDER BY received_at DESC LIMIT 1').get(hsId) as { capsule_json: string } | undefined
+    const [row] = await relay.db().query<{ capsule_json: string }>('SELECT capsule_json FROM relay.capsule WHERE handshake_id = $1 ORDER BY seq DESC LIMIT 1', [hsId])
     expect(row?.capsule_json).toBeTruthy()
     const stored = JSON.parse(row!.capsule_json)
     expect(stored.envelope).toBe(pkg.envelope)

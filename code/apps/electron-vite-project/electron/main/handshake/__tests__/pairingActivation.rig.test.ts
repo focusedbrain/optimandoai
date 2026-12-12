@@ -55,8 +55,8 @@ describe('pairing → ACTIVE over a real relay (two real instances)', () => {
   })
 
   // Phase 4 [IX.3.1]: inbound initiates stage a Connect offer; the accept RPC consents.
-  beforeEach(() => {
-    relay.resetState()
+  beforeEach(async () => {
+    await relay.resetState()
     _resetEmailSendFn()
     installInMemoryConnectOffers()
   })
@@ -130,10 +130,10 @@ describe('pairing → ACTIVE over a real relay (two real instances)', () => {
     expect(wsCapsule).toEqual(acceptWire)
 
     // (b) Stored: no WS → 202 + identical capsule retrievable from the store.
-    relay.resetState()
+    await relay.resetState()
     expect((await register()).status).toBe(200)
     expect(await rigRelayPost(relay, acceptWire, BOB_TOKEN)).toBe(202)
-    const storedJson = rigLastStored(relay, hsId)!
+    const storedJson = (await rigLastStored(relay, hsId))!
     const stored = JSON.parse(storedJson)
 
     // Identical signed wire across both transports (same core hash, same signatures).

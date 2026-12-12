@@ -17,14 +17,10 @@
  * storeBackend.ts, like the rest of the contract suite.
  */
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
-import { randomBytes } from 'node:crypto'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import type { AddressInfo } from 'node:net'
 import type { CoordinationConfig } from '../../src/config.js'
 import { createServer } from '../../src/server.js'
 import { createCleanup } from '../../src/cleanup.js'
-import { closedHandshakeKey } from '../../src/handshakeRegistry.js'
 import { routingKeysForTests } from '../routingKeysForTests.js'
 import { createTestDatabase, withClient, type TestDatabase } from '../postgres/pgTestDb'
 import { contractStoreName } from './storeBackend'
@@ -32,19 +28,14 @@ import { post, token, uid, hsId, devId, v4Capsule, postCapsule, connectReady, se
 
 let created: Awaited<ReturnType<typeof createServer>>
 let config: CoordinationConfig
-let pgDb: TestDatabase | undefined
+let pgDb: TestDatabase
 let relay: Relay
 const STORE = contractStoreName()
 const DAY = 86_400_000
 
 beforeAll(async () => {
-  let storeConfig: Record<string, unknown>
-  if (STORE === 'postgres') {
-    pgDb = await createTestDatabase()
-    storeConfig = { store: 'postgres', pg: pgDb.app }
-  } else {
-    storeConfig = { store: 'sqlite', db_path: join(tmpdir(), `coord-registration-${randomBytes(6).toString('hex')}.db`), db_key: randomBytes(32) }
-  }
+  pgDb = await createTestDatabase()
+  const storeConfig = { pg: pgDb.app }
   config = {
     port: 0,
     host: '127.0.0.1',
@@ -78,20 +69,12 @@ const status = (caller: string, body: Record<string, unknown>) => register(calle
 
 /** Move the end of an invitation (white box: store access). */
 async function setInvitationEnd(id: string, at: Date): Promise<void> {
-  if (pgDb) {
-    await withClient(pgDb.owner, (c) => c.query(`UPDATE relay.handshake SET invitation_expires_at = $2 WHERE handshake_id = $1`, [id, at]))
-  } else {
-    created.relay.store.getDb().prepare(`UPDATE coordination_handshake_registry SET invitation_expires_at = ? WHERE handshake_id = ?`).run(at.toISOString(), id)
-  }
+  await withClient(pgDb.owner, (c) => c.query(`UPDATE relay.handshake SET invitation_expires_at = $2 WHERE handshake_id = $1`, [id, at]))
 }
 
 /** Move the time an id was closed (white box: store access). */
 async function setClosedAt(id: string, at: Date): Promise<void> {
-  if (pgDb) {
-    await withClient(pgDb.owner, (c) => c.query(`UPDATE relay.handshake_closed SET closed_at = $2 WHERE id_hash = relay.closed_key($1)`, [id, at]))
-  } else {
-    created.relay.store.getDb().prepare(`UPDATE coordination_handshake_closed SET closed_at = ? WHERE id_hash = ?`).run(at.toISOString(), closedHandshakeKey(id))
-  }
+  await withClient(pgDb.owner, (c) => c.query(`UPDATE relay.handshake_closed SET closed_at = $2 WHERE id_hash = relay.closed_key($1)`, [id, at]))
 }
 
 const runCleanup = () => createCleanup(created.relay.store, config).run()

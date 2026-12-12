@@ -1,7 +1,4 @@
-import { randomBytes } from 'node:crypto'
 import { describe, test, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
-import { join } from 'path'
-import { tmpdir } from 'os'
 import http from 'http'
 import https from 'https'
 import WebSocket from 'ws'
@@ -11,6 +8,7 @@ import { createCleanup } from '../src/cleanup.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
 import { syntheticQBeapV3 } from '../../ingestion-core/test-fixtures/beapV3Wire'
 import { routingKeysForTests } from './routingKeysForTests.js'
+import { createRelayTestDb, type RelayTestDb } from './relayTestDb.js'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -71,8 +69,9 @@ function sealedServiceRpcCapsule(
   })
 }
 
-function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig {
+function makeConfig(db: RelayTestDb, overrides: Partial<CoordinationConfig> = {}): CoordinationConfig {
   const base: CoordinationConfig = {
+    pg: db.pg,
     port: 0,
     host: '127.0.0.1',
     tls_cert_path: null,
@@ -80,8 +79,6 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     oidc_issuer: 'https://auth.wrdesk.com/realms/wrdesk',
     oidc_jwks_url: 'https://auth.wrdesk.com/realms/wrdesk/protocol/openid-connect/certs',
     oidc_audience: null,
-    db_path: join(tmpdir(), `coord-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`),
-    db_key: randomBytes(32),
     capsule_retention_days: 7,
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
@@ -156,9 +153,11 @@ describe('coordination-service', () => {
   let port: number
   let config: CoordinationConfig
   let relay: Awaited<ReturnType<typeof createServer>>['relay'] | undefined
+  let db: RelayTestDb
 
   beforeAll(async () => {
-    config = makeConfig({})
+    db = await createRelayTestDb()
+    config = makeConfig(db)
     const result = await createServer(config)
     server = result.server
     relay = result.relay
@@ -171,20 +170,16 @@ describe('coordination-service', () => {
     })
   })
 
-  afterAll(() => {
+  afterAll(async () => {
     if (server) server.close()
-    if (relay) relay.store.close()
+    if (relay) await relay.store.close()
+    await db?.dispose()
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
     if (!relay) return
     relay.rateLimiter.resetForTests()
-    const d = relay.store.getDb()
-    if (d) {
-      d.exec(
-        'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports;',
-      )
-    }
+    await db.wipe()
   })
 
   test('handshake-health-report: POST snapshot + GET peer (same-principal)', async () => {
@@ -559,21 +554,18 @@ describe('coordination-service', () => {
       contentType: 'application/json',
     })
 
-    const db = relay!.store.getDb()
-    expect(db).toBeTruthy()
-    if (db) {
-      db.prepare(
-        `UPDATE coordination_capsules SET expires_at = ? WHERE handshake_id = ?`,
-      ).run('2000-01-01T00:00:00.000Z', hsId)
-    }
+    await db.query(
+      `UPDATE relay.capsule SET received_at = '1999-12-31T00:00:00Z', expires_at = '2000-01-01T00:00:00Z' WHERE handshake_id = $1`,
+      [hsId],
+    )
 
-    const before = db?.prepare(`SELECT COUNT(*) as c FROM coordination_capsules WHERE handshake_id = ?`).get(hsId) as { c: number }
-    expect(before?.c ?? 0).toBeGreaterThanOrEqual(1)
+    const before = await db.count(`SELECT count(*) FROM relay.capsule WHERE handshake_id = $1`, [hsId])
+    expect(before).toBeGreaterThanOrEqual(1)
 
-    relay!.store.cleanupExpired()
+    await relay!.store.cleanupExpired()
 
-    const after = db?.prepare(`SELECT COUNT(*) as c FROM coordination_capsules WHERE handshake_id = ?`).get(hsId) as { c: number }
-    expect(after?.c ?? 0).toBe(0)
+    const after = await db.count(`SELECT count(*) FROM relay.capsule WHERE handshake_id = $1`, [hsId])
+    expect(after).toBe(0)
   })
 
   test('CS_14_ws_heartbeat: WebSocket accepts connections and heartbeat runs', async () => {
@@ -944,10 +936,10 @@ describe('coordination-service', () => {
     })
     expect(r.status).toBe(200)
     expect(JSON.parse(r.body).registered).toBe(true)
-    const row = relay!.store
-      .getDb()
-      .prepare(`SELECT initiator_user_id FROM coordination_handshake_registry WHERE handshake_id = ?`)
-      .get(hsId) as { initiator_user_id: string } | undefined
+    const [row] = await db.query<{ initiator_user_id: string }>(
+      `SELECT initiator_user_id FROM relay.handshake WHERE handshake_id = $1`,
+      [hsId],
+    )
     expect(row?.initiator_user_id).toBe('reg01init')
   })
 
@@ -965,10 +957,10 @@ describe('coordination-service', () => {
     })
     expect(r.status).toBe(200)
     expect(JSON.parse(r.body).registered).toBe(true)
-    const row = relay!.store
-      .getDb()
-      .prepare(`SELECT acceptor_user_id FROM coordination_handshake_registry WHERE handshake_id = ?`)
-      .get(hsId) as { acceptor_user_id: string } | undefined
+    const [row] = await db.query<{ acceptor_user_id: string }>(
+      `SELECT acceptor_user_id FROM relay.handshake WHERE handshake_id = $1`,
+      [hsId],
+    )
     expect(row?.acceptor_user_id).toBe('reg02acc')
   })
 
@@ -987,11 +979,7 @@ describe('coordination-service', () => {
     expect(r.status).toBe(403)
     expect(JSON.parse(r.body).error).toBe('handshake_principal_mismatch')
     // Registry must have no row for this handshake.
-    const count = relay!.store
-      .getDb()
-      .prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`)
-      .get(hsId) as { c: number }
-    expect(count.c).toBe(0)
+    expect(await db.count(`SELECT count(*) FROM relay.handshake WHERE handshake_id = $1`, [hsId])).toBe(0)
   })
 
   test('CS_REG_04: spoofed self-pair (attacker asserts victim IDs for both slots) → 403, no row', async () => {
@@ -1012,11 +1000,7 @@ describe('coordination-service', () => {
     })
     expect(r.status).toBe(403)
     expect(JSON.parse(r.body).error).toBe('handshake_principal_mismatch')
-    const count = relay!.store
-      .getDb()
-      .prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`)
-      .get(hsId) as { c: number }
-    expect(count.c).toBe(0)
+    expect(await db.count(`SELECT count(*) FROM relay.handshake WHERE handshake_id = $1`, [hsId])).toBe(0)
   })
 
   test('CS_REG_05: missing acceptor_user_id → 400', async () => {
@@ -1061,18 +1045,16 @@ describe('coordination-service', () => {
       contentType: 'application/json',
     })
 
-    const db = relay!.store.getDb()
     // Registered three years ago and not used since.
     const oldDate = new Date(Date.now() - 3 * 365 * 86_400 * 1000).toISOString()
-    db.prepare(`UPDATE coordination_handshake_registry SET created_at = ? WHERE handshake_id = ?`).run(oldDate, hsId)
+    await db.query(`UPDATE relay.handshake SET created_at = $1 WHERE handshake_id = $2`, [oldDate, hsId])
 
-    const before = db.prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`).get(hsId) as { c: number }
-    expect(before?.c ?? 0).toBe(1)
+    const count = () => db.count(`SELECT count(*) FROM relay.handshake WHERE handshake_id = $1`, [hsId])
+    expect(await count()).toBe(1)
 
     await createCleanup(relay!.store, config).run()
 
-    const after = db.prepare(`SELECT COUNT(*) as c FROM coordination_handshake_registry WHERE handshake_id = ?`).get(hsId) as { c: number }
-    expect(after?.c ?? 0).toBe(1)
+    expect(await count()).toBe(1)
   })
 
   test('CS_18_same_principal_register_requires_distinct_device_ids', async () => {
@@ -1149,18 +1131,16 @@ describe('coordination-service', () => {
       contentType: 'application/json',
     })
     expect(r.status).toBe(200)
-    const row = relay!.store
-      .getDb()
-      .prepare(
-        `SELECT initiator_device_role, acceptor_device_role, initiator_device_name, acceptor_device_name
-         FROM coordination_handshake_registry WHERE handshake_id = ?`,
-      )
-      .get(hsId) as {
+    const [row] = await db.query<{
       initiator_device_role: string | null
       acceptor_device_role: string | null
       initiator_device_name: string | null
       acceptor_device_name: string | null
-    }
+    }>(
+      `SELECT initiator_device_role, acceptor_device_role, initiator_device_name, acceptor_device_name
+       FROM relay.handshake WHERE handshake_id = $1`,
+      [hsId],
+    )
     expect(row.initiator_device_role).toBe('host')
     expect(row.acceptor_device_role).toBe('sandbox')
     expect(row.initiator_device_name).toBe('Primary')
@@ -1536,14 +1516,12 @@ describe('coordination-service', () => {
         String(args[1] ?? '').includes('pending_recipient_device_id'),
     )
     expect(foundMismatch).toBe(true)
-    const pending = relay?.store
-      .getDb()
-      .prepare(
-        `SELECT COUNT(*) as c FROM coordination_capsules
-         WHERE recipient_user_id = ? AND acknowledged_at IS NULL AND trim(coalesce(recipient_device_id,'')) = ?`,
-      )
-      .get(user, devSbx) as { c: number }
-    expect(pending.c).toBeGreaterThan(0)
+    // A capsule is deleted on its ACK, so every row is still pending.
+    const pending = await db.count(
+      `SELECT count(*) FROM relay.capsule WHERE recipient_user_id = $1 AND trim(coalesce(recipient_device_id, '')) = $2`,
+      [user, devSbx],
+    )
+    expect(pending).toBeGreaterThan(0)
     ws.close()
   })
 
@@ -1563,10 +1541,7 @@ describe('coordination-service', () => {
       auth: `test-${user}-pro`,
       contentType: 'application/json',
     })
-    const before = relay?.store
-      .getDb()
-      .prepare(`SELECT COUNT(*) as c FROM coordination_capsules WHERE handshake_id = ?`)
-      .get(hsId) as { c: number }
+    const before = await db.count(`SELECT count(*) FROM relay.capsule WHERE handshake_id = $1`, [hsId])
     const o = JSON.parse(samePrincipalCapsule(hsId, user, devHost, devSbx)) as { core: Record<string, unknown> }
     o.core.sender_device_id = 'wrong-sender-sp05'
     const r = await request(port, 'POST', '/beap/capsule', {
@@ -1575,11 +1550,8 @@ describe('coordination-service', () => {
       contentType: 'application/json',
     })
     expect(r.status).toBe(403)
-    const after = relay?.store
-      .getDb()
-      .prepare(`SELECT COUNT(*) as c FROM coordination_capsules WHERE handshake_id = ?`)
-      .get(hsId) as { c: number }
-    expect(after.c).toBe(before.c)
+    const after = await db.count(`SELECT count(*) FROM relay.capsule WHERE handshake_id = $1`, [hsId])
+    expect(after).toBe(before)
   })
 
   test('CS_SP_06: cross-principal online recipient → 200 (unchanged)', async () => {
@@ -2086,7 +2058,7 @@ describe('coordination-service', () => {
       auth: 'test-sbxinit01-free',
       contentType: 'application/json',
     })
-    const before = (relay.store.getDb().prepare('SELECT COUNT(*) as c FROM coordination_capsules').get() as { c: number }).c
+    const before = await db.count('SELECT count(*) FROM relay.capsule')
     const r = await request(port, 'POST', '/beap/capsule', {
       body: sandboxCapsule(hsId, 'sbxinit01', true),
       auth: 'test-sbxinit01-free',
@@ -2096,7 +2068,7 @@ describe('coordination-service', () => {
     const j = JSON.parse(r.body) as { error?: string; upgrade_url?: string }
     expect(j.error).toBe('sandbox_entitlement_required')
     expect(j.upgrade_url).toBe('https://optirando.com/pricing')
-    const after = (relay.store.getDb().prepare('SELECT COUNT(*) as c FROM coordination_capsules').get() as { c: number }).c
+    const after = await db.count('SELECT count(*) FROM relay.capsule')
     expect(after).toBe(before)
   })
 
@@ -2166,7 +2138,7 @@ describe('coordination-service', () => {
         auth: `test-${user}-free`,
         contentType: 'application/json',
       })
-      const before = (relay.store.getDb().prepare('SELECT COUNT(*) as c FROM coordination_capsules').get() as { c: number }).c
+      const before = await db.count('SELECT count(*) FROM relay.capsule')
       const body = JSON.parse(sandboxCapsule(hsId, user, true)) as Record<string, unknown>
       body.sender_device_id = 'dev-host-sbx05'
       body.receiver_device_id = 'dev-sbx-sbx05'
@@ -2178,7 +2150,7 @@ describe('coordination-service', () => {
       expect(r.status).toBe(403)
       const j = JSON.parse(r.body) as { error?: string }
       expect(j.error).toBe('sandbox_entitlement_required')
-      const after = (relay.store.getDb().prepare('SELECT COUNT(*) as c FROM coordination_capsules').get() as { c: number }).c
+      const after = await db.count('SELECT count(*) FROM relay.capsule')
       expect(after).toBe(before)
     },
   )
@@ -2207,21 +2179,22 @@ describe('coordination-service', () => {
       auth: 'test-sbxinit07-free',
       contentType: 'application/json',
     })
-    const before = (relay.store.getDb().prepare('SELECT COUNT(*) as c FROM coordination_capsules').get() as { c: number }).c
+    const before = await db.count('SELECT count(*) FROM relay.capsule')
     await request(port, 'POST', '/beap/capsule', {
       body: sandboxCapsule(hsId, 'sbxinit07', true),
       auth: 'test-sbxinit07-free',
       contentType: 'application/json',
     })
-    const after = (relay.store.getDb().prepare('SELECT COUNT(*) as c FROM coordination_capsules').get() as { c: number }).c
+    const after = await db.count('SELECT count(*) FROM relay.capsule')
     expect(after).toBe(before)
   })
 
   // ─── PR 3 — Same-principal unmetered BEAP transport ─────────────────────────
   //
-  // Unit tests: isSamePrincipalHandshake predicate (direct registry calls)
+  // The relay treats a handshake as same-principal when one account is on both sides of its
+  // stored row (server.ts); these read that row.
 
-  test('REG_PRED_01: isSamePrincipalHandshake: same-user row → true', async () => {
+  test('REG_PRED_01: same principal: same-user row → true', async () => {
     if (!relay) return
     const hsId = 'hs-pred-01'
     await request(port, 'POST', '/beap/register-handshake', {
@@ -2235,10 +2208,11 @@ describe('coordination-service', () => {
       auth: 'test-preduser01-pro',
       contentType: 'application/json',
     })
-    expect(relay.handshakeRegistry.isSamePrincipalHandshake(hsId)).toBe(true)
+    const h = await relay.store.getHandshake(hsId)
+    expect(h !== null && h.initiator_user_id === h.acceptor_user_id).toBe(true)
   })
 
-  test('REG_PRED_02: isSamePrincipalHandshake: cross-user row → false', async () => {
+  test('REG_PRED_02: same principal: cross-user row → false', async () => {
     if (!relay) return
     const hsId = 'hs-pred-02'
     await request(port, 'POST', '/beap/register-handshake', {
@@ -2250,12 +2224,14 @@ describe('coordination-service', () => {
       auth: 'test-predinit02-pro',
       contentType: 'application/json',
     })
-    expect(relay.handshakeRegistry.isSamePrincipalHandshake(hsId)).toBe(false)
+    const h = await relay.store.getHandshake(hsId)
+    expect(h).not.toBeNull()
+    expect(h!.initiator_user_id === h!.acceptor_user_id).toBe(false)
   })
 
-  test('REG_PRED_03: isSamePrincipalHandshake: no row for handshake ID → false', () => {
+  test('REG_PRED_03: same principal: no row for handshake ID → not same-principal', async () => {
     if (!relay) return
-    expect(relay.handshakeRegistry.isSamePrincipalHandshake('hs-does-not-exist-pred03')).toBe(false)
+    expect(await relay.store.getHandshake('hs-does-not-exist-pred03')).toBeNull()
   })
 
   // Integration tests: /beap/capsule — same-principal unmetered
@@ -2448,7 +2424,7 @@ describe('coordination-service', () => {
     expect(statuses.every((s) => s !== 429)).toBe(true)
   })
 
-  test('CS_P2P_08: successful p2p-signal does not insert coordination_capsules', async () => {
+  test('CS_P2P_08: successful p2p-signal does not insert a capsule row', async () => {
     const hsId = 'hs-p2p-no-capsule-row'
     const user = 'p2pnocapuser'
     const devHost = 'dev-host-nocap'
@@ -2465,10 +2441,7 @@ describe('coordination-service', () => {
       auth: `test-${user}-pro`,
       contentType: 'application/json',
     })
-    const before = relay?.store
-      .getDb()
-      .prepare('SELECT COUNT(*) as c FROM coordination_capsules')
-      .get() as { c: number }
+    const before = await db.count('SELECT count(*) FROM relay.capsule')
     const sbxWs = await wsConnectWithDevice(port, `test-${user}-pro`, devSbx)
     await new Promise((r) => setTimeout(r, 100))
     const t0 = new Date()
@@ -2490,11 +2463,8 @@ describe('coordination-service', () => {
       contentType: 'application/json',
     })
     expect(r.status).toBe(200)
-    const after = relay?.store
-      .getDb()
-      .prepare('SELECT COUNT(*) as c FROM coordination_capsules')
-      .get() as { c: number }
-    expect(after.c).toBe(before.c)
+    const after = await db.count('SELECT count(*) FROM relay.capsule')
+    expect(after).toBe(before)
     sbxWs.close()
   })
 })
@@ -2503,9 +2473,11 @@ describe('coordination-service fail-close', () => {
   let server: http.Server | https.Server
   let port: number
   let relay: Awaited<ReturnType<typeof createServer>>['relay'] | undefined
+  let db: RelayTestDb
 
   beforeAll(async () => {
-    const config = makeConfig({})
+    db = await createRelayTestDb()
+    const config = makeConfig(db)
     const result = await createServer(config)
     server = result.server
     relay = result.relay
@@ -2518,24 +2490,31 @@ describe('coordination-service fail-close', () => {
     })
   })
 
-  afterAll(() => {
+  afterAll(async () => {
     if (server) server.close()
-    if (relay) relay.store.close()
+    await db?.dispose()
   })
 
   test('health returns 503 when storage unavailable', async () => {
     if (!relay) return
-    relay.store.close()
+    await relay.store.close()
     const r = await request(port, 'GET', '/health')
     expect(r.status).toBe(503)
     const body = JSON.parse(r.body)
     expect(body.status).toBe('degraded')
   })
 
-  test('REG_PRED_04: isSamePrincipalHandshake: storage closed → false, no exception propagates', () => {
-    // relay.store is already closed by the preceding test in this suite.
+  test('REG_PRED_04: store unavailable → a capsule is answered 503 "Storage unavailable", the relay keeps serving', async () => {
+    // relay.store is already closed by the preceding test in this suite. The relay still answers,
+    // and the process keeps running (an unanswered failure would end it).
     if (!relay) return
-    expect(() => relay!.handshakeRegistry.isSamePrincipalHandshake('any-handshake-id')).not.toThrow()
-    expect(relay.handshakeRegistry.isSamePrincipalHandshake('any-handshake-id')).toBe(false)
+    const r = await request(port, 'POST', '/beap/capsule', {
+      body: validBeapCapsule('hs-store-down'),
+      auth: 'test-sender1-pro',
+      contentType: 'application/json',
+    })
+    expect(r.status).toBe(503)
+    expect(JSON.parse(r.body)).toEqual({ error: 'Storage unavailable' })
+    expect((await request(port, 'GET', '/health')).status).toBe(503)
   })
 })

@@ -4,7 +4,8 @@
  *
  * Usage: pnpm session:stop
  */
-const { stopRelay, RELAY_DB } = require('./session/lib.cjs')
+const { stopRelay } = require('./session/lib.cjs')
+const { RELAY_PG_CONTAINER } = require('./session/relayPostgres.cjs')
 
 function main() {
   const result = stopRelay()
@@ -15,7 +16,7 @@ function main() {
   } else {
     console.log('relay not running (stale pid file removed)')
   }
-  console.log(`relay db preserved at ${RELAY_DB}`)
+  console.log(`relay database preserved in the ${RELAY_PG_CONTAINER} container's volume`)
 }
 
 main()

@@ -1,19 +1,15 @@
 /**
  * Contract suite — the store the relay under test runs on.
  *
- * This is the only file of the contract suite that knows about a store. The test files never
- * see it: they drive the relay through HTTP and WebSocket only. RELAY_CONTRACT_STORE selects
- * the store (default: sqlite):
- *   sqlite    an encrypted database file in the temp directory
- *   postgres  a fresh database on the test PostgreSQL (run through scripts/relay-pg-testdb.cjs),
- *             set up by db/bootstrap.sql and the migrations, the relay connected as relay_app
+ * This is the only file of the contract suite that knows about the store. The test files never
+ * see it: they drive the relay through HTTP and WebSocket only. The store is PostgreSQL, the
+ * relay's only store: a fresh database on the test PostgreSQL (run through
+ * scripts/relay-pg-testdb.cjs), set up by db/bootstrap.sql and the migrations, the relay connected
+ * as relay_app.
  */
-import { randomBytes } from 'node:crypto'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
-import { createTestDatabase } from '../postgres/pgTestDb'
+import { createRelayTestDb } from '../relayTestDb'
 
-export type ContractStoreName = 'sqlite' | 'postgres'
+export type ContractStoreName = 'postgres'
 
 export interface ContractStore {
   readonly name: ContractStoreName
@@ -23,27 +19,14 @@ export interface ContractStore {
 }
 
 export function contractStoreName(): ContractStoreName {
-  const v = (process.env.RELAY_CONTRACT_STORE ?? 'sqlite').trim().toLowerCase()
-  if (v !== 'sqlite' && v !== 'postgres') throw new Error(`RELAY_CONTRACT_STORE=${v}: unknown store`)
-  return v
+  return 'postgres'
 }
 
 export async function createContractStore(): Promise<ContractStore> {
-  const name = contractStoreName()
-  if (name === 'postgres') {
-    const db = await createTestDatabase()
-    return {
-      name,
-      config: { store: 'postgres', pg: db.app },
-      dispose: () => db.drop(),
-    }
-  }
-  const dbPath = join(tmpdir(), `coord-contract-${Date.now()}-${randomBytes(6).toString('hex')}.db`)
+  const db = await createRelayTestDb()
   return {
-    name,
-    config: { store: 'sqlite', db_path: dbPath, db_key: randomBytes(32) },
-    async dispose() {
-      /* temp file is left to the OS */
-    },
+    name: 'postgres',
+    config: { pg: db.pg },
+    dispose: () => db.dispose(),
   }
 }

@@ -1,15 +1,15 @@
 /**
  * Coordination Service — the relay's storage, as one asynchronous interface.
  *
- * Every operation that must be atomic is one method here, so each store implementation makes
- * it atomic in its own way (a SQLite transaction, a PostgreSQL transaction or function). Callers
- * never compose a check and a write out of two calls.
+ * Every operation that must be atomic is one method here, made atomic by the store (a PostgreSQL
+ * transaction or function). Callers never compose a check and a write out of two calls. PostgreSQL
+ * is the only store (decision D1).
  */
 
 import type { HandshakeEntry, RegisterHandshakeResult, CallerIdentity, ClosedReason } from './handshakeRegistry.js'
 import type { PairingCodeEntry, RegisterResult } from './pairingCodeRegistry.js'
 
-export type RelayStoreKind = 'sqlite' | 'postgres'
+export type RelayStoreKind = 'postgres'
 
 export interface PendingCapsule {
   id: string
@@ -103,7 +103,7 @@ export interface RelayStore {
   close(): Promise<void>
   /** The store answers a trivial query. */
   checkHealth(): Promise<boolean>
-  /** The data is encrypted at rest (SQLite: the open file is SQLCipher). */
+  /** The data volume is encrypted at rest, as reported by the provisioning tool (relay.ops_status). */
   storageEncrypted(): Promise<boolean>
 
   // ── capsules ──────────────────────────────────────────────────────────────

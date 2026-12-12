@@ -10,19 +10,17 @@
  *   - input validation (non-6-digit, missing fields, mismatched user_id/sub)
  */
 
-import { randomBytes } from 'node:crypto'
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'vitest'
-import { join } from 'path'
-import { tmpdir } from 'os'
 import http from 'http'
 import https from 'https'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { routingKeysForTests } from './routingKeysForTests.js'
+import { createRelayTestDb, type RelayTestDb } from './relayTestDb.js'
 
 process.env.COORD_TEST_MODE = '1'
 
-function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig {
+function makeConfig(db: RelayTestDb, overrides: Partial<CoordinationConfig> = {}): CoordinationConfig {
   const base: CoordinationConfig = {
     port: 0,
     host: '127.0.0.1',
@@ -31,8 +29,7 @@ function makeConfig(overrides: Partial<CoordinationConfig>): CoordinationConfig 
     oidc_issuer: 'https://auth.wrdesk.com/realms/wrdesk',
     oidc_jwks_url: 'https://auth.wrdesk.com/realms/wrdesk/protocol/openid-connect/certs',
     oidc_audience: null,
-    db_path: join(tmpdir(), `coord-pair-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`),
-    db_key: randomBytes(32),
+    pg: db.pg,
     capsule_retention_days: 7,
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
@@ -94,8 +91,11 @@ describe('coordination-service: pairing codes', () => {
   let port: number
   let relay: Awaited<ReturnType<typeof createServer>>['relay'] | undefined
 
+  let db: RelayTestDb
+
   beforeAll(async () => {
-    const cfg = makeConfig({})
+    db = await createRelayTestDb()
+    const cfg = makeConfig(db)
     const result = await createServer(cfg)
     server = result.server
     relay = result.relay
@@ -108,19 +108,15 @@ describe('coordination-service: pairing codes', () => {
     })
   })
 
-  afterAll(() => {
+  afterAll(async () => {
     if (server) server.close()
-    if (relay) relay.store.close()
+    if (relay) await relay.store.close()
+    await db?.dispose()
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
     if (!relay) return
-    const d = relay.store.getDb()
-    if (d) {
-      d.exec(
-        'DELETE FROM coordination_pairing_codes;',
-      )
-    }
+    await db.wipe()
   })
 
   test('PC_01_register_then_resolve_happy_path', async () => {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * PostgreSQL for the LAN coordination relay (test-infra only), used when
- * WRDESK_RELAY_STORE=postgres. Prepares the database the way the provisioning tool will:
+ * PostgreSQL for the LAN coordination relay (test-infra only): the relay's only store.
+ * Prepares the database the way the provisioning tool will:
  *   - a local container of the pinned PostgreSQL image, published on 127.0.0.1 only, its data in
  *     a named volume (kept across restarts; `podman volume rm wrdesk-relay-pg-dev-data` resets it)
  *   - db/bootstrap.sql as superuser, one password file per role (readable by this user only)
@@ -32,6 +32,17 @@ function run(args, opts = {}) {
   return r
 }
 
+/** One line naming what to start when no container runtime answers. */
+function requireContainerRuntime() {
+  const r = spawnSync(CLI, ['info'], { encoding: 'utf8' })
+  if (r.error || r.status !== 0) {
+    throw new Error(
+      `the relay runs on PostgreSQL in a container and ${CLI} does not answer: start it first ` +
+        `(${CLI === 'podman' ? 'podman machine start' : `start ${CLI}`}), or set WRDESK_RELAY_CONTAINER_CLI=docker with Docker running`,
+    )
+  }
+}
+
 function secretFile(name) {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
   const p = path.join(STATE_DIR, `${name}.pw`)
@@ -48,6 +59,7 @@ function psql(sql, database = 'postgres') {
 }
 
 function ensureContainer() {
+  requireContainerRuntime()
   const adminPw = secretFile('postgres')
   const state = run(['inspect', '--format', '{{.State.Running}}', NAME])
   if (state.status === 0 && state.stdout.trim() === 'true') return

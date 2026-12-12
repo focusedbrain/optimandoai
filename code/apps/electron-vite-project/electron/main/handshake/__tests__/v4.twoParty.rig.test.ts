@@ -71,8 +71,8 @@ describe('handshake v4 between two instances over the real relay', () => {
     if (relay) await relay.dispose()
   })
 
-  beforeEach(() => {
-    relay.resetState()
+  beforeEach(async () => {
+    await relay.resetState()
     installInMemoryConnectOffers()
     mailed.length = 0
     _resetEmailSendFn()
@@ -93,11 +93,8 @@ describe('handshake v4 between two instances over the real relay', () => {
     if (res.status >= 400) console.log('[V4-RIG] relayPost', res.status, res.body.slice(0, 300))
     return res.status
   }
-  function lastStored(handshakeId: string): string | undefined {
-    const row = relay
-      .db()
-      .prepare('SELECT capsule_json FROM coordination_capsules WHERE handshake_id = ? ORDER BY received_at DESC, rowid DESC LIMIT 1')
-      .get(handshakeId) as { capsule_json: string } | undefined
+  async function lastStored(handshakeId: string): Promise<string | undefined> {
+    const [row] = await relay.db().query<{ capsule_json: string }>('SELECT capsule_json FROM relay.capsule WHERE handshake_id = $1 ORDER BY seq DESC LIMIT 1', [handshakeId])
     return row?.capsule_json
   }
 
@@ -183,7 +180,7 @@ describe('handshake v4 between two instances over the real relay', () => {
 
     // ── The relay carries the accept unchanged; Alice ingests it. ──
     expect([200, 202]).toContain(await relayPost(acceptWire, BOB_TOKEN))
-    const acceptFromRelay = lastStored(hsId)!
+    const acceptFromRelay = (await lastStored(hsId))!
     expect(JSON.parse(acceptFromRelay)).toEqual(acceptWire)
     const aliceAccept = await ingest(acceptFromRelay, aliceDb, alice)
     expect(aliceAccept.success, JSON.stringify(aliceAccept.handshake_result ?? aliceAccept)).toBe(true)
@@ -204,12 +201,12 @@ describe('handshake v4 between two instances over the real relay', () => {
     expect(bobCs.wire.core.prev_core_hash).toBe(coreHashV4(acceptWire.core))
 
     expect([200, 202]).toContain(await relayPost(aliceCs.wire, ALICE_TOKEN))
-    const bobIn = await ingest(lastStored(hsId)!, bobDb, bob)
+    const bobIn = await ingest((await lastStored(hsId))!, bobDb, bob)
     expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
     expect(bobIn.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
 
     expect([200, 202]).toContain(await relayPost(bobCs.wire, BOB_TOKEN))
-    const aliceIn = await ingest(lastStored(hsId)!, aliceDb, alice)
+    const aliceIn = await ingest((await lastStored(hsId))!, aliceDb, alice)
     expect(aliceIn.success, JSON.stringify(aliceIn.handshake_result ?? aliceIn)).toBe(true)
     expect(aliceIn.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
 
@@ -282,7 +279,7 @@ describe('handshake v4 between two instances over the real relay', () => {
     expect(getHandshakePins(aliceDb, hsId)!.local_kem_kid).toBe(newKem.kem_kid)
 
     expect([200, 202]).toContain(await relayPost(rotWire, ALICE_TOKEN))
-    const bobIn = await ingest(lastStored(hsId)!, bobDb, bob)
+    const bobIn = await ingest((await lastStored(hsId))!, bobDb, bob)
     expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
     const bobPins = getHandshakePins(bobDb, hsId)!
     expect(bobPins.peer_kem_kid).toBe(newKem.kem_kid)
@@ -365,7 +362,7 @@ describe('handshake v4 between two instances over the real relay', () => {
     expect(getHandshakeRecord(bobDb, hsId)!.state).toBe(HandshakeState.ACTIVE)
 
     expect([200, 202]).toContain(await relayPost(revokeWire, ALICE_TOKEN))
-    const bobIn = await ingest(lastStored(hsId)!, bobDb, bob)
+    const bobIn = await ingest((await lastStored(hsId))!, bobDb, bob)
     expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
     expect(getHandshakeRecord(bobDb, hsId)!.state).toBe(HandshakeState.REVOKED)
   })

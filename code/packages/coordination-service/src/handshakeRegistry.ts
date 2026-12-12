@@ -1,7 +1,8 @@
 /**
  * Coordination Service — Handshake registry
  * Tracks which handshakes exist and who can send.
- * Authoritative state lives in storage adapter.
+ * Authoritative state lives in the PostgreSQL store (postgresRelayStore.ts); this module holds the
+ * rules it applies.
  *
  * Identity binding is full-claim [VII.3.8–3.10] via the shared guard
  * (@repo/ingestion-core): each principal side is bound as (sub, iss). Legacy
@@ -9,7 +10,7 @@
  * their issuer on the next register-handshake from that principal ("re-register
  * on next client contact"); once recorded, an issuer is immutable for the row.
  *
- * Who may create or change a row (decideRegistration, the same rule in both stores):
+ * Who may create or change a row (decideRegistration):
  * - Create: any authenticated caller named on one side (the route checks that); a side not known
  *   by its account yet is an e-mail fingerprint, open for INVITATION_OPEN_SECONDS.
  * - Change: only a party, i.e. an account already on one side, and only its own side (device id,
@@ -24,7 +25,6 @@
 
 import { createHash } from 'node:crypto'
 import { fullClaimIdentityMatch } from '@repo/ingestion-core'
-import type { StoreAdapter } from './store.js'
 import { isEmailRoute } from './emailRoute.js'
 
 export interface HandshakeEntry {
@@ -353,219 +353,4 @@ export function deviceRoleForSender(
   if ((h.initiator_device_id ?? '').trim() === sd) return normalizeRole(h.initiator_device_role)
   if ((h.acceptor_device_id ?? '').trim() === sd) return normalizeRole(h.acceptor_device_role)
   return null
-}
-
-export interface HandshakeRegistryAdapter {
-  registerHandshake(
-    handshakeId: string,
-    initiatorUserId: string,
-    acceptorUserId: string,
-    /** Ignored: the relay never stores an e-mail address (D-A). Kept for the positional signature until SQLite is removed. */
-    initiatorEmail?: string,
-    /** Ignored, see initiatorEmail. */
-    acceptorEmail?: string,
-    initiatorDeviceId?: string,
-    acceptorDeviceId?: string,
-    initiatorDeviceRole?: string,
-    acceptorDeviceRole?: string,
-    initiatorDeviceName?: string,
-    acceptorDeviceName?: string,
-    /**
-     * Authenticated caller — stamps the issuer onto the side(s) whose user id
-     * equals the caller's sub (lazy backfill; first recorded issuer wins).
-     * Registration is refused when the caller's issuer conflicts with an
-     * already-recorded issuer for their side.
-     */
-    callerIdentity?: CallerIdentity,
-    /** The initiator renews the invitation of the acceptor side (INVITATION_OPEN_SECONDS from now). */
-    renewInvitation?: boolean,
-  ): RegisterHandshakeResult
-  /** @internal exposed for relay capsule validation */
-  getHandshake(handshakeId: string): HandshakeEntry | null
-  getRecipientForSender(
-    handshakeId: string,
-    senderUserId: string,
-    senderDeviceId?: string,
-    senderIss?: string | null,
-  ): RecipientRoute | null
-  isSenderAuthorized(handshakeId: string, senderUserId: string, senderIss?: string | null): boolean
-  /**
-   * Full-claim check of an authenticated identity against the side of the
-   * registry row it claims to be (by sub). Used by the beap_ingest_ack binding.
-   */
-  identityMatchesRegisteredPrincipal(
-    handshakeId: string,
-    identity: { sub: string; iss?: string | null },
-  ): boolean
-  /**
-   * Resolve the device role ('host' | 'sandbox') for the given sender device id
-   * within a handshake row, by matching it against the stored initiator/acceptor
-   * device ids. Returns null when the row, the device id, or its role is unknown.
-   * Used by the coordination ingress backstop to refuse data-plane capsules from a
-   * sandbox-role device while permitting its control-plane / plumbing capsules.
-   */
-  getDeviceRoleForSender(
-    handshakeId: string,
-    senderDeviceId: string | undefined | null,
-  ): 'host' | 'sandbox' | null
-  /**
-   * True iff a registry row exists for `handshakeId` and both user IDs are
-   * identical — i.e. both endpoints belong to the same `wrdesk_user_id`.
-   *
-   * This is the relay's server-side authority for granting same-principal
-   * unmetered BEAP transport (PR 3). The predicate reads only the registry;
-   * it is not influenced by any client-supplied field. Returns `false` for
-   * missing rows, mismatched IDs, or any read error — never throws.
-   */
-  isSamePrincipalHandshake(handshakeId: string): boolean
-}
-
-export function createHandshakeRegistry(store: StoreAdapter): HandshakeRegistryAdapter {
-  return {
-    registerHandshake(
-      handshakeId: string,
-      initiatorUserId: string,
-      acceptorUserId: string,
-      initiatorEmail?: string,
-      acceptorEmail?: string,
-      initiatorDeviceId?: string,
-      acceptorDeviceId?: string,
-      initiatorDeviceRole?: string,
-      acceptorDeviceRole?: string,
-      initiatorDeviceName?: string,
-      acceptorDeviceName?: string,
-      callerIdentity?: CallerIdentity,
-      renewInvitation?: boolean,
-    ): RegisterHandshakeResult {
-      const db = store.getDb()
-      void initiatorEmail
-      void acceptorEmail
-      const read = (id: string) => this.getHandshake(id)
-      // Read, decide and write in one transaction: registrations of one row cannot interleave.
-      const tx = db.transaction((): RegisterHandshakeResult => {
-        const existing = read(handshakeId)
-        if (!existing) {
-          const closed = db
-            .prepare(`SELECT reason FROM coordination_handshake_closed WHERE id_hash = ?`)
-            .get(closedHandshakeKey(handshakeId)) as { reason: ClosedReason } | undefined
-          if (closed) return { ok: false, reason: 'handshake_closed', closedReason: closed.reason }
-        }
-        const d = decideRegistration(
-          existing,
-          {
-            handshakeId,
-            initiatorUserId,
-            acceptorUserId,
-            initiatorDeviceId,
-            acceptorDeviceId,
-            initiatorDeviceRole,
-            acceptorDeviceRole,
-            initiatorDeviceName,
-            acceptorDeviceName,
-            renewInvitation,
-          },
-          callerIdentity,
-          Date.now(),
-        )
-        if (!d.ok) return d
-        const r = d.row
-        db.prepare(
-          `INSERT INTO coordination_handshake_registry (
-             handshake_id, initiator_user_id, acceptor_user_id,
-             initiator_device_id, acceptor_device_id,
-             initiator_device_role, acceptor_device_role,
-             initiator_device_name, acceptor_device_name,
-             initiator_iss, acceptor_iss, invitation_expires_at,
-             created_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(handshake_id) DO UPDATE SET
-             initiator_user_id = excluded.initiator_user_id,
-             acceptor_user_id = excluded.acceptor_user_id,
-             initiator_device_id = excluded.initiator_device_id,
-             acceptor_device_id = excluded.acceptor_device_id,
-             initiator_device_role = excluded.initiator_device_role,
-             acceptor_device_role = excluded.acceptor_device_role,
-             initiator_device_name = excluded.initiator_device_name,
-             acceptor_device_name = excluded.acceptor_device_name,
-             initiator_iss = excluded.initiator_iss,
-             acceptor_iss = excluded.acceptor_iss,
-             invitation_expires_at = excluded.invitation_expires_at`,
-        ).run(
-          r.handshake_id,
-          r.initiator_user_id,
-          r.acceptor_user_id,
-          r.initiator_device_id,
-          r.acceptor_device_id,
-          r.initiator_device_role,
-          r.acceptor_device_role,
-          r.initiator_device_name,
-          r.acceptor_device_name,
-          r.initiator_iss,
-          r.acceptor_iss,
-          r.invitation_expires_at,
-          new Date().toISOString(),
-        )
-        return {
-          ok: true,
-          ignored: d.ignored,
-          invitationExpiresAt: r.invitation_expires_at,
-          initiatorUserId: r.initiator_user_id,
-          acceptorUserId: r.acceptor_user_id,
-        }
-      })
-      return tx()
-    },
-
-    getHandshake(handshakeId: string): HandshakeEntry | null {
-      const db = store.getDb()
-      const row = db.prepare(
-        `SELECT handshake_id, initiator_user_id, acceptor_user_id,
-                
-                initiator_device_id, acceptor_device_id,
-                initiator_device_role, acceptor_device_role,
-                initiator_device_name, acceptor_device_name,
-                initiator_iss, acceptor_iss, invitation_expires_at,
-                created_at FROM coordination_handshake_registry WHERE handshake_id = ?`,
-      ).get(handshakeId) as HandshakeEntry | undefined
-      return row ?? null
-    },
-
-    getRecipientForSender(
-      handshakeId: string,
-      senderUserId: string,
-      senderDeviceId?: string,
-      senderIss?: string | null,
-    ): RecipientRoute | null {
-      return recipientForSender(this.getHandshake(handshakeId), senderUserId, senderDeviceId, senderIss)
-    },
-
-    isSenderAuthorized(handshakeId: string, senderUserId: string, senderIss?: string | null): boolean {
-      return senderAuthorized(this.getHandshake(handshakeId), senderUserId, senderIss)
-    },
-
-    identityMatchesRegisteredPrincipal(
-      handshakeId: string,
-      identity: { sub: string; iss?: string | null },
-    ): boolean {
-      return identityMatchesPrincipal(this.getHandshake(handshakeId), identity)
-    },
-
-    getDeviceRoleForSender(
-      handshakeId: string,
-      senderDeviceId: string | undefined | null,
-    ): 'host' | 'sandbox' | null {
-      if (!(senderDeviceId ?? '').trim()) return null
-      return deviceRoleForSender(this.getHandshake(handshakeId), senderDeviceId)
-    },
-
-    isSamePrincipalHandshake(handshakeId: string): boolean {
-      try {
-        const h = this.getHandshake(handshakeId)
-        return h !== null && h.initiator_user_id === h.acceptor_user_id
-      } catch {
-        return false
-      }
-    },
-  }
 }

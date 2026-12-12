@@ -46,8 +46,6 @@ export interface PostgresStoreOptions {
 
 export interface PostgresRelayStore extends RelayStore {
   readonly kind: 'postgres'
-  /** SQLite only: throws on PostgreSQL. */
-  getDb(): never
   describeDatabase(): Promise<DatabaseHealth>
 }
 
@@ -125,10 +123,6 @@ export function createPostgresRelayStore(cfg: PgConnectionConfig, opts: Postgres
 
   const store: PostgresRelayStore = {
     kind: 'postgres',
-
-    getDb(): never {
-      throw new Error('getDb() exists only on the SQLite store')
-    },
 
     /**
      * Start only when the database is reachable, the relay is connected as a role that is not a

@@ -49,8 +49,8 @@ describe('revoke → refused → re-pair (two real instances, real relay)', () =
     if (relay) await relay.dispose()
   })
 
-  beforeEach(() => {
-    relay.resetState()
+  beforeEach(async () => {
+    await relay.resetState()
     _resetEmailSendFn()
     // Phase 4 [IX.3.1]: inbound initiates stage a Connect offer; the accept RPC consents.
     installInMemoryConnectOffers()
@@ -100,7 +100,7 @@ describe('revoke → refused → re-pair (two real instances, real relay)', () =
 
     // 2b. The relay carries the signed revoke to Alice, who verifies it → REVOKED.
     expect([200, 202]).toContain(await rigRelayPost(relay, revokeWire, BOB_TOKEN))
-    const aliceRevoke = await rigIngest(rigLastStored(relay, hsId)!, aliceDb, alice)
+    const aliceRevoke = await rigIngest((await rigLastStored(relay, hsId))!, aliceDb, alice)
     expect(aliceRevoke.success, JSON.stringify(aliceRevoke.handshake_result ?? aliceRevoke)).toBe(true)
     expect(getHandshakeRecord(aliceDb, hsId)!.state).toBe(HandshakeState.REVOKED)
 

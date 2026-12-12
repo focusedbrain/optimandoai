@@ -2,19 +2,19 @@
   "version": 5,
   "files": {
     "packages/ingestion-core/src/relayWireContract.ts": "957151a9e02ebb780da17de12d9a8f89a9aaab2fc2af54f57c7309608e621fd6",
-    "packages/coordination-service/src/server.ts": "8f1ca8d1aa26fda7ef2c5746229afd12bff2450411e2d640bb23d8b9a20b1cc3",
+    "packages/coordination-service/src/server.ts": "5db7ca5d5f11d878bc22bf71fa5dacf9c5ba6be3affbe77907bc880d7a621818",
     "packages/coordination-service/src/wsManager.ts": "48933952e1b7f641a16b2b059278d78cb3f0b5386f1cfdf695b2704afa1af59d",
     "packages/coordination-service/src/auth.ts": "47b29b5aace010c1ee3e265726651f38ccabb74f93ca8712f7192b7878988dfa",
     "packages/coordination-service/src/rateLimiter.ts": "46b38b77d2cec3c1b2970316c06f4e072f71f42b0a79a5afcbb90affe74bfcf0",
-    "packages/coordination-service/src/health.ts": "b371e1cae0e642f1e6ee1fe31d6bac3d265636b201d6d05f96207c042adb2309",
+    "packages/coordination-service/src/health.ts": "e950526935cf069f650587cf143f9033fdf284b1e6f74e27c6847c39e107f1fd",
     "packages/coordination-service/src/p2pSignal.ts": "0ede2889d507e5847541c7c81144dc243dee4b0f001eec3f1f09fa615822b601",
-    "packages/coordination-service/src/handshakeRegistry.ts": "d654e409d990027163f9ba851ed0a7db5ae2b1653b49c97fffe7c60c46a801df",
-    "packages/coordination-service/src/pairingCodeRegistry.ts": "508152f0e0e002192faa8966f6af2b9a11de6f0b52f1843405bf384cf3fd2230",
-    "packages/coordination-service/src/config.ts": "5a5774e6f70d4dd96d61aa01fbbe863f260e21f06f0f7902e2d60abcac8d5471"
+    "packages/coordination-service/src/handshakeRegistry.ts": "01ec875f2f75f3a66066a47d2c3b109f37b777afc088d632df1dfd0e7006a21e",
+    "packages/coordination-service/src/pairingCodeRegistry.ts": "be8dc42d344b44ee4090f4bca5821cd55ba60a43b4c8d47876103b2fb85b1b37",
+    "packages/coordination-service/src/config.ts": "2917b6401d30a00216378431b275106119740cb9e592dd7484f08d64b5500f47"
   },
-  "contract_tests": "6b473da2e89fdd985742881680979770691f5265bbf068263d6a026c2a20d2ba",
+  "contract_tests": "445422ec8054c93bb67bd2d03196a40714fe00fbaf4ef4cc6e0e8a6b75fc3a6e",
   "decision": {
-    "reason": "Version 5 (who may change a handshake registration): an existing registration is changed only by a party, only on its own side; values for the other side are not applied and listed in ignored_fields; an account id is never replaced (403 handshake_not_party). An invited side is open 30 days (invitation_expires_at), then closed (403 invitation_expired) until the initiator renews it (renew_invitation). A revoke from a party removes the registration and closes the id; a closed id gets 403 handshake_closed {reason} on registration and capsules.",
+    "reason": "SQLite store removed (PostgreSQL only). No route, field, error code, frame or limit changed: the adapters and the SQLite health branch went with the store; config refuses the removed settings; a request whose store call fails is answered with the existing 503 Storage unavailable (or 500) instead of no answer.",
     "version": 5
   }
 }

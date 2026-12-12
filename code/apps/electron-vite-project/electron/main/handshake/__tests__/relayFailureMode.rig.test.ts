@@ -67,9 +67,9 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
     if (relay) await relay.dispose()
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
     // No-op if the relay is currently stopped (resetState guards on !current).
-    relay.resetState()
+    await relay.resetState()
   })
 
   it('A: kill → restart preserves registry + stored capsules and recovers delivery', async () => {
@@ -104,14 +104,14 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
     }
     expect(threw).toBe(true)
 
-    // Restart on the same port + same sqlite.
+    // Restart on the same port + same database.
     await relay.restart()
 
     // Pre-outage state survived: registry row + the stored capsule are still there.
-    const reg = relay.db().prepare('SELECT handshake_id FROM coordination_handshake_registry WHERE handshake_id=?').get(hsId)
+    const [reg] = await relay.db().query<{ handshake_id: string }>('SELECT handshake_id FROM relay.handshake WHERE handshake_id = $1', [hsId])
     expect(reg?.handshake_id).toBe(hsId)
-    const storedCount = relay.db().prepare('SELECT COUNT(*) AS c FROM coordination_capsules WHERE handshake_id=?').get(hsId) as { c: number }
-    expect(storedCount.c).toBeGreaterThanOrEqual(1)
+    const storedCount = await relay.db().count('SELECT count(*) FROM relay.capsule WHERE handshake_id = $1', [hsId])
+    expect(storedCount).toBeGreaterThanOrEqual(1)
 
     // Delivery recovers post-restart.
     const after = await relay.request('POST', '/beap/capsule', { auth: ALICE_TOKEN, contentType: 'application/json', body: JSON.stringify(cs1) })
@@ -170,11 +170,11 @@ describe('relay failure modes (harness-owned lifecycle)', () => {
     expect(drain.delivered || drain.queued).toBe(true)
 
     // Exactly once at the relay: a redundant drain must not produce a second row.
-    const afterFirst = relay.db().prepare('SELECT COUNT(*) AS c FROM coordination_capsules WHERE handshake_id=?').get(hsId) as { c: number }
-    expect(afterFirst.c).toBe(1)
+    const afterFirst = await relay.db().count('SELECT count(*) FROM relay.capsule WHERE handshake_id = $1', [hsId])
+    expect(afterFirst).toBe(1)
     await processOutboundQueue(clientDb, async () => ALICE_TOKEN)
-    const afterSecond = relay.db().prepare('SELECT COUNT(*) AS c FROM coordination_capsules WHERE handshake_id=?').get(hsId) as { c: number }
-    expect(afterSecond.c).toBe(1)
+    const afterSecond = await relay.db().count('SELECT count(*) FROM relay.capsule WHERE handshake_id = $1', [hsId])
+    expect(afterSecond).toBe(1)
 
     clientDb.close()
   })

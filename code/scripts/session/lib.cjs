@@ -14,16 +14,12 @@ const COORD_PKG = path.join(CODE_ROOT, 'packages', 'coordination-service')
 const ELECTRON_APP = path.join(CODE_ROOT, 'apps', 'electron-vite-project')
 const RELAY_PORT = 51249
 const PID_FILE = '/tmp/coord-xmachine.pid'
-const RELAY_DB = '/tmp/coord-xmachine.db'
 const RELAY_LOG = path.join(os.homedir(), 'relay-xmachine.log')
-/** Key of the encrypted LAN relay database: 64 hex, created once, readable by this user only. */
-const RELAY_KEY_FILE = path.join(os.homedir(), '.wrdesk-relay-xmachine.key')
 /**
- * Store of the LAN relay: 'sqlite' (default, encrypted file) or 'postgres' (a local PostgreSQL
- * container prepared by relayPostgres.cjs). Set WRDESK_RELAY_STORE=postgres to test the relay on
- * PostgreSQL across two machines.
+ * Store of the LAN relay: PostgreSQL, its only store, in a local container prepared by
+ * relayPostgres.cjs (data kept in a named volume). Needs podman (or docker with
+ * WRDESK_RELAY_CONTAINER_CLI=docker); without one the start stops with one line naming what to start.
  */
-const RELAY_STORE = (process.env.WRDESK_RELAY_STORE || 'sqlite').trim().toLowerCase()
 
 /**
  * Routing key file of the LAN relay (decision D-A: e-mail fingerprints): JSON, one 32-byte key,
@@ -37,13 +33,6 @@ function ensureRelayRoutingKeyFile() {
     fs.writeFileSync(RELAY_ROUTING_KEY_FILE, body, { mode: 0o600, flag: 'wx' })
   }
   return RELAY_ROUTING_KEY_FILE
-}
-
-function ensureRelayKeyFile() {
-  if (!fs.existsSync(RELAY_KEY_FILE)) {
-    fs.writeFileSync(RELAY_KEY_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' })
-  }
-  return RELAY_KEY_FILE
 }
 
 /**
@@ -200,43 +189,16 @@ function startRelay() {
   if (!fs.existsSync(distEntry)) throw new Error(`Missing ${distEntry} after build`)
 
   const electronBin = require('electron')
-  if (RELAY_STORE !== 'sqlite' && RELAY_STORE !== 'postgres') {
-    throw new Error(`WRDESK_RELAY_STORE must be sqlite or postgres, not ${RELAY_STORE}`)
+  const { prepareRelayPostgres } = require('./relayPostgres.cjs')
+  const relayEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    COORD_PORT: String(RELAY_PORT),
+    COORD_HOST: '0.0.0.0',
+    COORD_ROUTING_KEY_FILE: ensureRelayRoutingKeyFile(),
+    ...prepareRelayPostgres({ coordPkg: COORD_PKG, electronBin }),
   }
-  let relayEnv
-  if (RELAY_STORE === 'postgres') {
-    const { prepareRelayPostgres } = require('./relayPostgres.cjs')
-    relayEnv = {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      COORD_PORT: String(RELAY_PORT),
-      COORD_HOST: '0.0.0.0',
-      COORD_ROUTING_KEY_FILE: ensureRelayRoutingKeyFile(),
-      ...prepareRelayPostgres({ coordPkg: COORD_PKG, electronBin }),
-    }
-  } else {
-    const keyFile = ensureRelayKeyFile()
-    relayEnv = {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      COORD_STORE: 'sqlite',
-      COORD_PORT: String(RELAY_PORT),
-      COORD_HOST: '0.0.0.0',
-      COORD_DB_PATH: RELAY_DB,
-      COORD_DB_KEY_FILE: keyFile,
-      COORD_ROUTING_KEY_FILE: ensureRelayRoutingKeyFile(),
-    }
-    // The relay opens only an encrypted database: encrypt a plaintext one left by an older build.
-    const migrate = spawnSync(electronBin, [path.join(COORD_PKG, 'dist', 'dbStorageCli.js'), 'migrate'], {
-      cwd: COORD_PKG,
-      env: relayEnv,
-      encoding: 'utf8',
-    })
-    if (migrate.status !== 0) {
-      throw new Error(`relay database migration failed:\n${migrate.stdout ?? ''}${migrate.stderr ?? ''}`)
-    }
-  }
-  console.log(`relay store: ${RELAY_STORE}`)
+  console.log('relay store: postgres')
   const logFd = fs.openSync(RELAY_LOG, 'a')
   const child = spawn(electronBin, [distEntry], {
     cwd: COORD_PKG,
@@ -296,8 +258,6 @@ module.exports = {
   ELECTRON_APP,
   RELAY_PORT,
   RELAY_LOG,
-  RELAY_DB,
-  RELAY_KEY_FILE,
   PID_FILE,
   spawnPnpmSync,
   formatSpawnFailure,

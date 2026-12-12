@@ -130,8 +130,8 @@ describe('pairing-code ↔ relay-device-id gap (real relay)', () => {
     if (relay) await relay.dispose()
   })
 
-  beforeEach(() => {
-    relay.resetState()
+  beforeEach(async () => {
+    await relay.resetState()
     // Re-register the acceptor's pairing code each test (resetState wipes it).
     return relay
       .request('POST', '/api/coordination/register-pairing-code', {
@@ -197,10 +197,9 @@ describe('pairing-code ↔ relay-device-id gap (real relay)', () => {
     expect(res.body).not.toContain('initiate_missing_routing_fields')
 
     // Registry carries acceptor_device_id — the routing the gap previously dropped.
-    const row = relay
+    const [row] = await relay
       .db()
-      .prepare('SELECT acceptor_device_id FROM coordination_handshake_registry WHERE handshake_id = ?')
-      .get(handshakeId) as { acceptor_device_id: string } | undefined
+      .query<{ acceptor_device_id: string }>('SELECT acceptor_device_id FROM relay.handshake WHERE handshake_id = $1', [handshakeId])
     expect(row?.acceptor_device_id).toBe(ACC_INSTANCE)
   })
 })

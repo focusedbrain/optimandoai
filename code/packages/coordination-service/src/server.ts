@@ -22,24 +22,20 @@ import {
   SEALED_SERVICE_RPC_CAPSULE_TYPE,
 } from '@repo/ingestion-core'
 import type { CoordinationConfig } from './config.js'
-import { createSqliteRelayStore } from './sqliteRelayStore.js'
-import { createPostgresRelayStore } from './postgresRelayStore.js'
+import { createPostgresRelayStore, RelayStoreUnavailableError } from './postgresRelayStore.js'
 import type { RelayStore } from './relayStore.js'
-import type { RelayDatabase } from './storageCrypto.js'
 import { createAuth } from './auth.js'
 import { looksLikeEmailAddress, normalizeEmailForRouting, routeForLog } from './emailRoute.js'
 import { createRateLimiter, currentMonthKey, limitsForTier } from './rateLimiter.js'
 import { hasSandboxEntitlement } from './entitlements.js'
 import {
   type HandshakeEntry,
-  type HandshakeRegistryAdapter,
   senderAuthorized,
   recipientForSender,
   deviceRoleForSender,
   identityMatchesPrincipal,
   invitationClosed,
 } from './handshakeRegistry.js'
-import type { PairingCodeRegistryAdapter } from './pairingCodeRegistry.js'
 import { createWsManager } from './wsManager.js'
 import { createHealth } from './health.js'
 import {
@@ -162,15 +158,9 @@ function peerDeviceIdForHealth(h: HandshakeEntry, userId: string, deviceId: stri
 }
 
 export interface RelayInstance {
-  /**
-   * The relay's storage. All request handling goes through its asynchronous interface. getDb()
-   * exists for the SQLite white-box and rig tests only and throws on PostgreSQL.
-   */
-  store: RelayStore & { getDb(): RelayDatabase }
+  /** The relay's storage (PostgreSQL). All request handling goes through its asynchronous interface. */
+  store: RelayStore
   auth: ReturnType<typeof createAuth>
-  /** SQLite only: the synchronous registries underneath the store (white-box tests). */
-  handshakeRegistry?: HandshakeRegistryAdapter
-  pairingCodeRegistry?: PairingCodeRegistryAdapter
   rateLimiter: ReturnType<typeof createRateLimiter>
   wsManager: ReturnType<typeof createWsManager>
   health: ReturnType<typeof createHealth>
@@ -1081,7 +1071,7 @@ function createRequestHandler(
               return
             }
             // Fall through to the existing post-whitelist routing block, which
-            // re-resolves the route (cheap SQLite lookup) and applies the
+            // re-resolves the route (one indexed lookup) and applies the
             // same-principal device-id-match guard at lines 429-460. That
             // belt-and-suspenders re-check is intentional — every relay POST
             // converges on a single routing path regardless of capsule_type.
@@ -1360,7 +1350,23 @@ function createRequestHandler(
       }
 
       sendError(res, 404)
-    })()
+    })().catch((err: unknown) => {
+      // A request never ends without an answer, and a failure never ends the process: the store
+      // unavailable → 503 "Storage unavailable" (as on the routes that check it themselves), any
+      // other error → 500. Logged by error class only.
+      const unavailable = err instanceof RelayStoreUnavailableError
+      console.error('[Coordination] REQUEST_FAILED', {
+        method: req.method,
+        path: (req.url ?? '').split('?')[0],
+        error: err instanceof Error ? err.name : typeof err,
+      })
+      if (res.headersSent) {
+        res.destroy()
+        return
+      }
+      if (unavailable) sendError(res, 503, { error: 'Storage unavailable' })
+      else sendError(res, 500)
+    })
   }
 }
 
@@ -1368,24 +1374,14 @@ export async function createServer(config: CoordinationConfig): Promise<{
   server: http.Server | https.Server
   relay: RelayInstance
 }> {
-  const selected = config.store ?? 'sqlite'
-  let store: RelayInstance['store']
-  let handshakeRegistry: HandshakeRegistryAdapter | undefined
-  let pairingCodeRegistry: PairingCodeRegistryAdapter | undefined
-  if (selected === 'postgres') {
-    if (!config.pg) throw new Error('store postgres selected without database settings')
-    store = createPostgresRelayStore(config.pg, {
-      replicasExpected: config.pg_replicas_expected ?? 0,
-      backupRepositoryConfigured: config.backup_repository_configured === true,
-    })
-  } else {
-    const sqlite = createSqliteRelayStore(config)
-    store = sqlite
-    handshakeRegistry = sqlite.sync.handshakeRegistry
-    pairingCodeRegistry = sqlite.sync.pairingCodeRegistry
-  }
+  // PostgreSQL is the relay's only store (decision D1); there is no other store to fall back to.
+  if (!config.pg) throw new Error('the relay needs its PostgreSQL settings (COORD_PG_*); it has no other store')
+  const store: RelayStore = createPostgresRelayStore(config.pg, {
+    replicasExpected: config.pg_replicas_expected ?? 0,
+    backupRepositoryConfigured: config.backup_repository_configured === true,
+  })
   // Refuses to start (throws) when the store cannot serve: unreachable, wrong schema, TLS not as
-  // configured (PostgreSQL); missing key or plaintext file (SQLite).
+  // configured, a superuser role, or a replica.
   await store.init()
 
   const auth = createAuth({
@@ -1401,8 +1397,6 @@ export async function createServer(config: CoordinationConfig): Promise<{
   const relay: RelayInstance = {
     store,
     auth,
-    handshakeRegistry,
-    pairingCodeRegistry,
     rateLimiter,
     wsManager,
     health,

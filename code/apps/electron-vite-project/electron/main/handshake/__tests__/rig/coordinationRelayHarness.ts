@@ -5,20 +5,23 @@
  * under __tests__/ and is only loaded by Vitest suites. It boots the actual
  * `packages/coordination-service` server (no mocks), and owns its full lifecycle:
  * start, stop (for relay-down failure-mode tests), and restart on the SAME port +
- * SAME sqlite file (so queued state survives a relay outage and drains on recovery).
+ * SAME PostgreSQL database (so queued state survives a relay outage and drains on recovery).
+ * The database is a fresh one on the test PostgreSQL (run through scripts/relay-pg-testdb.cjs,
+ * e.g. `pnpm test:relay`): PostgreSQL is the relay's only store.
  *
  * Per the Phase-1 rules: automated tests must run against a real local relay and
  * must never touch relay.wrdesk.com.
  */
 
-import { randomBytes } from 'node:crypto'
 import http from 'http'
 import https from 'https'
-import { join } from 'path'
-import { tmpdir } from 'os'
 import type { CoordinationConfig } from '../../../../../../../packages/coordination-service/src/config'
 import { createServer } from '../../../../../../../packages/coordination-service/src/server'
 import { makeRoutingKeys } from '../../../../../../../packages/coordination-service/src/emailRoute'
+import {
+  createRelayTestDb,
+  type RelayTestDb,
+} from '../../../../../../../packages/coordination-service/__tests__/relayTestDb'
 
 process.env.COORD_TEST_MODE = '1'
 
@@ -32,14 +35,14 @@ export interface RelayHarness {
   readonly port: () => number
   /** Stop listening + close store handle (simulate relay down). */
   readonly stop: () => Promise<void>
-  /** Re-listen on the SAME port reusing the SAME sqlite file (relay recovery). */
+  /** Re-listen on the SAME port reusing the SAME database (relay recovery). */
   readonly restart: () => Promise<void>
-  /** Full teardown: stop + delete nothing (temp file is OS-reaped). */
+  /** Full teardown: stop, then drop the test database. */
   readonly dispose: () => Promise<void>
-  /** Direct DB access for assertions on coordination_* tables. */
-  readonly db: () => any
-  /** Reset rate limiter + wipe routing/capsule tables between tests. */
-  readonly resetState: () => void
+  /** Direct database access for assertions on the relay.* tables (as relay_owner). */
+  readonly db: () => RelayTestDb
+  /** Reset rate limiter + wipe the relay's tables between tests. */
+  readonly resetState: () => Promise<void>
   /** Raw HTTP helper against this relay. */
   readonly request: (
     method: string,
@@ -48,8 +51,9 @@ export interface RelayHarness {
   ) => Promise<{ status: number; body: string }>
 }
 
-function makeConfig(dbPath: string, dbKey: Uint8Array, port: number): CoordinationConfig {
+function makeConfig(db: RelayTestDb, port: number): CoordinationConfig {
   return {
+    pg: db.pg,
     port,
     host: '127.0.0.1',
     tls_cert_path: null,
@@ -57,8 +61,6 @@ function makeConfig(dbPath: string, dbKey: Uint8Array, port: number): Coordinati
     oidc_issuer: 'https://auth.wrdesk.com/realms/wrdesk',
     oidc_jwks_url: 'https://auth.wrdesk.com/realms/wrdesk/protocol/openid-connect/certs',
     oidc_audience: null,
-    db_path: dbPath,
-    db_key: dbKey,
     capsule_retention_days: 7,
     ws_heartbeat_interval: 60_000,
     max_connections: 10000,
@@ -81,15 +83,14 @@ async function listen(server: http.Server | https.Server, port: number): Promise
 }
 
 export async function startRelayHarness(): Promise<RelayHarness> {
-  const dbPath = join(tmpdir(), `coord-rig-${Date.now()}-${Math.random().toString(36).slice(2)}.db`)
-  // One key per relay database, kept across stop/restart (the server's key secret).
-  const dbKey = randomBytes(32)
+  // One database per harness, kept across stop/restart.
+  const db = await createRelayTestDb()
   let current: CreateServerResult | undefined
   let server: http.Server | https.Server | undefined
   let boundPort = 0
 
   const bootOnPort = async (desiredPort: number): Promise<void> => {
-    const result = await createServer(makeConfig(dbPath, dbKey, desiredPort))
+    const result = await createServer(makeConfig(db, desiredPort))
     current = result
     server = result.server
     // Try the desired (stable) port first; if taken right after an outage, fall
@@ -109,7 +110,7 @@ export async function startRelayHarness(): Promise<RelayHarness> {
     server = undefined
     current = undefined
     if (s) await new Promise<void>((resolve) => s.close(() => resolve()))
-    if (c) c.relay.store.close()
+    if (c) await c.relay.store.close()
   }
 
   return {
@@ -122,17 +123,13 @@ export async function startRelayHarness(): Promise<RelayHarness> {
     },
     dispose: async () => {
       await stop()
+      await db.dispose()
     },
-    db: () => current?.relay.store.getDb(),
-    resetState: () => {
+    db: () => db,
+    resetState: async () => {
       if (!current) return
       current.relay.rateLimiter.resetForTests()
-      const d = current.relay.store.getDb()
-      if (d) {
-        d.exec(
-          'DELETE FROM coordination_capsules; DELETE FROM coordination_handshake_registry; DELETE FROM coordination_handshake_health_reports; DELETE FROM coordination_pairing_codes;',
-        )
-      }
+      await db.wipe()
     },
     request: (method, path, opts) =>
       new Promise((resolve, reject) => {

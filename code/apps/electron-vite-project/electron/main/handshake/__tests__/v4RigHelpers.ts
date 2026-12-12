@@ -51,11 +51,8 @@ export async function rigRelayPost(relay: RelayHarness, capsule: unknown, token:
   return res.status
 }
 
-export function rigLastStored(relay: RelayHarness, handshakeId: string): string | undefined {
-  const row = relay
-    .db()
-    .prepare('SELECT capsule_json FROM coordination_capsules WHERE handshake_id = ? ORDER BY received_at DESC, rowid DESC LIMIT 1')
-    .get(handshakeId) as { capsule_json: string } | undefined
+export async function rigLastStored(relay: RelayHarness, handshakeId: string): Promise<string | undefined> {
+  const [row] = await relay.db().query<{ capsule_json: string }>('SELECT capsule_json FROM relay.capsule WHERE handshake_id = $1 ORDER BY seq DESC LIMIT 1', [handshakeId])
   return row?.capsule_json
 }
 
@@ -171,7 +168,7 @@ export async function formActiveV4(args: RigPairArgs) {
 
   // The relay carries the accept unchanged; Alice ingests it.
   expect([200, 202]).toContain(await rigRelayPost(relay, acceptWire, bobToken))
-  const acceptFromRelay = rigLastStored(relay, hsId)!
+  const acceptFromRelay = (await rigLastStored(relay, hsId))!
   expect(JSON.parse(acceptFromRelay)).toEqual(acceptWire)
   const aliceAccept = await rigIngest(acceptFromRelay, aliceDb, alice)
   expect(aliceAccept.success, JSON.stringify(aliceAccept.handshake_result ?? aliceAccept)).toBe(true)
@@ -185,13 +182,13 @@ export async function formActiveV4(args: RigPairArgs) {
   commitSentV4(aliceDb, aliceCs)
 
   expect([200, 202]).toContain(await rigRelayPost(relay, aliceCs.wire, aliceToken))
-  const bobIn = await rigIngest(rigLastStored(relay, hsId)!, bobDb, bob)
+  const bobIn = await rigIngest((await rigLastStored(relay, hsId))!, bobDb, bob)
   expect(bobIn.success, JSON.stringify(bobIn.handshake_result ?? bobIn)).toBe(true)
   expect(bobIn.handshake_result?.handshakeRecord?.last_seq_received).toBe(1)
   expect(bobIn.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)
 
   expect([200, 202]).toContain(await rigRelayPost(relay, bobCs.wire, bobToken))
-  const aliceIn = await rigIngest(rigLastStored(relay, hsId)!, aliceDb, alice)
+  const aliceIn = await rigIngest((await rigLastStored(relay, hsId))!, aliceDb, alice)
   expect(aliceIn.success, JSON.stringify(aliceIn.handshake_result ?? aliceIn)).toBe(true)
   expect(aliceIn.handshake_result?.handshakeRecord?.last_seq_received).toBe(1)
   expect(aliceIn.handshake_result?.handshakeRecord?.state).toBe(HandshakeState.ACTIVE)

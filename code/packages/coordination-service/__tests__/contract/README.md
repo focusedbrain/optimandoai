@@ -29,20 +29,20 @@ To run the suite alone:
 node scripts/vitest-electron.cjs run packages/coordination-service/__tests__/contract
 ```
 
-`RELAY_CONTRACT_STORE` selects the store the relay runs on. It is read only by
-`storeBackend.ts`; the default is `sqlite`.
-
-On PostgreSQL (needs podman; starts the pinned test container on 127.0.0.1:55432):
+The relay runs on PostgreSQL, its only store, so every run needs the test PostgreSQL (podman; the
+pinned test container on 127.0.0.1:55432). The commands above start it through
+`scripts/relay-pg-testdb.cjs`; to run a file by hand, wrap it the same way:
 
 ```powershell
-pnpm test:relay-contract:pg
+node scripts/relay-pg-testdb.cjs run -- node scripts/vitest-electron.cjs run packages/coordination-service/__tests__/contract
 ```
 
-This runs the same suite, unchanged, with the relay on a fresh database per relay (set up by
-`db/bootstrap.sql` and the migrations, the relay connected as `relay_app`), plus the database
-tests in `../postgres` (rights per role and table, function transitions, invariants under
-parallel attempts, migrations and start refusals, `/health`). The rig tests of the required set
-stay on SQLite: they read the relay's SQLite tables directly.
+Each relay gets a fresh database (set up by `db/bootstrap.sql` and the migrations, the relay
+connected as `relay_app`). `pnpm test:relay` runs this suite, the rest of the relay's tests
+(including the database tests in `../postgres`: rights per role and table, function transitions,
+invariants under parallel attempts, migrations and start refusals, `/health`) and the rig tests of
+the required set, whose relay is on PostgreSQL as well. Without a running podman the wrapper stops
+with one line saying what to start.
 
 ## Files
 

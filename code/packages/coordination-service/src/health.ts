@@ -85,14 +85,10 @@ export function createHealth(
       } catch {
         storageEncrypted = false
       }
-      // Status rule. SQLite: a relay whose database file is not encrypted is not healthy (fail
-      // closed). PostgreSQL (decision F4): the status code means only "can serve" — the database
-      // answers on the primary, JWKS and the event loop are fine. Volume encryption, archive age
-      // and backup age are body fields (and alerts of the provisioning tool), never the status.
-      const healthy =
-        store.kind === 'postgres'
-          ? storageOk && jwksOk && eventLoopOk
-          : storageOk && storageEncrypted && jwksOk && eventLoopOk
+      // Status rule (decision F4): the status code means only "can serve" — the database answers
+      // on the primary, JWKS and the event loop are fine. Volume encryption, archive age and backup
+      // age are body fields (and alerts of the provisioning tool), never the status.
+      const healthy = storageOk && jwksOk && eventLoopOk
       const statusCode = healthy ? 200 : 503
       const status = healthy ? 'ok' : 'degraded'
 

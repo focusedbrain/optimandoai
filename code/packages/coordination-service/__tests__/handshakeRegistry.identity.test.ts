@@ -11,175 +11,133 @@
  *     is immutable (first write wins) and conflicting re-registration is
  *     refused.
  */
-import { createRequire } from 'module'
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 
-const require = createRequire(import.meta.url)
-let Database: typeof import('better-sqlite3-multiple-ciphers').default | null = null
-try {
-  const D = require('better-sqlite3-multiple-ciphers') as typeof import('better-sqlite3-multiple-ciphers').default
-  const d = new D(':memory:')
-  d.close()
-  Database = D
-} catch {
-  Database = null
-}
-
-import { createHandshakeRegistry } from '../src/handshakeRegistry.js'
+import {
+  identityMatchesPrincipal,
+  recipientForSender,
+  senderAuthorized,
+} from '../src/handshakeRegistry.js'
 import { createWsManager } from '../src/wsManager.js'
-import type { StoreAdapter } from '../src/store.js'
-
-const REGISTRY_SCHEMA = `
-CREATE TABLE IF NOT EXISTS coordination_handshake_registry (
-  handshake_id TEXT PRIMARY KEY,
-  initiator_user_id TEXT NOT NULL,
-  acceptor_user_id TEXT NOT NULL,
-  initiator_device_id TEXT,
-  acceptor_device_id TEXT,
-  initiator_device_role TEXT,
-  acceptor_device_role TEXT,
-  initiator_device_name TEXT,
-  acceptor_device_name TEXT,
-  initiator_iss TEXT,
-  acceptor_iss TEXT,
-  invitation_expires_at TEXT,
-  created_at TEXT NOT NULL,
-  last_used_day TEXT
-);
-CREATE TABLE IF NOT EXISTS coordination_handshake_closed (
-  id_hash TEXT PRIMARY KEY,
-  reason TEXT NOT NULL,
-  closed_at TEXT NOT NULL
-);
-`
+import { createPostgresRelayStore, type PostgresRelayStore } from '../src/postgresRelayStore.js'
+import type { HandshakeRegistration, RelayStore } from '../src/relayStore.js'
+import { createRelayTestDb, type RelayTestDb } from './relayTestDb.js'
 
 const ISS_A = 'https://sso-a.example.com/realm/main'
 const ISS_B = 'https://sso-b.example.com/realm/other'
 
-function makeStore(): { store: StoreAdapter; db: InstanceType<NonNullable<typeof Database>> } {
-  const db = new Database!(':memory:')
-  db.exec(REGISTRY_SCHEMA)
-  const store = { getDb: () => db } as unknown as StoreAdapter
-  return { store, db }
-}
+describe('handshake registry — full-claim identity binding', () => {
+  let db: RelayTestDb
+  let store: PostgresRelayStore
 
-describe.skipIf(!Database)('handshake registry — full-claim identity binding', () => {
-  let store: StoreAdapter
-  let db: InstanceType<NonNullable<typeof Database>>
-  let registry: ReturnType<typeof createHandshakeRegistry>
-
-  beforeEach(() => {
-    const made = makeStore()
-    store = made.store
-    db = made.db
-    registry = createHandshakeRegistry(store)
+  beforeAll(async () => {
+    db = await createRelayTestDb()
+    store = createPostgresRelayStore(db.pg)
+    await store.init()
+  })
+  afterAll(async () => {
+    await store?.close()
+    await db?.dispose()
+  })
+  beforeEach(async () => {
+    await db.wipe()
   })
 
-  /** `callerIss: null` simulates a legacy pre-Phase-1 registration (no caller identity). */
-  function register(hsId: string, callerIss: string | null = ISS_A) {
-    return registry.registerHandshake(
-      hsId,
-      'user-init',
-      'user-acc',
-      'init@example.com',
-      'acc@example.com',
-      'dev-init',
-      'dev-acc',
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      callerIss !== null ? { sub: 'user-init', iss: callerIss } : undefined,
+  const reg = (hsId: string): HandshakeRegistration => ({
+    handshakeId: hsId,
+    initiatorUserId: 'user-init',
+    acceptorUserId: 'user-acc',
+    initiatorDeviceId: 'dev-init',
+    acceptorDeviceId: 'dev-acc',
+  })
+  const register = (hsId: string, iss: string = ISS_A) => store.registerHandshake(reg(hsId), { sub: 'user-init', iss })
+  /** A row as written before issuers were recorded (no caller identity): written directly. */
+  const legacyRow = (hsId: string) =>
+    db.query(
+      `INSERT INTO relay.handshake (handshake_id, initiator_user_id, acceptor_user_id, initiator_device_id, acceptor_device_id)
+       VALUES ($1, 'user-init', 'user-acc', 'dev-init', 'dev-acc')`,
+      [hsId],
     )
-  }
+  const row = (hsId: string) => store.getHandshake(hsId)
 
-  it('stamps the caller issuer onto their side on registration', () => {
-    expect(register('hs-1').ok).toBe(true)
-    const row = registry.getHandshake('hs-1')!
-    expect(row.initiator_iss).toBe(ISS_A)
-    expect(row.acceptor_iss).toBeNull()
+  it('stamps the caller issuer onto their side on registration', async () => {
+    expect((await register('hs-1')).ok).toBe(true)
+    const h = (await row('hs-1'))!
+    expect(h.initiator_iss).toBe(ISS_A)
+    expect(h.acceptor_iss).toBeNull()
   })
 
-  it('cross-SSO regression: matching sub under a different issuer is rejected as sender', () => {
-    register('hs-1')
+  it('cross-SSO regression: matching sub under a different issuer is rejected as sender', async () => {
+    await register('hs-1')
+    const h = await row('hs-1')
     // Same sub, recorded issuer → authorized.
-    expect(registry.isSenderAuthorized('hs-1', 'user-init', ISS_A)).toBe(true)
+    expect(senderAuthorized(h, 'user-init', ISS_A)).toBe(true)
     // Same sub, DIFFERENT issuer → rejected [VII.3.8/3.10].
-    expect(registry.isSenderAuthorized('hs-1', 'user-init', ISS_B)).toBe(false)
+    expect(senderAuthorized(h, 'user-init', ISS_B)).toBe(false)
     // Missing issuer against a recorded binding → rejected (no sub-only shortcut).
-    expect(registry.isSenderAuthorized('hs-1', 'user-init', null)).toBe(false)
+    expect(senderAuthorized(h, 'user-init', null)).toBe(false)
   })
 
-  it('cross-SSO regression: getRecipientForSender refuses a different-issuer sender', () => {
-    register('hs-1')
-    expect(registry.getRecipientForSender('hs-1', 'user-init', 'dev-init', ISS_A)).toEqual({
-      userId: 'user-acc',
-      deviceId: 'dev-acc',
-    })
-    expect(registry.getRecipientForSender('hs-1', 'user-init', 'dev-init', ISS_B)).toBeNull()
+  it('cross-SSO regression: recipientForSender refuses a different-issuer sender', async () => {
+    await register('hs-1')
+    const h = await row('hs-1')
+    expect(recipientForSender(h, 'user-init', 'dev-init', ISS_A)).toEqual({ userId: 'user-acc', deviceId: 'dev-acc' })
+    expect(recipientForSender(h, 'user-init', 'dev-init', ISS_B)).toBeNull()
   })
 
-  it('cross-SSO regression: identityMatchesRegisteredPrincipal (beap_ingest_ack binding)', () => {
-    register('hs-1')
-    expect(
-      registry.identityMatchesRegisteredPrincipal('hs-1', { sub: 'user-init', iss: ISS_A }),
-    ).toBe(true)
-    expect(
-      registry.identityMatchesRegisteredPrincipal('hs-1', { sub: 'user-init', iss: ISS_B }),
-    ).toBe(false)
-    expect(registry.identityMatchesRegisteredPrincipal('hs-missing', { sub: 'user-init', iss: ISS_A })).toBe(false)
+  it('cross-SSO regression: identityMatchesPrincipal (beap_ingest_ack binding)', async () => {
+    await register('hs-1')
+    const h = await row('hs-1')
+    expect(identityMatchesPrincipal(h, { sub: 'user-init', iss: ISS_A })).toBe(true)
+    expect(identityMatchesPrincipal(h, { sub: 'user-init', iss: ISS_B })).toBe(false)
+    expect(identityMatchesPrincipal(await row('hs-missing'), { sub: 'user-init', iss: ISS_A })).toBe(false)
   })
 
-  it('legacy row without recorded iss keeps working on sub (lazy backfill window)', () => {
-    // Simulate a pre-Phase-1 row: no callerIdentity → no iss recorded.
-    register('hs-legacy', null)
-    const row = registry.getHandshake('hs-legacy')!
-    expect(row.initiator_iss).toBeNull()
-    expect(registry.isSenderAuthorized('hs-legacy', 'user-init', ISS_A)).toBe(true)
-    expect(registry.isSenderAuthorized('hs-legacy', 'user-init', null)).toBe(true)
+  it('legacy row without recorded iss keeps working on sub (lazy backfill window)', async () => {
+    await legacyRow('hs-legacy')
+    const h = (await row('hs-legacy'))!
+    expect(h.initiator_iss).toBeNull()
+    expect(senderAuthorized(h, 'user-init', ISS_A)).toBe(true)
+    expect(senderAuthorized(h, 'user-init', null)).toBe(true)
   })
 
-  it('lazy backfill: re-registration binds the issuer; it is then enforced', () => {
-    register('hs-legacy', null)
-    expect(register('hs-legacy', ISS_A).ok).toBe(true)
-    expect(registry.getHandshake('hs-legacy')!.initiator_iss).toBe(ISS_A)
-    expect(registry.isSenderAuthorized('hs-legacy', 'user-init', ISS_B)).toBe(false)
+  it('lazy backfill: re-registration binds the issuer; it is then enforced', async () => {
+    await legacyRow('hs-legacy')
+    expect((await register('hs-legacy', ISS_A)).ok).toBe(true)
+    const h = (await row('hs-legacy'))!
+    expect(h.initiator_iss).toBe(ISS_A)
+    expect(senderAuthorized(h, 'user-init', ISS_B)).toBe(false)
   })
 
-  it('recorded issuer is immutable: conflicting re-registration is refused (first write wins)', () => {
-    register('hs-1', ISS_A)
-    const result = register('hs-1', ISS_B)
+  it('recorded issuer is immutable: conflicting re-registration is refused (first write wins)', async () => {
+    await register('hs-1', ISS_A)
+    const result = await register('hs-1', ISS_B)
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.reason).toBe('issuer_mismatch')
     // Row unchanged.
-    expect(registry.getHandshake('hs-1')!.initiator_iss).toBe(ISS_A)
+    expect((await row('hs-1'))!.initiator_iss).toBe(ISS_A)
   })
 
-  it('same-principal internal pair: both sides stamped when subs are identical', () => {
-    const r = registry.registerHandshake(
-      'hs-internal',
-      'user-same',
-      'user-same',
-      'same@example.com',
-      'same@example.com',
-      'dev-host',
-      'dev-sandbox',
-      'host',
-      'sandbox',
-      undefined,
-      undefined,
+  it('same-principal internal pair: both sides stamped when subs are identical', async () => {
+    const r = await store.registerHandshake(
+      {
+        handshakeId: 'hs-internal',
+        initiatorUserId: 'user-same',
+        acceptorUserId: 'user-same',
+        initiatorDeviceId: 'dev-host',
+        acceptorDeviceId: 'dev-sandbox',
+        initiatorDeviceRole: 'host',
+        acceptorDeviceRole: 'sandbox',
+      },
       { sub: 'user-same', iss: ISS_A },
     )
     expect(r.ok).toBe(true)
-    const row = registry.getHandshake('hs-internal')!
-    expect(row.initiator_iss).toBe(ISS_A)
-    expect(row.acceptor_iss).toBe(ISS_A)
+    const h = (await row('hs-internal'))!
+    expect(h.initiator_iss).toBe(ISS_A)
+    expect(h.acceptor_iss).toBe(ISS_A)
     // Device-scoped routing still works with the issuer supplied.
-    expect(registry.getRecipientForSender('hs-internal', 'user-same', 'dev-host', ISS_A)).toEqual({
-      userId: 'user-same',
-      deviceId: 'dev-sandbox',
-    })
-    expect(registry.getRecipientForSender('hs-internal', 'user-same', 'dev-host', ISS_B)).toBeNull()
+    expect(recipientForSender(h, 'user-same', 'dev-host', ISS_A)).toEqual({ userId: 'user-same', deviceId: 'dev-sandbox' })
+    expect(recipientForSender(h, 'user-same', 'dev-host', ISS_B)).toBeNull()
   })
 })
 
@@ -189,13 +147,13 @@ describe.skipIf(!Database)('handshake registry — full-claim identity binding',
  * check instead of a sub-only comparison.
  */
 describe('wsManager — full identity bound to the WebSocket', () => {
-  function makeWsStoreStub(): StoreAdapter {
+  function makeWsStoreStub(): RelayStore {
     return {
       getPendingCapsules: () => [],
       getPendingDeviceAggregateForUser: () => [],
       markPushed: () => {},
       acknowledgeCapsules: () => {},
-    } as unknown as StoreAdapter
+    } as unknown as RelayStore
   }
 
   function makeFakeWs(): any {

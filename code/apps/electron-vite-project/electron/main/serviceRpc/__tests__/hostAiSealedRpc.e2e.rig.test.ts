@@ -195,8 +195,8 @@ describe('Host AI sealed RPC v3 end to end (real v4 handshake, real relay)', () 
   afterAll(async () => {
     if (relay) await relay.dispose()
   })
-  beforeEach(() => {
-    relay.resetState()
+  beforeEach(async () => {
+    await relay.resetState()
     _resetEmailSendFn()
     installInMemoryConnectOffers()
     e2e.device = null
