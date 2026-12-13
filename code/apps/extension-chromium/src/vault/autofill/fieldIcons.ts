@@ -18,6 +18,7 @@
 import { CSS_TOKENS } from './overlayStyles'
 import type { FieldCandidate } from '../../../../../packages/shared/src/vault/insertionPipeline'
 import { auditLog } from './hardening'
+import { optirandoMarkImg } from './optirandoMark'
 
 // ============================================================================
 // §1  Types
@@ -346,20 +347,12 @@ function stopPositionWatchdog(): void {
 }
 
 // ============================================================================
-// §6  Icon — Optirando swirl mark (official raster via web_accessible_resources)
+// §6  Icon — Optirando symbol (dedicated 18px raster via web_accessible_resources)
 // ============================================================================
-//
-// Legacy filename wrdesk-logo.png; asset displays Optirando branding (256×256 symbol).
 
 function optirandoMarkHtml(hasMatch: boolean): string {
-  let src = 'wrdesk-logo.png'
-  try {
-    src = chrome.runtime.getURL('wrdesk-logo.png')
-  } catch {
-    // Content-script host may not expose chrome.runtime in unit tests.
-  }
   const ring = hasMatch ? 'box-shadow:0 0 0 1.5px #22c55e;' : 'box-shadow:0 0 0 1px #9ca3af;'
-  return `<img src="${src}" alt="" width="18" height="18" style="width:18px;height:18px;object-fit:contain;border-radius:4px;${ring}" />`
+  return optirandoMarkImg(18, `border-radius:4px;${ring}`)
 }
 
 // ============================================================================

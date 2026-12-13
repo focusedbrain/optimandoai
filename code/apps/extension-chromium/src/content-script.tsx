@@ -11,6 +11,7 @@ import { fetchInstalledLocalModelNames, escapeHtmlAttr } from './services/localO
 import { toProviderId, toProviderLabel } from './constants/providers'
 import { initAutofill, teardownAutofill } from './vault/autofill'
 import { handleWebMcpFillPreviewRequest } from './vault/autofill/webMcpAdapter'
+import { optirandoMarkImg } from './vault/autofill/optirandoMark'
 import { interpretBeapAutomationModeRun } from './services/beapRunAutomationResult'
 import { assertBeapTabImportPayload } from './beap-messages/beapSessionBridgeGuards'
 import { BEAP_EDIT_SESSION_IMPORT_TYPE } from './beap-messages/beapSessionEditBridge'
@@ -8250,7 +8251,7 @@ function initializeExtension() {
 
       <h2 style="margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px;">
 
-        <img src="${typeof chrome !== 'undefined' && chrome.runtime?.getURL ? chrome.runtime.getURL('wrdesk-logo.png') : 'wrdesk-logo.png'}" width="24" height="24" alt="" style="flex-shrink:0;width:24px;height:24px;object-fit:contain" />
+        ${optirandoMarkImg(24)}
 
         <span class="title-text">Optirando Login</span>
 

@@ -38,6 +38,7 @@ import { resolveSubmitTarget, safeSubmitAfterFill } from './submitGuard'
 import type { SubmitSafetyInput } from './submitGuard'
 import { remapItemDomain, detectSubmitButtonSelector } from './credentialStore'
 import { showFillPreview } from './fillPreview'
+import { optirandoMarkImg } from './optirandoMark'
 
 // ============================================================================
 // §1  Types
@@ -252,7 +253,7 @@ function buildHeader(): HTMLElement {
   brand.className = 'wrv-pop-brand'
   const logo = document.createElement('div')
   logo.className = 'wrv-pop-logo'
-  logo.innerHTML = SHIELD_SM_SVG
+  logo.innerHTML = optirandoMarkImg(16)
   brand.appendChild(logo)
   const title = document.createElement('span')
   title.className = 'wrv-pop-title'
@@ -541,7 +542,7 @@ function updateListUI(specialState?: 'vault_locked'): void {
       const empty = document.createElement('div')
       empty.className = 'wrv-pop-cta'
       empty.innerHTML = `
-        <div class="wrv-pop-cta-icon">${SETUP_SVG}</div>
+        <div class="wrv-pop-cta-icon">${setupIconHtml()}</div>
         <div class="wrv-pop-cta-title">Set up data for local autofill</div>
         <div class="wrv-pop-cta-desc">Save your passwords and personal data in WR Vault to autofill forms instantly.</div>
         <button class="wrv-pop-cta-btn" type="button">Open WR Vault</button>
@@ -683,7 +684,7 @@ function showQsoConsentDialog(): Promise<boolean> {
     overlay.className = 'wrv-consent-overlay'
     overlay.innerHTML = `
       <div class="wrv-consent-dialog">
-        <div class="wrv-consent-icon">${SHIELD_SM_SVG}</div>
+        <div class="wrv-consent-icon">${optirandoMarkImg(40)}</div>
         <div class="wrv-consent-title">Enable QSO Auto Mode</div>
         <div class="wrv-consent-body">
           By enabling <strong>Auto</strong> mode, you consent to 1-click
@@ -744,7 +745,7 @@ function buildConsentCSS(): string {
       width: 40px;
       height: 40px;
     }
-    .wrv-consent-icon svg {
+    .wrv-consent-icon img {
       width: 40px;
       height: 40px;
     }
@@ -1233,11 +1234,6 @@ function cleanupPopover(): void {
 // §12  SVG Icons
 // ============================================================================
 
-// Mini Optirando logo for popover header
-const SHIELD_SM_SVG = `<svg width="14" height="16" viewBox="0 0 64 72" fill="none">
-  <path d="M32 2 L6 16 V38 C6 54 18 66 32 70 C46 66 58 54 58 38 V16 Z" fill="currentColor"/>
-  <text x="32" y="36" text-anchor="middle" font-family="Arial,sans-serif" font-weight="900" font-size="22" fill="white">WR</text>
-</svg>`
 
 const SEARCH_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`
 
@@ -1246,13 +1242,16 @@ const LOCK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" st
 // Larger lock for CTA locked state
 const LOCK_LG_SVG = `<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/><circle cx="12" cy="16" r="1" fill="currentColor"/></svg>`
 
-// Setup / empty state icon — shield with plus
-const SETUP_SVG = `<svg width="36" height="40" viewBox="0 0 64 72" fill="none">
-  <path d="M32 4 L8 17 V38 C8 53 19 64 32 68 C45 64 56 53 56 38 V17 Z" fill="none" stroke="currentColor" stroke-width="3" opacity="0.35"/>
-  <text x="32" y="38" text-anchor="middle" font-family="Arial,sans-serif" font-weight="900" font-size="20" fill="currentColor" opacity="0.5">WR</text>
-  <circle cx="48" cy="56" r="12" fill="#6366f1"/>
-  <path d="M48 50v12M42 56h12" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
-</svg>`
+// Setup / empty state icon — Optirando symbol (muted) with plus badge, 36×40 box
+function setupIconHtml(): string {
+  return `<span style="position:relative;display:inline-block;width:36px;height:40px;">
+  <span style="position:absolute;left:0;top:2px;opacity:0.6;">${optirandoMarkImg(36)}</span>
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" style="position:absolute;right:-1px;bottom:0;">
+    <circle cx="12" cy="12" r="12" fill="#6366f1"/>
+    <path d="M12 6.5v11M6.5 12h11" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+  </svg>
+</span>`
+}
 
 const IDENTITY_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`
 

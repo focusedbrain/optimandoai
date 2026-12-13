@@ -55,8 +55,19 @@ export default defineManifest({
   background: {
     service_worker: 'src/background.ts'
   },
+  icons: {
+    16: 'optirando-symbol-16.png',
+    32: 'optirando-symbol-32.png',
+    48: 'optirando-symbol-48.png',
+    128: 'optirando-symbol-128.png'
+  },
   action: {
-    default_title: 'Optirando - Toggle Sidebars'
+    default_title: 'Optirando - Toggle Sidebars',
+    default_icon: {
+      16: 'optirando-symbol-16.png',
+      24: 'optirando-symbol-24.png',
+      32: 'optirando-symbol-32.png'
+    }
   },
   commands: {
     'toggle-overlay': {
@@ -74,6 +85,16 @@ export default defineManifest({
         'optirando-wordmark.png',
         'optirando-symbol.png',
         'optirando-symbol-256.png',
+        // Dedicated small sizes (1x + 2x) for content-script marks — see src/vault/autofill/optirandoMark.ts
+        'optirando-symbol-16.png',
+        'optirando-symbol-18.png',
+        'optirando-symbol-24.png',
+        'optirando-symbol-32.png',
+        'optirando-symbol-36.png',
+        'optirando-symbol-40.png',
+        'optirando-symbol-48.png',
+        'optirando-symbol-72.png',
+        'optirando-symbol-80.png',
         'grid-display.html',
         'grid-display.js',
         'grid-script.js',

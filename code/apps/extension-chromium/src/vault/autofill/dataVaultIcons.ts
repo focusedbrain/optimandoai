@@ -22,6 +22,7 @@
 
 import type { FieldCandidate } from '../../../../../packages/shared/src/vault/insertionPipeline'
 import type { FieldKind } from '../../../../../packages/shared/src/vault/fieldTaxonomy'
+import { optirandoMarkImg } from './optirandoMark'
 
 // ============================================================================
 // §1  Types
@@ -57,20 +58,14 @@ let _availableKinds: Set<FieldKind> = new Set()
 const _iconBtns = new Map<HTMLElement, HTMLButtonElement>()
 
 // ============================================================================
-// §3  SVG Icons
+// §3  Icons — Optirando symbol; the ring colour carries the match state
 // ============================================================================
 
-/** Grey WR shield — no matching data for this field. Same icon as login. */
-const DV_ICON_GREY = `<svg width="18" height="18" viewBox="0 0 64 72" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M32 2 L6 16 V38 C6 54 18 66 32 70 C46 66 58 54 58 38 V16 Z" fill="#6b7280" stroke="#9ca3af" stroke-width="2.5"/>
-  <text x="32" y="36" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="900" font-size="20" fill="#ffffff" letter-spacing="-0.5">WR</text>
-</svg>`
+/** Grey ring — no matching data for this field. Same mark as the login field icon. */
+const DV_ICON_GREY = optirandoMarkImg(18, 'border-radius:4px;box-shadow:0 0 0 1px #9ca3af;')
 
-/** Green WR shield — matching data found for this field. Same icon as login. */
-const DV_ICON_GREEN = `<svg width="18" height="18" viewBox="0 0 64 72" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M32 2 L6 16 V38 C6 54 18 66 32 70 C46 66 58 54 58 38 V16 Z" fill="#22c55e" stroke="#16a34a" stroke-width="2.5"/>
-  <text x="32" y="36" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="900" font-size="20" fill="#ffffff" letter-spacing="-0.5">WR</text>
-</svg>`
+/** Green ring — matching data found for this field. Same mark as the login field icon. */
+const DV_ICON_GREEN = optirandoMarkImg(18, 'border-radius:4px;box-shadow:0 0 0 1.5px #22c55e;')
 
 // ============================================================================
 // §4  Public API
