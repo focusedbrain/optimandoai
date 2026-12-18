@@ -232,10 +232,16 @@ class Host:
         return None
 
     def run_as(self, user: str, argv: list[str], stdin: str, timeout: int = 120) -> Result:
-        """A command as another (system) user, data on stdin. Used by the alert sender."""
+        """A command as another (system) user and its primary group, data on stdin. Used by the
+        alert sender and by preflight's probes (as hostctl-alert, _apt or root)."""
+        import pwd   # Linux only; imported here so the tests run anywhere
+        try:
+            group = pwd.getpwnam(user).pw_gid
+        except KeyError:
+            return Result(127, "", f"no user {user}")
         try:
             p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, check=False,
-                               user=user, group=user, extra_groups=[], cwd="/",
+                               user=user, group=group, extra_groups=[], cwd="/",
                                env={"LC_ALL": "C", "LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
         except FileNotFoundError:
             return Result(127, "", f"{argv[0]}: not found")

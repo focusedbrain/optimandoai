@@ -43,12 +43,21 @@ class InventoryTest(unittest.TestCase):
         inv = validate(d)
         self.assertEqual((inv.alerts.smtp_host, inv.alerts.smtp_port, inv.alerts.tls), ("smtp.web.de", 587, "starttls"))
         self.assertEqual(sorted(inv.hosts), ["in1.b3ap.com", "out1.b3ap.com", "pack1.b3ap.com"])
-        self.assertTrue(all(h.roles == ("base",) for h in inv.hosts.values()))
+        self.assertEqual({n: h.roles for n, h in inv.hosts.items()},
+                         {"pack1.b3ap.com": ("base",), "in1.b3ap.com": ("base", "mail-in"),
+                          "out1.b3ap.com": ("base", "mail-out")})
         self.assertEqual(inv.host("out1.b3ap.com").ipv4, "37.114.32.42")
         d["alerts"]["smtp_host"] = None
         with self.assertRaises(InventoryError) as ctx:
             validate(d)
         self.assertIn("Which SMTP submission host", str(ctx.exception))
+
+    def test_the_mail_roles_need_the_base_role(self):
+        d = doc()
+        d["hosts"]["in1.b3ap.com"] = {"roles": ["mail-in"]}
+        self.assertIn("the mail-in role needs the base role", refused(d))
+        d["hosts"]["in1.b3ap.com"] = {"roles": ["base", "mail-in"], "reboot_window": "04:10"}
+        self.assertEqual(validate(d).host("in1.b3ap.com").roles, ("base", "mail-in"))
 
     def test_unknown_settings_and_old_versions_are_refused(self):
         d = doc()

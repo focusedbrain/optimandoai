@@ -4,11 +4,12 @@
 version: 2
 
 hosts:
-  # Fresh Ubuntu 26.04 hosts. The base role is built; the relay role (out1) and the mail roles
-  # (in1, out1) are added here when they are built, without touching what the base role set up.
+  # Fresh Ubuntu 26.04 hosts. The base role is built. The mail roles (in1, out1) are listed so
+  # that preflight shows what they need before they are built; apply does nothing for them yet.
+  # The relay role (out1) is added here when it is built.
   pack1.b3ap.com: { roles: [base], reboot_window: "04:40" }
-  in1.b3ap.com:   { roles: [base], reboot_window: "04:10" }
-  out1.b3ap.com:  { ipv4: 37.114.32.42, ipv6: "2a04:e8c0:18:83ce::1", roles: [base], reboot_window: "03:40" }
+  in1.b3ap.com:   { roles: [base, mail-in], reboot_window: "04:10" }
+  out1.b3ap.com:  { ipv4: 37.114.32.42, ipv6: "2a04:e8c0:18:83ce::1", roles: [base, mail-out], reboot_window: "03:40" }
 
 alerts:
   smtp_host: smtp.web.de # the alert mailbox provider's submission host

@@ -7,13 +7,14 @@ import os
 import posixpath
 import sys
 
-from . import alerts, base, base_checks, facts as factsmod, firewall, health, paths, plan, reboot, state
+from . import alerts, base, base_checks, facts as factsmod, firewall, health, paths, plan, preflight, reboot, state
 from .inventory import Inventory, InventoryError, default_path, load
 from .report import Report, print_report
 from .system import Host, HostError
 
 TOOL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NOT_BUILT = {"relay": "the relay role", "main-link": "the main-link role"}
+NOT_BUILT = {"relay": "the relay role", "main-link": "the main-link role", "mail-in": "the mail-in role",
+             "mail-out": "the mail-out role"}
 
 
 def _load(host: Host, path: str) -> Inventory | None:
@@ -24,7 +25,7 @@ def _load(host: Host, path: str) -> Inventory | None:
         return None
 
 
-def _preflight(host: Host, args) -> tuple[Inventory | None, object, factsmod.Facts | None, Report]:
+def _check_all(host: Host, args) -> tuple[Inventory | None, object, factsmod.Facts | None, Report]:
     rep = Report()
     inv = _load(host, args.inventory)
     if inv is None:
@@ -45,8 +46,43 @@ def _preflight(host: Host, args) -> tuple[Inventory | None, object, factsmod.Fac
     return inv, me, f, rep
 
 
+def _preflight_host(host: Host, inv: Inventory, requested: str | None, quiet: bool = False):
+    """The inventory host preflight runs for: --host, or the one name this host already has."""
+    if requested:
+        me = inv.host(requested)
+        if me is None and not quiet:
+            host.say(f"[FAIL] --host {requested}: not in the inventory (hosts: {', '.join(sorted(inv.hosts))})")
+        return me
+    matches = {inv.host(n).name for n in host.hostnames() if inv.host(n)}
+    if len(matches) == 1:
+        return inv.host(matches.pop())
+    if not quiet:
+        host.say(f"[QUESTION] Which inventory host is this? Run again with --host NAME, NAME one of: "
+             f"{', '.join(sorted(inv.hosts))}.")
+    return None
+
+
+def _run_preflight(host: Host, inv: Inventory, requested: str | None, quiet: bool = False) -> int | None:
+    """None when the host is unknown; else the number of missing items."""
+    me = _preflight_host(host, inv, requested, quiet)
+    if me is None:
+        return None
+    return len(preflight.run(host, inv, me).missing)
+
+
+def cmd_preflight(host: Host, args) -> int:
+    if host.euid() != 0:
+        host.say("[FAIL] preflight must run as root: it tests as the users the firewall lets through")
+        return 1
+    inv = _load(host, args.inventory)
+    if inv is None:
+        return 1
+    missing = _run_preflight(host, inv, args.host)
+    return 1 if missing is None or missing else 0
+
+
 def cmd_check(host: Host, args) -> int:
-    inv, me, f, rep = _preflight(host, args)
+    inv, me, f, rep = _check_all(host, args)
     if inv is None:
         return 1
     print_report(host, rep)
@@ -60,7 +96,18 @@ def cmd_apply(host: Host, args) -> int:
     if not args.dry_run and not host.interactive():
         host.say("[FAIL] apply is attended: run it at a terminal (or use --dry-run)")
         return 1
-    inv, me, f, rep = _preflight(host, args)
+    # preflight first: what is missing outside the host is shown, apply goes on (check decides).
+    # Not as another user than root, and not without an inventory or a known host: check says why.
+    if host.euid() == 0:
+        try:
+            pre_inv = load(args.inventory, host.read_text)
+        except InventoryError:
+            pre_inv = None
+        if pre_inv is not None:
+            missing = _run_preflight(host, pre_inv, args.host, quiet=True)
+            if missing:
+                host.say(f"preflight: {missing} item(s) outside this host to do (above); apply goes on, check decides")
+    inv, me, f, rep = _check_all(host, args)
     if inv is None:
         return 1
     print_report(host, rep)
@@ -176,7 +223,8 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
     p = argparse.ArgumentParser(prog="hostctl", description="Set up a host from bare Ubuntu, by the roles the inventory gives it.")
     p.add_argument("--inventory", default=default_path(TOOL_DIR), help="inventory file (default: the one in this checkout)")
     sub = p.add_subparsers(dest="command", required=True)
-    for name, text in (("check", "read-only check of this host"), ("apply", "check, show the plan, change after your typed confirmation")):
+    for name, text in (("preflight", "read-only: what has to be in place outside this host before apply"),
+                       ("check", "read-only check of this host"), ("apply", "preflight, check, show the plan, change after your typed confirmation")):
         sp = sub.add_parser(name, help=text)
         sp.add_argument("--host", help="this host's name in the inventory, when the host does not call itself so yet")
         if name == "apply":
@@ -191,7 +239,7 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
     args = p.parse_args(argv)
     host = host or Host(dry_run=getattr(args, "dry_run", False))
     commands = {
-        "check": cmd_check, "apply": cmd_apply, "health": cmd_health, "reboot-if-required": cmd_reboot_if_required,
+        "preflight": cmd_preflight, "check": cmd_check, "apply": cmd_apply, "health": cmd_health, "reboot-if-required": cmd_reboot_if_required,
         "reboot-gate": cmd_reboot_gate, "alert-setup": cmd_alert_setup, "alert-test": cmd_alert_test,
     }
     try:

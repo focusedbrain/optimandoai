@@ -4,12 +4,13 @@ version: 2
 
 hosts:
   # roles: base (every fresh host: firewall owner, hardening, updates, alerts), relay (needs
-  # base), main-link (on main only; never together with base: Plesk owns main's firewall).
+  # base), main-link (on main only; never together with base: Plesk owns main's firewall),
+  # mail-in and mail-out (need base; not built yet, but preflight shows what they need).
   # reboot_window: "HH:MM" UTC, for hosts with the base role. ipv4/ipv6: optional; when given,
   # check makes sure they are this host's.
-  out1.example.com: { ipv4: 192.0.2.10, roles: [base, relay], reboot_window: "03:40" }
+  out1.example.com: { ipv4: 192.0.2.10, roles: [base, relay, mail-out], reboot_window: "03:40" }
   main.example.com: { ipv4: 198.51.100.7, roles: [main-link] }
-  in1.example.com:  { roles: [base], reboot_window: "04:10" }
+  in1.example.com:  { roles: [base, mail-in], reboot_window: "04:10" }
 
 # Alerts: every host sends its own, directly. Mailbox, receiving address and password are asked
 # on each host. 465 with implicit TLS, or 587 with starttls.

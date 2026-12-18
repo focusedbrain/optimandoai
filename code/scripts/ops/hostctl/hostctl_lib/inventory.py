@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from .relay_settings import DataVolume, RelaySettings
 
 INVENTORY_NAME = "inventory.yaml"
-ROLES = ("base", "relay", "main-link")
+ROLES = ("base", "relay", "main-link", "mail-in", "mail-out")
+MAIL_ROLES = ("mail-in", "mail-out")   # not built yet; preflight shows what they need from now on
 
 
 class InventoryError(Exception):
@@ -186,6 +187,9 @@ def _host_entry(name: object, d: object) -> HostEntry:
                              "Plesk; the base role never runs there")
     if "relay" in roles and "base" not in roles:
         raise InventoryError(f"hosts.{fq}: the relay role needs the base role (the host's firewall owner)")
+    for r in MAIL_ROLES:
+        if r in roles and "base" not in roles:
+            raise InventoryError(f"hosts.{fq}: the {r} role needs the base role (the host's firewall owner)")
     window = e.get("reboot_window")
     if "base" in roles:
         if not isinstance(window, str) or not _WINDOW.match(window):

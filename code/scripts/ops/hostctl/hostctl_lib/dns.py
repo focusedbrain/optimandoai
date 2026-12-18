@@ -21,7 +21,7 @@ from .system import Host
 # Quad9 and Cloudflare, IPv4 first; IPv6 only matters when IPv4 is not reachable.
 PUBLIC_RESOLVERS = ("9.9.9.9", "1.1.1.1", "2620:fe::fe", "2606:4700:4700::1111")
 TIMEOUT_S = 3.0
-A, AAAA, CNAME = 1, 28, 5
+A, AAAA, CNAME, PTR, MX, TXT = 1, 28, 5, 12, 15, 16
 IN = 1
 NOERROR, NXDOMAIN = 0, 3
 _RCODES = {1: "FORMERR", 2: "SERVFAIL", 4: "NOTIMP", 5: "REFUSED"}
@@ -86,8 +86,27 @@ def _read_name(msg: bytes, pos: int) -> tuple[str, int]:
             pos += 1 + n
 
 
-def parse(msg: bytes, qid: int, name: str, qtype: int) -> tuple[int, set[str], bool]:
-    """(rcode, addresses of qtype for name after its CNAME chain, truncated) of a reply."""
+def _value(msg: bytes, qtype: int, rdata: bytes, pos: int):
+    """One record's value: an address (A, AAAA), a name (PTR), (preference, name) (MX), the joined
+    strings (TXT); None when the record does not fit its type."""
+    if qtype in (A, AAAA):
+        return str(ipaddress.ip_address(rdata)) if len(rdata) == (4 if qtype == A else 16) else None
+    if qtype == PTR:
+        return _read_name(msg, pos)[0]
+    if qtype == MX:
+        return (struct.unpack("!H", rdata[:2])[0], _read_name(msg, pos + 2)[0]) if len(rdata) > 2 else None
+    if qtype == TXT:
+        out, i = b"", 0
+        while i < len(rdata):
+            out += rdata[i + 1:i + 1 + rdata[i]]
+            i += 1 + rdata[i]
+        return out.decode("utf-8", "replace")
+    return None
+
+
+def parse(msg: bytes, qid: int, name: str, qtype: int) -> tuple[int, set, bool]:
+    """(rcode, values of qtype for name after its CNAME chain, truncated) of a reply: addresses
+    for A and AAAA, names for PTR, (preference, name) for MX, strings for TXT."""
     if len(msg) < 12:
         raise NoAnswer("malformed reply")
     rid, flags, qd, an, _, _ = struct.unpack("!HHHHHH", msg[:12])
@@ -124,16 +143,26 @@ def parse(msg: bytes, qid: int, name: str, qtype: int) -> tuple[int, set[str], b
         if cname is None:
             break
         target, _ = _read_name(msg, cname)
-    size = 4 if qtype == A else 16
     out = set()
-    for t, rdata, _ in records.get(target, []):
-        if t == qtype and len(rdata) == size:
-            out.add(str(ipaddress.ip_address(rdata)))
+    for t, rdata, p in records.get(target, []):
+        if t == qtype:
+            v = _value(msg, qtype, rdata, p)
+            if v is not None:
+                out.add(v)
     return rcode, out, False
 
 
 def ask(host: Host, server: str, name: str, qtype: int) -> tuple[int, set[str]]:
-    """(rcode, addresses) from one resolver: UDP, then TCP if the UDP answer was truncated."""
+    """(rcode, values) from one resolver: UDP, then TCP if the UDP answer was truncated. Any
+    rcode other than NOERROR and NXDOMAIN is NoAnswer."""
+    rcode, values = exchange(host, server, name, qtype)
+    if rcode not in (NOERROR, NXDOMAIN):
+        raise NoAnswer(_RCODES.get(rcode, f"rcode {rcode}"))
+    return rcode, values
+
+
+def exchange(host: Host, server: str, name: str, qtype: int) -> tuple[int, set]:
+    """(rcode, values) from one resolver, whatever the rcode; NoAnswer only when it did not answer."""
     qid = secrets.randbits(16)
     q = query(qid, name, qtype)
     for tcp in (False, True):
@@ -143,11 +172,9 @@ def ask(host: Host, server: str, name: str, qtype: int) -> tuple[int, set[str]]:
             raise NoAnswer("timed out") from None
         except OSError as e:
             raise NoAnswer(e.strerror or type(e).__name__) from None
-        rcode, addrs, truncated = parse(reply, qid, name, qtype)
+        rcode, values, truncated = parse(reply, qid, name, qtype)
         if not truncated:
-            if rcode not in (NOERROR, NXDOMAIN):
-                raise NoAnswer(_RCODES.get(rcode, f"rcode {rcode}"))
-            return rcode, addrs
+            return rcode, values
     raise NoAnswer("truncated over TCP")
 
 
@@ -166,3 +193,31 @@ def public_lookup(host: Host, name: str, servers=PUBLIC_RESOLVERS) -> Lookup:
         look.answer = Answer(server, a=a, aaaa=aaaa)
         return look
     return look
+
+
+@dataclass
+class Records:
+    """One record type of one name, as public DNS gives it. status: "answer" (values, maybe
+    none), "nxdomain", "servfail" (every resolver that answered failed: the zone's own servers
+    do not answer, only their operator can fix that), "none" (no resolver answered)."""
+    status: str
+    values: set = field(default_factory=set)
+    server: str = ""
+    tried: list = field(default_factory=list)
+
+
+def lookup(host: Host, name: str, qtype: int, servers=PUBLIC_RESOLVERS) -> Records:
+    tried, failed = [], False
+    for server in servers:
+        try:
+            rcode, values = exchange(host, server, name, qtype)
+        except NoAnswer as e:
+            tried.append(f"{server}: {e}")
+            continue
+        if rcode == NOERROR:
+            return Records("answer", values, server, tried)
+        if rcode == NXDOMAIN:
+            return Records("nxdomain", set(), server, tried)
+        failed = True
+        tried.append(f"{server}: {_RCODES.get(rcode, f'rcode {rcode}')}")
+    return Records("servfail" if failed else "none", set(), "", tried)

@@ -80,6 +80,8 @@ class BaseHost(FakeHost):
         self.confirm_from: str | None = SECOND_SSH   # what the author's second session sends; None: nothing
         self.confirm_session_age = 0.0     # how long before its confirm-ssh that session was opened
         self.session_start: float | None = None   # session_started() of this process
+        self.probe_down: dict = {}
+        self.probe_log: list = []
         self.installed = {"git", "python3-yaml", "unattended-upgrades"}
         self.names = {name.split(".")[0], name}
         self.commands |= {"nft", "ip", "timedatectl", "hostnamectl", "systemd-run", "ln", "unattended-upgrade", "ufw"}
@@ -223,8 +225,23 @@ class BaseHost(FakeHost):
         return self.session_start
 
     def run_as(self, user, argv, stdin, timeout=120):
+        if argv[-1].endswith("probe.py"):
+            checks = json.loads(stdin)
+            self.probe_log.append((user, checks))
+            return Result(0, json.dumps([self._probe(user, c) for c in checks]))
         self.sent.append({"user": user, "argv": list(argv), "message": json.loads(stdin)})
         return self.send_result
+
+    def _probe(self, user, c):
+        """preflight's probes: every target answers unless probe_down names it, (host, port) or
+        ("ntp", host) -> [[address, why], ...], or "lookup: ..." for a failed name lookup."""
+        key = ("ntp", c["host"]) if c["kind"] == "ntp" else (c["host"], c["port"])
+        down = self.probe_down.get(key)
+        if down is None:
+            return {"ok": True, "addr": "192.0.2.99", "tried": [], "lookup": "", "seconds": 0.1}
+        if isinstance(down, str):
+            return {"ok": False, "addr": "", "tried": [], "lookup": down, "seconds": 0.1}
+        return {"ok": False, "addr": "", "tried": down, "lookup": "", "seconds": 10.0}
 
     def http_get_json(self, url, timeout=10):
         answer = self.http.get(url)
@@ -236,7 +253,7 @@ class BaseHost(FakeHost):
 
     def dns_exchange(self, server, query, tcp, timeout):
         _, name, qtype = dnsfake.read_query(query)
-        kind = {1: "A", 28: "AAAA"}[qtype]
+        kind = dnsfake.NAMES[qtype]
         self.dns_log.append((server, name, kind, "tcp" if tcp else "udp"))
         if server in self.dns_down:
             raise self.dns_down[server]
@@ -247,6 +264,8 @@ class BaseHost(FakeHost):
         records = self.dns_records.get((name, kind), [])
         if records == "NXDOMAIN":
             return dnsfake.reply(query, rcode=3)
+        if records == "SERVFAIL":            # the zone's own servers do not answer
+            return dnsfake.reply(query, rcode=2)
         return dnsfake.reply(query, records)
 
     def disk_usage(self, path):

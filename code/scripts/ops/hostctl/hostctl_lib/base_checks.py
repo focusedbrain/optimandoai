@@ -36,7 +36,7 @@ def identify(host: Host, inv: Inventory, facts: Facts, requested: str | None) ->
                          f"--host NAME, NAME one of: {', '.join(sorted(inv.hosts))}.")
             return None, rep
         entry = inv.host(matches.pop())
-    _check_public_name(rep, host, entry, facts)
+    check_public_name(rep, host, entry, facts)
     for label, addr in (("ipv4", entry.ipv4), ("ipv6", entry.ipv6)):
         if addr and addr not in facts.addresses:
             rep.fail(f"the inventory gives {entry.name} the {label} address {addr}, which is not on this host")
@@ -48,7 +48,7 @@ def global_addresses(addresses) -> set[str]:
     return {a for a in addresses if ipaddress.ip_address(a).is_global}
 
 
-def _check_public_name(rep: Report, host: Host, entry: HostEntry, facts: Facts) -> None:
+def check_public_name(rep: Report, host: Host, entry: HostEntry, facts: Facts) -> None:
     """The name must point to this host in public DNS: every A record (at least one) and every
     AAAA record (none is fine) is one of this host's global addresses. /etc/hosts and the local
     resolver are not asked (dns.py says which resolvers are)."""

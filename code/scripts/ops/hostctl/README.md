@@ -9,9 +9,42 @@ repository at a pinned commit. It needs Python 3 and `python3-yaml`, nothing fro
 | `base` | every fresh host (Ubuntu 26.04): the host's only firewall owner, hardening, updates, reboots, health and alerts | built |
 | `relay` | the relay host (out1): the coordination relay and its PostgreSQL | not built yet (its checks and package step exist, see below) |
 | `main-link` | main (Ubuntu 24.04, Plesk): tunnel, key release, alerts; never the base role | not built yet |
+| `mail-in`, `mail-out` | the incoming (in1) and outgoing (out1) mail hosts; need the base role | not built yet; `preflight` already shows what they need |
 
 A role is added to a host in the inventory and set up by another run. It never reopens or
 closes what another role needs: the base role writes the firewall for all of them.
+
+## Before you start
+
+Most of what can hold up a new host is outside it, at the server provider and at the DNS
+provider. `hostctl preflight` lists all of it in one go; it changes nothing, and `apply` runs it
+first as well. To run it on a fresh host before anything else, use the bootstrap line below with
+`preflight` in place of `apply`. You can prepare everything without it, too:
+
+1. **Ask the server provider first, because their answer is the slowest part (often days).**
+   Many providers block the mail ports 25, 465, 587 and 2525 for new servers until you ask them
+   to unlock them. Every host needs outbound 587 (or 465) for its own alerts; the outgoing mail
+   host also needs outbound 25, the incoming mail host inbound 25. One request usually covers
+   all servers of your account. Ask in the same request about reverse DNS if setting it in their
+   panel does not work: when the provider's reverse zone does not answer at all, only their
+   support can fix it.
+2. **Reverse DNS**, in the server provider's panel: every public address of a host points to the
+   host's full name (for example `37.114.32.42` → `out1.b3ap.com`).
+3. **DNS records**, at your DNS provider: the host's name points to its public address (an A
+   record, and an AAAA record only if it is the host's IPv6 address). For mail hosts also: SPF of
+   the domain lists the outgoing mail host's addresses (`ip4:`, `ip6:`), a DMARC record
+   (`_dmarc.DOMAIN`), and, only once the incoming mail host accepts mail, the MX record pointing
+   to it. DKIM comes with the mail role, which prints the record to enter.
+4. **The alert mailbox** (see "The alert mailbox" below): a new mailbox used only for alerts, its
+   password, and the address where you read mail every day.
+
+`preflight` prints one line per item, `[ok]`, `[missing]`, `[cannot check]` (it cannot be
+checked from the host, for example inbound port 25 or the alert mailbox) or `[later]` (needed
+only when a role that is not built yet goes live, such as the MX record), and under every item
+that is not ok what it means, who fixes it and what to enter. Its summary says "ready to run
+apply", or lists what to do first, longest first. Missing items do not stop `apply`; `check`
+still stops where the host itself cannot be set up (for example a name that does not point to
+it).
 
 ## Bootstrap: one line per host
 
@@ -30,8 +63,9 @@ done by hand on the host.
 
 | Command | What it does |
 |---|---|
+| `hostctl preflight [--host NAME]` | Read-only, root. What has to be in place outside the host (see "Before you start"): its name and reverse DNS in public DNS, outbound to the alert port, the package mirrors, time and the public resolvers, what to have ready for the alert mailbox, and for mail hosts port 25, SPF, DMARC, DKIM and MX. Reachability is tested as the user the firewall lets through (`hostctl-alert`, `_apt`, root). Exit 0 when nothing is missing. |
 | `hostctl check [--host NAME]` | Read-only. One line per finding (`[ok]`, `[info]`, `[WARN]`, `[FAIL]`, `[QUESTION]`); questions come last; then what to allow in the provider's firewall (see "Firewall"). Exit 0 or 1. |
-| `hostctl apply [--host NAME]` | `check`; then the alert mailbox explanation and questions (first run, see "The alert mailbox"); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, the outside check of port 22, the test alert (first run), and what to allow in the provider's firewall. |
+| `hostctl apply [--host NAME]` | `preflight` (shown, does not stop), `check`; then the alert mailbox explanation and questions (first run, see "The alert mailbox"); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, the outside check of port 22, the test alert (first run), and what to allow in the provider's firewall. |
 | `hostctl apply --dry-run` | `check` and the plan; changes nothing. |
 | `hostctl confirm-ssh CODE` | Run in a new SSH session from your own computer during `apply` (see "Firewall"). |
 | `hostctl alert-setup`, `hostctl alert-test` | Ask the alert mailbox again (a new password); send one test alert. |
@@ -71,7 +105,9 @@ address belongs in it. The whole format, with the relay sections, is in
 `inventory.example.yaml`. Unknown settings are refused.
 
 - `hosts`: full name -> `roles`, optional `ipv4`/`ipv6` (checked to be this host's),
-  `reboot_window` (`"HH:MM"` UTC, every host with the base role).
+  `reboot_window` (`"HH:MM"` UTC, every host with the base role). Roles: `base`, `relay`,
+  `main-link`, `mail-in`, `mail-out`. The mail roles need the base role; their mail domain is the
+  host name's domain (`out1.b3ap.com`: `b3ap.com`).
 - `alerts`: `smtp_host`, `smtp_port` and `tls` of the alert mailbox provider (465 implicit or
   587 starttls). Mailbox login, sender, receiving address and password are asked on each host.
 - `tunnel`, `key_release`, `relay`: only with a relay host, and then all three. One relay host
