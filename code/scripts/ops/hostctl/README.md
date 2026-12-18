@@ -73,7 +73,7 @@ done by hand on the host.
 | `hostctl apply --dry-run` | `check` and the plan; changes nothing. |
 | `hostctl confirm-ssh CODE` | Run in a new SSH session from your own computer during `apply` (see "Firewall"). |
 | `hostctl alert-setup`, `hostctl alert-test` | Ask the alert mailbox again (a new password); send one test alert. |
-| `hostctl health` | Every minute (`hostctl-health.timer`). |
+| `hostctl health` | Every minute (`hostctl-health.timer`): the conditions under "Alerts", and refused outbound traffic (see "Refused outbound traffic"). |
 | `hostctl reboot-if-required` | In the reboot window (`hostctl-reboot.timer`). |
 | `hostctl reboot-gate` | Exit 0 when this host may reboot now, else 1 with the reason. mail-edge's health check asks it. |
 
@@ -116,6 +116,8 @@ address belongs in it. The whole format, with the relay sections, is in
   587 starttls). Mailbox login, sender, receiving address and password are asked on each host.
 - `tunnel`, `key_release`, `relay`: only with a relay host, and then all three. One relay host
   only (F5); the relay role needs the base role; main-link never has it.
+- `known_drops` (optional): refused outbound traffic that is known and harmless, see "Refused
+  outbound traffic" below.
 
 ## The base role
 
@@ -175,8 +177,9 @@ else; root could change the table, so the rules do not limit root beyond what is
 - apt and unattended-upgrades (downloads run as user `_apt`): TCP 80 and 443.
 - root: TCP 443 (git fetch in the bootstrap line, Ubuntu Pro and ESM).
 - With cloud-init installed: root to the provider's metadata service `169.254.169.254`, TCP 80.
-- Everything else is refused at once (reject, so programs fail fast instead of waiting) and
-  logged, at most 6 lines a minute: `journalctl -k -g hostctl-out-drop`.
+- Everything else is refused at once (reject, so programs fail fast instead of waiting), counted
+  (counter `out_dropped`, every packet), and logged with the sending user, at most 6 lines a
+  minute: `journalctl -k -g hostctl-out-drop`. The health check alerts on it (below).
 
 `check` stops when `_apt`, `systemd-resolve` or `systemd-network` is missing: nft refuses a rule
 set that names a missing user. The plan of a run that changes the firewall lists every outbound
@@ -270,11 +273,62 @@ alert is sent once. A failed send is logged and tried again at most every 5 minu
 
 The base role's conditions: disk (below 20 % or 5 GiB: warning; below 5 % or 1 GiB: critical),
 memory (below 25 % available: warning; below 10 %: critical), failed units, the firewall table
-not loaded, the clock not synchronized, a reboot pending past its window, a withheld reboot,
+not loaded, the drop sensor unable to read the journal or its counter (refused traffic itself has
+its own mail, see "Refused outbound traffic"), the clock not synchronized, a reboot pending past its window, a withheld reboot,
 **unattended security updates that have not run successfully for 3 days** (warning; the package
 lists not refreshed, or unattended-upgrade not finished, as apt's daily jobs record it in
 `/var/lib/apt/periodic/update-stamp` and `upgrade-stamp`; counted from the first run until the
 first success), and once a week (below) newer builds of held packages.
+
+## Refused outbound traffic
+
+On a healthy host nothing tries to reach anywhere the outbound rules do not allow, so the drop
+log stays empty. A program that suddenly does is the clearest cheap sign that someone is on the
+host, or that a unit of the image was missed. The health check reads the lines since its last
+run (by journal cursor; its first run reads back 7 days), groups them by user and destination
+(protocol, address, port), and mails:
+
+- a new user or a new destination **at once**;
+- the same user and destination again at most **once an hour**, with the count, first and last
+  time since the last alert;
+- one mail per run, at most 4 in a row, then one an hour, so that a scan of many destinations
+  does not use up the alert mailbox's daily limit; a new user always goes out, with everything
+  that waited. Nothing is dropped while it waits.
+
+The first such alert after a rule set was loaded says so: a unit of the image that the outbound
+rules do not allow (a daily or weekly timer) shows up there.
+
+**Known and harmless**: do not open the port. Add the line to the inventory:
+
+```yaml
+known_drops:
+  - user: root            # as the alert names it: a user name, or the uid
+    proto: udp            # tcp, udp, icmp, icmpv6
+    port: 443             # optional: any port
+    to: "192.0.2.0/24"    # optional: an address or network; any
+    hosts: [pack1.b3ap.com]   # optional: every host
+    why: what sends it and why it is harmless, in one sentence
+```
+
+The traffic stays refused; only its alert stops. `apply` writes the list to
+`/etc/hostctl/known-drops.json` as a step of its plan, which shows every entry in one line; the
+health check reads only that file, so a new commit alone changes nothing until a plan was
+confirmed. If the program is not needed, switch it off instead.
+
+**The log limit, and what it can hide.** The log keeps at most 6 lines a minute (burst 10), so
+a flood cannot fill the journal. Someone who knows that can first send 10 refused packets
+anywhere, then the one that matters: its line is not written. The noise itself still alerts, so
+the cover is not silent, but the destination behind it is not named. Therefore the rule set also
+counts every refused packet (`out_dropped`), and the health check compares that count with the
+lines it read: the difference is reported as "not in the log: N more refused packets", without
+user or destination (`nft list counter inet hostctl out_dropped`). A noisy known line is cover of
+the same kind; better switch its program off than mark it known.
+
+What the sensor does not see: traffic the rules allow (root to TCP 443, DNS to the public
+resolvers, time on UDP 123 for every user, `_apt` on TCP 80 and 443) is neither refused nor
+logged, and an intruder who is root can change the table or delete the journal. It catches a
+service account that is taken over, and a careless or automated intruder; against a careful one
+the logs have to leave the host.
 
 ## Reboots
 
@@ -301,6 +355,8 @@ failed lookup is tried again the next day.
 | `/etc/hostctl/` | the alert mailbox and its password, the boot firewall rule set (root, 0700/0600) |
 | `/var/lib/hostctl/state.json` | the host's name, the commit of the last run, reboot and weekly-check state; no secret |
 | `/var/lib/hostctl/alerts.json` | which alerts were sent when |
+| `/etc/hostctl/known-drops.json` | refused outbound traffic marked known (from the inventory, written by apply) |
+| `/var/lib/hostctl/drops.json` | the drop sensor: journal cursor, counter, destinations seen and when they were alerted |
 
 ## The relay role (not run yet)
 

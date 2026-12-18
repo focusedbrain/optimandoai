@@ -9,10 +9,11 @@ they differ; a second run on a set-up host plans nothing.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import posixpath
 
-from . import alerts, firewall, paths, ssh
+from . import alerts, drops, firewall, paths, ssh
 from .facts import Facts
 from .inventory import HostEntry, Inventory
 from .plan import Change
@@ -108,6 +109,18 @@ def switch_off_change(host: Host) -> Change | None:
                   "which the outbound rules do not allow them", do)
 
 
+def known_drops_changes(host: Host, inv: Inventory, me: HostEntry) -> list[Change]:
+    text = drops.known_text(inv, me)
+    what = "refused outbound traffic marked known and harmless (inventory known_drops): it stays refused, only its alert stops"
+    if text is None:
+        if not host.exists(drops.KNOWN_FILE):
+            return []
+        return [Change(f"remove {drops.KNOWN_FILE}: no refused outbound traffic is marked known any more; every "
+                       "line alerts again", lambda: host.remove_file(drops.KNOWN_FILE, "the known refused traffic"))]
+    return [dataclasses.replace(c, detail="\n".join(drops.known_lines(inv, me)))
+            for c in _file_change(host, drops.KNOWN_FILE, text, 0o600, what)]
+
+
 def _hosts_text(current: str, me: HostEntry) -> str:
     line = f"127.0.1.1\t{me.name} {me.short}"
     lines = [l for l in current.splitlines() if not l.startswith("127.0.1.1")]
@@ -191,6 +204,9 @@ def changes(host: Host, inv: Inventory, me: HostEntry, facts: Facts, tool_entry:
     if host.exists(firewall.RULES_FILE) and host.run(["systemctl", "is-enabled", "hostctl-firewall.service"]).out.strip() != "enabled":
         out.append(Change("load the firewall rule set at boot (hostctl-firewall.service)",
                           lambda: host.change(["systemctl", "enable", "hostctl-firewall.service"], "enable at boot")))
+
+    # refused outbound traffic known and harmless: read by the health check, so only through a plan
+    out += known_drops_changes(host, inv, me)
 
     # firewall last: everything it names exists by now
     out += firewall.changes(host, inv, me, "nftables" in facts.installed and host.which("nft") is not None, firewall_pending,

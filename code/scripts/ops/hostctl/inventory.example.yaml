@@ -29,3 +29,8 @@ relay:
   patroni: { rest_port: 8008 }
   replicas: []
   backup_repository: null        # none yet: check, apply and /health say so loudly
+
+# Optional: refused outbound traffic that is known and harmless. It stays refused; only its alert
+# stops. apply shows the list in its plan. See README "Refused outbound traffic".
+# known_drops:
+#   - { user: root, proto: udp, port: 443, why: "a check of the image that runs once a day and is not needed" }

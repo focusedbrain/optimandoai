@@ -1,15 +1,16 @@
 """`hostctl health`: every minute (hostctl-health.timer), on every host with the base role.
 
 It looks at the host's own state and hands the result to alerts.process(), which mails only on a
-change (and repeats every 6 hours, then one "recovered"). The roles add their own checks here when
-they are built.
+change (and repeats every 6 hours, then one "recovered"). Refused outbound traffic is read from the
+firewall's drop log and alerted by drops.check(), in its own mail. The roles add their own checks
+here when they are built.
 """
 
 from __future__ import annotations
 
 import time
 
-from . import alerts, base, firewall, held, reboot, state
+from . import alerts, base, drops, firewall, held, reboot, state
 from .facts import REBOOT_REQUIRED, meminfo
 from .inventory import HostEntry, Inventory
 from .system import Host
@@ -98,5 +99,12 @@ def run(host: Host, inv: Inventory, me: HostEntry) -> int:
     st = state.read(host)
     cur = conditions(host, inv, me, st)
     state.write(host, st)
+    # refused outbound traffic: its own mail, by user and destination (drops.py)
+    try:
+        sensor = drops.check(host, inv, me, host.now())
+    except Exception as e:  # noqa: BLE001 - the other conditions must still be sent
+        sensor = ("warning", f"the outbound drop sensor failed: {type(e).__name__}: {str(e)[:200]}")
+    if sensor:
+        cur["drop-sensor"] = sensor
     alerts.process(host, inv, me, cur, host.now())
     return 0

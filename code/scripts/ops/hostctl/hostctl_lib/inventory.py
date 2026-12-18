@@ -39,6 +39,34 @@ class HostEntry:
 
 
 @dataclass(frozen=True)
+class KnownDrop:
+    """Refused outbound traffic marked known and harmless: still refused, not alerted."""
+    user: str                      # a user name, or a uid as digits
+    proto: str                     # tcp | udp | icmp | icmpv6
+    why: str
+    port: int | None = None        # any port when None (never for icmp, icmpv6)
+    to: str | None = None          # an address or network; any when None
+    hosts: tuple = ()              # host names; every host when empty
+
+    def says(self) -> str:
+        where = f" to {self.to}" if self.to else " to any address"
+        port = f" port {self.port}" if self.port else ""
+        return f"user {self.user}, {self.proto.upper()}{port}{where}: {self.why}"
+
+    def matches(self, user: str, uid: str, proto: str, dst: str, port: int | None) -> bool:
+        if self.user not in (user, uid) or self.proto != proto.lower():
+            return False
+        if self.port is not None and self.port != port:
+            return False
+        if self.to is not None:
+            try:
+                return ipaddress.ip_address(dst) in ipaddress.ip_network(self.to, strict=False)
+            except ValueError:
+                return False
+        return True
+
+
+@dataclass(frozen=True)
 class Alerts:
     smtp_host: str
     smtp_port: int
@@ -90,9 +118,13 @@ class Inventory:
     tunnel: Tunnel | None = None
     key_release_port: int | None = None
     relay: Relay | None = None
+    known_drops: tuple = ()
 
     def host(self, name: str) -> HostEntry | None:
         return self.hosts.get(name.lower())
+
+    def known_drops_for(self, name: str) -> list[KnownDrop]:
+        return [k for k in self.known_drops if not k.hosts or name in k.hosts]
 
     def with_role(self, role: str) -> list[HostEntry]:
         return [h for h in self.hosts.values() if role in h.roles]
@@ -269,8 +301,50 @@ def _tunnel(d: object, server: str, client: str) -> Tunnel:
     return Tunnel(server=server, client=client, udp_port=_port(t["udp_port"], "tunnel.udp_port"), net=net)
 
 
+_USER = re.compile(r"^([a-z_][a-z0-9_-]*\$?|[0-9]+)$")
+
+
+def _known_drops(d: object, hosts: dict) -> tuple:
+    if d is None:
+        return ()
+    if not isinstance(d, list):
+        raise InventoryError("known_drops: must be a list (or left out)")
+    out = []
+    for n, e in enumerate(d, 1):
+        name = f"known_drops[{n}]"
+        k = _section(e, name, {"user", "proto", "port", "to", "hosts", "why"}, {"user", "proto", "why"})
+        user = str(k["user"]) if isinstance(k["user"], (str, int)) and not isinstance(k["user"], bool) else ""
+        if not _USER.match(user):
+            raise InventoryError(f"{name}.user: a user name or a uid, as the alert names it")
+        proto = k["proto"]
+        if proto not in ("tcp", "udp", "icmp", "icmpv6"):
+            raise InventoryError(f"{name}.proto: tcp, udp, icmp or icmpv6")
+        port = None
+        if "port" in k:
+            if proto.startswith("icmp"):
+                raise InventoryError(f"{name}.port: not for {proto}")
+            port = _port(k["port"], f"{name}.port")
+        to = None
+        if "to" in k:
+            try:
+                to = str(ipaddress.ip_network(k["to"], strict=False)) if isinstance(k["to"], str) else None
+            except ValueError:
+                to = None
+            if to is None:
+                raise InventoryError(f"{name}.to: an address or network, in quotes (for example \"192.0.2.10\")")
+        names = k.get("hosts", [])
+        if not isinstance(names, list) or not all(isinstance(h, str) and h.lower() in hosts for h in names):
+            raise InventoryError(f"{name}.hosts: a list of host names from hosts (or left out: every host)")
+        why = k["why"]
+        if not isinstance(why, str) or len(why.strip()) < 10 or "\n" in why.strip():
+            raise InventoryError(f"{name}.why: one plain sentence: what sends it and why it is harmless")
+        out.append(KnownDrop(user=user, proto=proto, why=why.strip().rstrip("."), port=port, to=to,
+                             hosts=tuple(h.lower() for h in names)))
+    return tuple(out)
+
+
 def validate(doc: object) -> Inventory:
-    top = _section(doc, "inventory", {"version", "hosts", "alerts", "tunnel", "key_release", "relay"},
+    top = _section(doc, "inventory", {"version", "hosts", "alerts", "tunnel", "key_release", "relay", "known_drops"},
                    {"version", "hosts", "alerts"})
     if top["version"] != 2:
         raise InventoryError("version: must be 2")
@@ -283,6 +357,7 @@ def validate(doc: object) -> Inventory:
             raise InventoryError(f"hosts: {e.name} is listed twice")
         hosts[e.name] = e
     alerts = _alerts(top["alerts"])
+    known = _known_drops(top.get("known_drops"), hosts)
 
     relays = [h for h in hosts.values() if "relay" in h.roles]
     links = [h for h in hosts.values() if "main-link" in h.roles]
@@ -298,7 +373,7 @@ def validate(doc: object) -> Inventory:
         if shared:
             raise InventoryError(f"{', '.join(sorted(shared))}: no host has the relay role; add the role or remove "
                                  "the section")
-        return Inventory(hosts=hosts, alerts=alerts)
+        return Inventory(hosts=hosts, alerts=alerts, known_drops=known)
     relay_host = relays[0]
     if not links:
         raise InventoryError("hosts: the relay role needs a main-link host (key release and tunnel)")
@@ -314,6 +389,7 @@ def validate(doc: object) -> Inventory:
         tunnel=_tunnel(top["tunnel"], relay_host.name, link.name),
         key_release_port=_port(kr["port"], "key_release.port"),
         relay=_relay(top["relay"], relay_host.name),
+        known_drops=known,
     )
 
 

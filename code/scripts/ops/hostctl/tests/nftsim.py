@@ -81,8 +81,12 @@ def _matches(tokens: list[str], p: dict) -> str | None:
             i = j
         elif t == "limit":          # limit rate N/unit [burst N packets]: a rate limit, matches here
             i += 6 if i + 3 < len(tokens) and tokens[i + 3] == "burst" else 3
-        elif t == "log":            # log prefix "..." level info: no verdict
-            i += 5
+        elif t == "log":            # log prefix "..." level info [flags skuid]: no verdict
+            i += 1
+            while i < len(tokens) and tokens[i] in ("prefix", "level", "flags"):
+                i += 2
+        elif t == "counter" and tokens[i + 1] == "name":    # a named counter: counts, no verdict
+            i += 3
         elif t == "comment":
             i += 2
         elif t in ("accept", "drop"):

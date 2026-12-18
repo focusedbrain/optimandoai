@@ -103,6 +103,10 @@ class BaseHost(FakeHost):
         self.dns_truncate_udp: set = set()
         self.dns_log: list = []
         self.dns_timeouts: list = []
+        # the kernel log (journalctl _TRANSPORT=kernel): (time, message); the drop counter of the rule set
+        self.journal: list = []
+        self.journal_log: list = []
+        self.drop_counter: int | None = 0
         self.answers.update({
             ("ip", "-o", "addr", "show"): Result(0, f"1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet {addr4}/22 scope global eth0\n"
                                                    "2: eth0    inet6 2a04:e8c0:18:83ce::1/64 scope global\n"),
@@ -133,10 +137,34 @@ class BaseHost(FakeHost):
     # --- answers that depend on state -----------------------------------------------------------
     def run(self, argv, env=None, timeout=120):
         key = tuple(argv)
+        if key[:1] == ("journalctl",) and "_TRANSPORT=kernel" in key:
+            return self._journal(key)
+        if key[:3] == ("nft", "list", "counter"):
+            self.log.append(list(argv))
+            if self.drop_counter is None:
+                return Result(1, "", "Error: No such file or directory")
+            return Result(0, f"table inet hostctl {{\n\tcounter out_dropped {{\n\t\tpackets {self.drop_counter} "
+                             f"bytes {self.drop_counter * 60}\n\t}}\n}}\n")
         if key[:4] == ("dpkg-query", "-W", "-f", "${Package}\t${Status}\n"):
             self.log.append(list(argv))
             return Result(0, "".join(f"{n}\tinstall ok installed\n" for n in key[4:] if n in self.installed))
         return super().run(argv, env, timeout)
+
+    def _journal(self, key: tuple):
+        self.journal_log.append(key)
+        start = 0
+        for a in key:
+            if a.startswith("--after-cursor="):
+                c = a.split("=", 1)[1]
+                if not c.startswith("c") or not c[1:].isdigit():
+                    return Result(1, "", "Failed to seek to cursor: Invalid argument")
+                start = int(c[1:]) + 1
+            elif a.startswith("--since=@"):
+                since = float(a.split("@", 1)[1])
+                start = next((i for i, (t, _) in enumerate(self.journal) if t >= since), len(self.journal))
+        return Result(0, "".join(json.dumps({"__CURSOR": f"c{i}", "__REALTIME_TIMESTAMP": str(int(t * 1e6)),
+                                              "MESSAGE": m}) + "\n"
+                                  for i, (t, m) in enumerate(self.journal) if i >= start))
 
     def change(self, argv, what, env=None, timeout=1800):
         if self.dry_run:

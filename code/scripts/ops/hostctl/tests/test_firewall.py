@@ -40,8 +40,11 @@ class RenderTest(unittest.TestCase):
         # outbound: drop unless listed, refused at once and logged at the end
         self.assertIn("type filter hook output priority filter; policy drop;", text)
         self.assertIn('meta skuid "hostctl-alert" tcp dport 465 accept', text)
-        self.assertTrue(text.endswith('\t\tlimit rate 6/minute burst 10 packets log prefix "hostctl-out-drop " level info\n'
-                                      '\t\treject with icmpx type admin-prohibited\n\t}\n}\n'))
+        self.assertTrue(text.endswith('\t\tlimit rate 6/minute burst 10 packets log prefix "hostctl-out-drop " level info '
+                                      'flags skuid\n'
+                                      '\t\tcounter name "out_dropped" reject with icmpx type admin-prohibited\n\t}\n}\n'))
+        # the counter every refused packet goes through, declared before the chains that name it
+        self.assertIn("table inet hostctl {\n\tcounter out_dropped {\n\t\tpackets 0 bytes 0\n\t}\n\tchain input {", text)
 
     def test_roles_add_no_rules_yet(self):
         inv = relay_inventory()
@@ -143,7 +146,7 @@ class ProviderTest(unittest.TestCase):
         for port, tls, closed in ((587, "starttls", "TCP 25, 465 and 2525, and 587"), (465, "implicit", "TCP 25, 587 and 2525, and 465")):
             inv = inventory(alerts={"smtp_host": "smtp.mailbox.example", "smtp_port": port, "tls": tls})
             last = firewall.output_rules(inv, inv.host("pack1.b3ap.com"), cloud_init=False)[-1].says
-            self.assertIn(f"in particular {closed} for every user except hostctl-alert.", last)
+            self.assertIn(f"In particular {closed} for every user except hostctl-alert.", last)
 
 
 class ConfirmSshTest(unittest.TestCase):

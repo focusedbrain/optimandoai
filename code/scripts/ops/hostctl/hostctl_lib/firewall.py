@@ -24,6 +24,7 @@ from __future__ import annotations
 import difflib
 import ipaddress
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -51,6 +52,8 @@ MAIL_PORTS = (25, 465, 587, 2525)
 SERVICE_USERS = ("_apt", "systemd-resolve", "systemd-network")
 METADATA_V4 = "169.254.169.254"   # the provider's metadata service, asked by cloud-init at boot
 DROP_LOG = "hostctl-out-drop "
+DROP_COUNTER = "out_dropped"       # every refused outbound packet, logged or not (the log is limited)
+DROP_LOG_RATE = 6                  # log lines a minute; the counter counts the rest
 
 
 @dataclass(frozen=True)
@@ -132,10 +135,12 @@ def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRul
                              f"cloud-init (root) may ask the provider's metadata service at {METADATA_V4} on TCP 80 "
                              "when it starts at boot."))
     rules += role_rules(inv, me)[1]
-    rules.append(OutRule((f'limit rate 6/minute burst 10 packets log prefix "{DROP_LOG}" level info',
-                          "reject with icmpx type admin-prohibited"),
-                         "Everything else is refused at once and logged, at most 6 lines a minute (journalctl -k "
-                         f"-g {DROP_LOG.strip()}); in particular TCP {_and([p for p in MAIL_PORTS if p != port])}, "
+    rules.append(OutRule((f'limit rate {DROP_LOG_RATE}/minute burst 10 packets log prefix "{DROP_LOG}" level info '
+                          "flags skuid",
+                          f'counter name "{DROP_COUNTER}" reject with icmpx type admin-prohibited'),
+                         f"Everything else is refused at once, counted, and logged with the sending user, at most "
+                         f"{DROP_LOG_RATE} lines a minute (journalctl -k -g {DROP_LOG.strip()}); the health check alerts "
+                         f"on it. In particular TCP {_and([p for p in MAIL_PORTS if p != port])}, "
                          f"and {port} for every user except {ALERT_USER}."))
     return rules
 
@@ -183,6 +188,9 @@ def render(inv: Inventory, me: HostEntry, cloud_init: bool = False) -> str:
         f"table {TABLE}",
         f"delete table {TABLE}",
         f"table {TABLE} {{",
+        f"\tcounter {DROP_COUNTER} {{",
+        "\t\tpackets 0 bytes 0",
+        "\t}",
         "\tchain input {",
         "\t\ttype filter hook input priority filter; policy drop;",
         '\t\tiif "lo" accept',
@@ -215,6 +223,14 @@ def _read(host: Host, path: str) -> str | None:
 
 def table_loaded(host: Host) -> bool:
     return host.run(["nft", "list", "table", *TABLE.split()]).ok
+
+
+def dropped_count(host: Host) -> int | None:
+    """Refused outbound packets since the rule set was loaded (it starts at 0 on every load and
+    boot), or None when it cannot be read (no table, or a rule set from before the counter)."""
+    r = host.run(["nft", "list", "counter", *TABLE.split(), DROP_COUNTER])
+    m = re.search(r"\bpackets (\d+)", r.out) if r.ok else None
+    return int(m.group(1)) if m else None
 
 
 def changes(host: Host, inv: Inventory, me: HostEntry, nft_installed: bool, pending: list,
