@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 
+import dnsfake
 from fakes import FakeHost
 from hostctl_lib import firewall, paths
 from hostctl_lib.inventory import validate
@@ -90,10 +91,16 @@ class BaseHost(FakeHost):
             f"{TOOL}/inventory.yaml": json.dumps(inv_doc or doc()).encode()  # YAML reads JSON,
         })
         self.dirs |= {paths.CHECKOUT, TOOL}
+        # public DNS: (name, "A"|"AAAA") -> records, or "NXDOMAIN"; a resolver in dns_down raises
+        # its exception, one in dns_rcode answers that code. Default: an A record, no AAAA record.
+        self.dns_records: dict = {(name, "A"): [(name, "A", addr4)]}
+        self.dns_down: dict = {}
+        self.dns_rcode: dict = {}
+        self.dns_truncate_udp: set = set()
+        self.dns_log: list = []
         self.answers.update({
             ("ip", "-o", "addr", "show"): Result(0, f"1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet {addr4}/22 scope global eth0\n"
                                                    "2: eth0    inet6 2a04:e8c0:18:83ce::1/64 scope global\n"),
-            ("getent", "ahosts", name): Result(0, f"{addr4}  STREAM {name}\n"),
             ("getent", "passwd", "hostctl-alert"): Result(2),
             ("ss", "-Hltnp"): Result(0, 'LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
                                         'LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=2,fd=14))\n'),
@@ -205,6 +212,21 @@ class BaseHost(FakeHost):
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def dns_exchange(self, server, query, tcp, timeout):
+        _, name, qtype = dnsfake.read_query(query)
+        kind = {1: "A", 28: "AAAA"}[qtype]
+        self.dns_log.append((server, name, kind, "tcp" if tcp else "udp"))
+        if server in self.dns_down:
+            raise self.dns_down[server]
+        if server in self.dns_rcode:
+            return dnsfake.reply(query, rcode=self.dns_rcode[server])
+        if not tcp and server in self.dns_truncate_udp:
+            return dnsfake.reply(query, truncated=True)
+        records = self.dns_records.get((name, kind), [])
+        if records == "NXDOMAIN":
+            return dnsfake.reply(query, rcode=3)
+        return dnsfake.reply(query, records)
 
     def disk_usage(self, path):
         return self.disk_total, self.free

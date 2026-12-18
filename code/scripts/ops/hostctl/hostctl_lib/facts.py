@@ -71,18 +71,6 @@ def local_addresses(host: Host) -> set[str]:
     return out
 
 
-def resolve(host: Host, name: str) -> set[str]:
-    out = set()
-    for line in host.run(["getent", "ahosts", name]).out.splitlines():
-        cols = line.split()
-        if cols:
-            try:
-                out.add(str(ipaddress.ip_address(cols[0])))
-            except ValueError:
-                pass
-    return out
-
-
 def meminfo(host: Host) -> dict[str, int]:
     out = {}
     try:

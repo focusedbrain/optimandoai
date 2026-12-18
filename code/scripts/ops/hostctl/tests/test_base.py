@@ -49,11 +49,91 @@ class CheckTest(unittest.TestCase):
         h.lines.clear()
         self.assertEqual(run(h, "check", "--host", "pack1.b3ap.com"), 0, text(h))
 
-    def test_a_name_that_points_elsewhere_stops(self):
-        h = fresh()
-        h.answers[("getent", "ahosts", "out1.b3ap.com")] = Result(0, "85.215.199.236 STREAM out1.b3ap.com\n")
+    PACK1_ADDR = ("1: lo    inet 127.0.0.1/8 scope host lo\n1: lo    inet6 ::1/128 scope host\n"
+                  "2: eth0    inet 37.114.32.74/24 scope global eth0\n"
+                  "2: eth0    inet6 2a04:e8c0:18:83e6::1/64 scope global\n"
+                  "2: eth0    inet6 fe80::50:24ff:fe00:3e7/64 scope link\n")
+    PACK1_HOSTS = (b"127.0.0.1 localhost\n127.0.1.1 pack1.b3ap.com pack1\n"
+                   b"::1 localhost ip6-localhost ip6-loopback\n")
+
+    def pack1(self):
+        """pack1 as the provider image hands it over: its name is 127.0.1.1 in /etc/hosts."""
+        h = fresh("pack1.b3ap.com")
+        h.answers[("ip", "-o", "addr", "show")] = Result(0, self.PACK1_ADDR)
+        h.answers[("getent", "ahosts", "pack1.b3ap.com")] = Result(0, "127.0.1.1 STREAM pack1.b3ap.com\n")
+        h.files["/etc/hosts"] = self.PACK1_HOSTS
+        h.dns_records = {("pack1.b3ap.com", "A"): [("pack1.b3ap.com", "A", "37.114.32.74")]}
+        return h
+
+    def test_name_is_127_0_1_1_in_etc_hosts_and_public_a_record_is_this_host_passes(self):
+        h = self.pack1()
+        self.assertEqual(run(h, "check"), 0, text(h))
+        out = text(h)
+        self.assertIn("this host is pack1.b3ap.com (roles: base); public DNS (9.9.9.9): A 37.114.32.74, "
+                      "no AAAA record: this host", out)
+        self.assertIn("[info]     /etc/hosts: '127.0.1.1 pack1.b3ap.com pack1' (loopback, local only", out)
+        self.assertNotIn("127.0.1.1, none", out)
+        self.assertFalse([c for c in h.log if c[:1] == ["getent"] and "ahosts" in c], "the system resolver was asked")
+        self.assertEqual({(n, k) for _, n, k, _ in h.dns_log}, {("pack1.b3ap.com", "A"), ("pack1.b3ap.com", "AAAA")})
+
+    def test_public_a_record_is_another_address_stops(self):
+        h = self.pack1()
+        h.dns_records[("pack1.b3ap.com", "A")] = [("pack1.b3ap.com", "A", "37.114.32.25")]
         self.assertEqual(run(h, "check"), 1)
-        self.assertIn("resolves to 85.215.199.236, none of which is an address of this host", text(h))
+        self.assertIn("pack1.b3ap.com: the A record in public DNS (9.9.9.9) is 37.114.32.25, not this host's address "
+                      "(global addresses here: 2a04:e8c0:18:83e6::1, 37.114.32.74)", text(h))
+
+    def test_a_loopback_or_private_a_record_is_not_this_host(self):
+        for addr in ("127.0.1.1", "10.0.0.5"):
+            h = self.pack1()
+            h.answers[("ip", "-o", "addr", "show")] = Result(0, self.PACK1_ADDR + "3: eth1    inet 10.0.0.5/24 scope global\n")
+            h.dns_records[("pack1.b3ap.com", "A")] = [("pack1.b3ap.com", "A", addr)]
+            self.assertEqual(run(h, "check"), 1, addr)
+            self.assertIn(f"the A record in public DNS (9.9.9.9) is {addr}, not this host's address", text(h))
+
+    def test_aaaa_record_of_this_host_passes_and_elsewhere_stops(self):
+        h = self.pack1()
+        h.dns_records[("pack1.b3ap.com", "AAAA")] = [("pack1.b3ap.com", "AAAA", "2a04:e8c0:18:83e6::1")]
+        self.assertEqual(run(h, "check"), 0, text(h))
+        self.assertIn("A 37.114.32.74, AAAA 2a04:e8c0:18:83e6::1: this host", text(h))
+        h = self.pack1()
+        h.dns_records[("pack1.b3ap.com", "AAAA")] = [("pack1.b3ap.com", "AAAA", "2a04:e8c0:18:83ce::1")]
+        self.assertEqual(run(h, "check"), 1)
+        self.assertIn("the AAAA record in public DNS (9.9.9.9) is 2a04:e8c0:18:83ce::1, not this host's address", text(h))
+
+    def test_no_a_record_or_no_such_name_stops(self):
+        h = self.pack1()
+        h.dns_records = {}
+        self.assertEqual(run(h, "check"), 1)
+        self.assertIn("pack1.b3ap.com has no A record in public DNS (9.9.9.9): is its DNS record in place?", text(h))
+        h = self.pack1()
+        h.dns_records = {("pack1.b3ap.com", "A"): "NXDOMAIN"}
+        self.assertEqual(run(h, "check"), 1)
+        self.assertIn("has no A record in public DNS (9.9.9.9) (the name does not exist)", text(h))
+
+    def test_no_public_resolver_answering_stops_with_each_reason(self):
+        h = self.pack1()
+        h.dns_down = {"9.9.9.9": TimeoutError(), "1.1.1.1": OSError(101, "Network is unreachable"),
+                      "2620:fe::fe": OSError(101, "Network is unreachable")}
+        h.dns_rcode = {"2606:4700:4700::1111": 5}
+        self.assertEqual(run(h, "check"), 1)
+        self.assertIn("pack1.b3ap.com: no public resolver answered (9.9.9.9: timed out; 1.1.1.1: Network is unreachable; "
+                      "2620:fe::fe: Network is unreachable; 2606:4700:4700::1111: REFUSED). hostctl asks public DNS "
+                      "directly over port 53, never /etc/hosts or the local resolver", text(h))
+        self.assertNotIn("[ok]       this host is", text(h))
+
+    def test_a_resolver_that_fails_is_skipped(self):
+        h = self.pack1()
+        h.dns_down = {"9.9.9.9": TimeoutError()}
+        h.dns_rcode = {"1.1.1.1": 2}
+        self.assertEqual(run(h, "check"), 0, text(h))
+        self.assertIn("public DNS (2620:fe::fe): A 37.114.32.74", text(h))
+
+    def test_an_etc_hosts_line_to_another_address_is_a_warning(self):
+        h = self.pack1()
+        h.files["/etc/hosts"] = self.PACK1_HOSTS + b"192.0.2.9 pack1.b3ap.com\n"
+        self.assertEqual(run(h, "check"), 0, text(h))
+        self.assertIn("[WARN]     /etc/hosts: '192.0.2.9 pack1.b3ap.com' sends the name to 192.0.2.9, which is not on this host", text(h))
 
     def test_an_inventory_address_not_on_this_host_stops(self):
         h = fresh()

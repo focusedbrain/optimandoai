@@ -125,6 +125,9 @@ class FakeHost(Host):
     def hostnames(self):
         return set(self.names)
 
+    def dns_exchange(self, server, query, tcp, timeout):
+        raise OSError("no network in the tests")
+
     # changes
     def change(self, argv, what, env=None, timeout=1800):
         if self.dry_run:

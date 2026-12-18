@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -218,6 +219,25 @@ class Host:
         except subprocess.TimeoutExpired:
             return Result(124, "", f"{argv[0]}: timed out after {timeout} s")
         return Result(p.returncode, p.stdout, p.stderr)
+
+    def dns_exchange(self, server: str, query: bytes, tcp: bool, timeout: float) -> bytes:
+        """One DNS query to one resolver, port 53, without the system resolver. Raises OSError."""
+        family = socket.AF_INET6 if ":" in server else socket.AF_INET
+        if not tcp:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.settimeout(timeout)
+                s.connect((server, 53))      # replies from any other address are not delivered
+                s.send(query)
+                return s.recv(4096)
+        with socket.create_connection((server, 53), timeout=timeout) as s:
+            s.sendall(struct.pack("!H", len(query)) + query)
+            buf = b""
+            while len(buf) < 2 or len(buf) < 2 + struct.unpack("!H", buf[:2])[0]:
+                chunk = s.recv(65537)
+                if not chunk:
+                    raise OSError("connection closed")
+                buf += chunk
+            return buf[2:2 + struct.unpack("!H", buf[:2])[0]]
 
     def http_get_json(self, url: str, timeout: int = 10) -> tuple[int, object]:
         """GET without any proxy. Raises OSError or ValueError on failure."""

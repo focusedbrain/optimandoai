@@ -40,8 +40,9 @@ done by hand on the host.
 | `hostctl reboot-gate` | Exit 0 when this host may reboot now, else 1 with the reason. mail-edge's health check asks it. |
 
 `check` stops (`[FAIL]`) on: not root; not running from `/opt/hostctl/checkout`; a checkout not
-owned by root, writable by others, or with local changes; a host name that resolves to an
-address that is not this host's (the wrong server, or its DNS record not corrected yet); an
+owned by root, writable by others, or with local changes; a host name whose public A record is
+missing or not one of this host's global addresses, or whose AAAA record (none is fine) is not
+(the wrong server, or its DNS record not corrected yet); no public resolver answering; an
 inventory address that is not on this host; an operating system other than Ubuntu 26.04 for the
 base role; not amd64; a container or virtualization other than KVM; root without any
 authorized key.
@@ -49,10 +50,19 @@ authorized key.
 What it cannot decide is a `[QUESTION]`, printed last: which inventory host this is (when the
 host does not call itself by an inventory name: run again with `--host`); an nftables table that
 is neither hostctl's nor fail2ban's; ufw active; `nftables.service` enabled (its config starts
-with `flush ruleset`); sshd not on port 22; a name that does not resolve; an inventory setting
-only the author knows (`alerts.smtp_host`).
+with `flush ruleset`); sshd not on port 22; an inventory setting only the author knows
+(`alerts.smtp_host`).
 
-It warns when less than 25 % of memory is available, or less than 20 % or 5 GiB of disk is free.
+It warns when less than 25 % of memory is available, or less than 20 % or 5 GiB of disk is free,
+and when `/etc/hosts` sends the host's name to an address that is not on this host.
+
+**The name check asks public DNS, never `/etc/hosts`.** The system resolver (`getent`, and the
+local stub systemd-resolved) answers the host's own name from `/etc/hosts`, where Ubuntu and the
+provider image map it to `127.0.1.1`. hostctl asks, directly over UDP port 53 (TCP for a truncated
+answer), Quad9 `9.9.9.9`, Cloudflare `1.1.1.1`, then `2620:fe::fe` and `2606:4700:4700::1111`
+(`hostctl_lib/dns.py`), and uses the first that answers both A and AAAA (NOERROR or NXDOMAIN);
+a timeout, REFUSED or SERVFAIL moves to the next. When none answers, check stops and lists what
+each one said. A loopback line for the name in `/etc/hosts` is reported as `[info]`.
 
 ## Inventory (version 2)
 
@@ -71,8 +81,11 @@ address belongs in it. The whole format, with the relay sections, is in
 
 In this order, each item only where the host differs from it (a second run plans nothing):
 
-1. Host name and `/etc/hosts` (`127.0.1.1 NAME SHORT`); cloud-init keeps them
-   (`/etc/cloud/cloud.cfg.d/99-hostctl.cfg`).
+1. Host name and `/etc/hosts` (`127.0.1.1 NAME SHORT`, replacing any other `127.0.1.1` line;
+   other lines are left as they are); cloud-init keeps them
+   (`/etc/cloud/cloud.cfg.d/99-hostctl.cfg`). On the host itself the name stays loopback: no
+   role may rely on its own name resolving to its public address there (listen and advertise
+   addresses are given as addresses).
 2. Time sync on.
 3. Packages: `nftables`, `unattended-upgrades`, `git`, `python3-yaml` where missing, nothing
    removed. On the first run, the pending security updates.

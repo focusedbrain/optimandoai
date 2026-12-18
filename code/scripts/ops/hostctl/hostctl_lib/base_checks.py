@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
+import ipaddress
 import posixpath
 
-from . import paths, ssh
-from .facts import Facts, resolve
+from . import dns, paths, ssh
+from .facts import Facts
 from .inventory import HostEntry, Inventory
 from .report import Report
 from .system import Host
@@ -36,19 +36,81 @@ def identify(host: Host, inv: Inventory, facts: Facts, requested: str | None) ->
                          f"--host NAME, NAME one of: {', '.join(sorted(inv.hosts))}.")
             return None, rep
         entry = inv.host(matches.pop())
-    resolved = resolve(host, entry.name)
-    if not resolved:
-        rep.question(f"{entry.name} does not resolve. Is its DNS record in place? hostctl checks that the name "
-                     "points to this host before it changes anything.")
-    elif not resolved & facts.addresses:
-        rep.fail(f"{entry.name} resolves to {', '.join(sorted(resolved))}, none of which is an address of this host "
-                 f"({', '.join(sorted(facts.addresses))}): the wrong host, or its DNS record is not corrected yet")
-    else:
-        rep.ok(f"this host is {entry.name} (roles: {', '.join(entry.roles)}); the name resolves to this host")
+    _check_public_name(rep, host, entry, facts)
     for label, addr in (("ipv4", entry.ipv4), ("ipv6", entry.ipv6)):
         if addr and addr not in facts.addresses:
             rep.fail(f"the inventory gives {entry.name} the {label} address {addr}, which is not on this host")
     return entry, rep
+
+
+def global_addresses(addresses) -> set[str]:
+    """The host's own addresses that the internet can reach: no loopback, link-local or private."""
+    return {a for a in addresses if ipaddress.ip_address(a).is_global}
+
+
+def _check_public_name(rep: Report, host: Host, entry: HostEntry, facts: Facts) -> None:
+    """The name must point to this host in public DNS: every A record (at least one) and every
+    AAAA record (none is fine) is one of this host's global addresses. /etc/hosts and the local
+    resolver are not asked (dns.py says which resolvers are)."""
+    look = dns.public_lookup(host, entry.name)
+    own = global_addresses(facts.addresses)
+    own_text = ", ".join(sorted(own)) or "none"
+    if look.answer is None:
+        rep.fail(f"{entry.name}: no public resolver answered ({'; '.join(look.tried)}). hostctl asks public DNS "
+                 "directly over port 53, never /etc/hosts or the local resolver; it does not go on without an "
+                 "answer. Check that this host reaches the internet, then run again")
+        return
+    ans = look.answer
+    where = f"public DNS ({ans.server})"
+    if ans.nxdomain or not ans.a:
+        rep.fail(f"{entry.name} has no A record in {where}" + (" (the name does not exist)" if ans.nxdomain else "")
+                 + ": is its DNS record in place? hostctl checks that the name points to this host before it "
+                 "changes anything")
+        return
+    bad = False
+    if ans.a - own:
+        rep.fail(f"{entry.name}: the A record in {where} is {', '.join(sorted(ans.a))}, not this host's address "
+                 f"(global addresses here: {own_text}): the wrong host, or its DNS record is not corrected yet")
+        bad = True
+    if ans.aaaa - own:
+        rep.fail(f"{entry.name}: the AAAA record in {where} is {', '.join(sorted(ans.aaaa))}, not this host's "
+                 f"address (global addresses here: {own_text}): correct or remove the AAAA record")
+        bad = True
+    if not bad:
+        v6 = f"AAAA {', '.join(sorted(ans.aaaa))}" if ans.aaaa else "no AAAA record"
+        rep.ok(f"this host is {entry.name} (roles: {', '.join(entry.roles)}); {where}: "
+               f"A {', '.join(sorted(ans.a))}, {v6}: this host")
+
+
+def hosts_file_lines(text: str, me: HostEntry) -> list[tuple[str, str]]:
+    """(address, line) of every /etc/hosts line that names this host (full or short name)."""
+    out = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].split()
+        if len(line) >= 2 and {n.lower() for n in line[1:]} & {me.name, me.short}:
+            out.append((line[0], " ".join(line)))
+    return out
+
+
+def check_hosts_file(rep: Report, host: Host, me: HostEntry, facts: Facts) -> None:
+    """/etc/hosts is local only and is not the name check. A loopback line for the host's name is
+    the Ubuntu convention (apply writes 127.0.1.1 NAME SHORT); a line that sends the name to an
+    address that is not this host's misleads local programs."""
+    try:
+        text = host.read_text("/etc/hosts")
+    except OSError:
+        return
+    for addr, line in hosts_file_lines(text, me):
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if ip.is_loopback:
+            rep.info(f"/etc/hosts: '{line}' (loopback, local only; the name check asks public DNS); "
+                     f"apply keeps one such line: 127.0.1.1 {me.name} {me.short}")
+        elif str(ip) not in facts.addresses:
+            rep.warn(f"/etc/hosts: '{line}' sends the name to {ip}, which is not on this host; local programs "
+                     "reach that address for it. apply leaves this line as it is")
 
 
 def check_core(host: Host, facts: Facts, tool_dir: str) -> Report:
@@ -131,6 +193,7 @@ def check_base(host: Host, inv: Inventory, me: HostEntry, facts: Facts) -> Repor
     # --- the rest ----------------------------------------------------------------------------------
     if facts.static_hostname != me.name:
         rep.info(f"host name is {facts.static_hostname or '(none)'}; apply sets it to {me.name}")
+    check_hosts_file(rep, host, me, facts)
     if facts.ntp != "yes":
         rep.info("time sync is off; apply turns it on")
     elif facts.ntp_synchronized != "yes":
