@@ -25,11 +25,14 @@ first as well. To run it on a fresh host before anything else, use the bootstrap
    Many providers block the mail ports 25, 465, 587 and 2525 for new servers until you ask them
    to unlock them. Every host needs outbound 587 (or 465) for its own alerts; the outgoing mail
    host also needs outbound 25, the incoming mail host inbound 25. One request usually covers
-   all servers of your account. Ask in the same request about reverse DNS if setting it in their
-   panel does not work: when the provider's reverse zone does not answer at all, only their
-   support can fix it.
-2. **Reverse DNS**, in the server provider's panel: every public address of a host points to the
-   host's full name (for example `37.114.32.42` → `out1.b3ap.com`).
+   all servers of your account. For mail hosts, ask in the same request about reverse DNS if
+   setting it in their panel does not work: when the provider's reverse zone does not answer at
+   all, only their support can fix it (`preflight` names the zone to give them).
+2. **Reverse DNS, for mail hosts**, in the server provider's panel: every public address of the
+   host points to the host's full name (for example `37.114.32.42` → `out1.b3ap.com`). Mail
+   servers distrust mail from an address without it. A host without a mail role does not need it:
+   SSH, updates, time and its own alerts (sent with a login to the alert mailbox provider) work
+   without it. An entry for an IPv6 address whose name has no AAAA record is fine.
 3. **DNS records**, at your DNS provider: the host's name points to its public address (an A
    record, and an AAAA record only if it is the host's IPv6 address). For mail hosts also: SPF of
    the domain lists the outgoing mail host's addresses (`ip4:`, `ip6:`), a DMARC record
@@ -39,8 +42,9 @@ first as well. To run it on a fresh host before anything else, use the bootstrap
    password, and the address where you read mail every day.
 
 `preflight` prints one line per item, `[ok]`, `[missing]`, `[cannot check]` (it cannot be
-checked from the host, for example inbound port 25 or the alert mailbox) or `[later]` (needed
-only when a role that is not built yet goes live, such as the MX record), and under every item
+checked from the host, for example inbound port 25 or the alert mailbox), `[later]` (needed
+only when a role that is not built yet goes live, such as the MX record) or `[info]` (not needed
+by the host's roles, such as reverse DNS on a host without a mail role), and under every item
 that is not ok what it means, who fixes it and what to enter. Its summary says "ready to run
 apply", or lists what to do first, longest first. Missing items do not stop `apply`; `check`
 still stops where the host itself cannot be set up (for example a name that does not point to
@@ -63,7 +67,7 @@ done by hand on the host.
 
 | Command | What it does |
 |---|---|
-| `hostctl preflight [--host NAME]` | Read-only, root. What has to be in place outside the host (see "Before you start"): its name and reverse DNS in public DNS, outbound to the alert port, the package mirrors, time and the public resolvers, what to have ready for the alert mailbox, and for mail hosts port 25, SPF, DMARC, DKIM and MX. Reachability is tested as the user the firewall lets through (`hostctl-alert`, `_apt`, root). Exit 0 when nothing is missing. |
+| `hostctl preflight [--host NAME]` | Read-only, root. What has to be in place outside the host (see "Before you start"): its name and reverse DNS in public DNS (reverse DNS is needed only with a mail role; a reverse zone that keeps the resolvers waiting, up to 8 s per lookup, or answers SERVFAIL, is reported as the provider's to repair), outbound to the alert port, the package mirrors, time and the public resolvers, what to have ready for the alert mailbox, and for mail hosts port 25, SPF, DMARC, DKIM and MX. Reachability is tested as the user the firewall lets through (`hostctl-alert`, `_apt`, root). Exit 0 when nothing is missing. |
 | `hostctl check [--host NAME]` | Read-only. One line per finding (`[ok]`, `[info]`, `[WARN]`, `[FAIL]`, `[QUESTION]`); questions come last; then what to allow in the provider's firewall (see "Firewall"). Exit 0 or 1. |
 | `hostctl apply [--host NAME]` | `preflight` (shown, does not stop), `check`; then the alert mailbox explanation and questions (first run, see "The alert mailbox"); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, the outside check of port 22, the test alert (first run), and what to allow in the provider's firewall. |
 | `hostctl apply --dry-run` | `check` and the plan; changes nothing. |

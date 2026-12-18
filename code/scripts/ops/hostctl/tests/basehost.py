@@ -102,6 +102,7 @@ class BaseHost(FakeHost):
         self.dns_rcode: dict = {}
         self.dns_truncate_udp: set = set()
         self.dns_log: list = []
+        self.dns_timeouts: list = []
         self.answers.update({
             ("ip", "-o", "addr", "show"): Result(0, f"1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet {addr4}/22 scope global eth0\n"
                                                    "2: eth0    inet6 2a04:e8c0:18:83ce::1/64 scope global\n"),
@@ -266,6 +267,9 @@ class BaseHost(FakeHost):
             return dnsfake.reply(query, rcode=3)
         if records == "SERVFAIL":            # the zone's own servers do not answer
             return dnsfake.reply(query, rcode=2)
+        if records == "TIMEOUT":             # ... and the resolver is still waiting for them
+            self.dns_timeouts.append(timeout)
+            raise TimeoutError()
         return dnsfake.reply(query, records)
 
     def disk_usage(self, path):

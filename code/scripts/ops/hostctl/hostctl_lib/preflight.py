@@ -1,9 +1,16 @@
 """`hostctl preflight --host NAME`: what has to be in place outside this host before apply.
 
 Read-only; it changes nothing on the host. It runs on a bare host right after the bootstrap line,
-and apply runs it first. One line per item, [ok], [missing], [cannot check] or [later] (needed
-only once a role that is not built yet goes live); under every item that is not ok one or two
-plain sentences: what it means, who fixes it, and what exactly to enter. At the end one summary:
+and apply runs it first. One line per item, [ok], [missing], [cannot check], [later] (needed
+only once a role that is not built yet goes live) or [info] (not needed by this host's roles);
+under every item that is not ok one or two plain sentences: what it means, who fixes it, and
+what exactly to enter.
+
+Reverse DNS matters only to hosts that send or receive mail (a mail role): elsewhere what it finds
+is [info]. Only the PTR record is compared with the host name; whether the name has an AAAA record
+for that address is not asked. A reverse zone whose own servers do not answer keeps the resolvers
+waiting: reverse lookups wait REVERSE_TIMEOUT_S, and a timeout from resolvers that answered other
+lookups in the same run counts as that, with the zone to give to the provider's support. At the end one summary:
 "ready to run apply", or what to do first, longest first, because the server provider's answer
 is usually the slowest part.
 
@@ -29,20 +36,23 @@ from types import SimpleNamespace
 
 from . import alerts, base_checks, dns, firewall
 from .facts import local_addresses
-from .inventory import HostEntry, Inventory
+from .inventory import MAIL_ROLES, HostEntry, Inventory
 from .report import Report
 from .system import Host
 
-TAGS = {"ok": "[ok]", "missing": "[missing]", "cannot check": "[cannot check]", "later": "[later]"}
+TAGS = {"ok": "[ok]", "missing": "[missing]", "cannot check": "[cannot check]", "later": "[later]", "info": "[info]"}
 WIDTH = 15
 # how long a fix usually takes, and who does it; the summary orders by the first value
 LEAD = {
+    "zone": (4, "days: the server provider's support"),          # a broken reverse zone: always first
     "support": (3, "days: the server provider's support"),
     "panel": (2, "up to hours: you, in the server provider's panel"),
     "dns": (2, "up to hours: you, at your DNS provider"),
     "you": (1, "minutes: you"),
 }
 NTP_SERVER = "ntp.ubuntu.com"
+REVERSE_TIMEOUT_S = 8.0       # resolvers give up on a dead zone after a few seconds and answer SERVFAIL
+REVERSE_STOP_AFTER = 2        # two resolvers that time out on it are enough to tell
 PORT25_TARGET = "gmail-smtp-in.l.google.com"   # a mail server that always listens on 25; connect only
 DEFAULT_MIRRORS = (("archive.ubuntu.com", 80), ("security.ubuntu.com", 80))
 BLOCK_SENTENCE = ("Server providers often block mail ports (25, 465, 587, 2525) for new servers until a request "
@@ -51,7 +61,7 @@ BLOCK_SENTENCE = ("Server providers often block mail ports (25, 465, 587, 2525) 
 
 @dataclass
 class Item:
-    status: str                 # ok | missing | cannot check | later
+    status: str                 # ok | missing | cannot check | later | info
     text: str
     help: tuple = ()            # under an item that is not ok: what it means, who fixes it, what to enter
     lead: str = ""              # LEAD key
@@ -117,32 +127,65 @@ def name_item(host: Host, me: HostEntry, addresses: set[str]) -> Item:
                 f"DNS record of {me.name}" + (f" (A {', '.join(v4)})" if v4 else ""))
 
 
-def reverse_items(host: Host, me: HostEntry, addresses: set[str]) -> list[Item]:
+def resolvers_answering(host: Host, me: HostEntry) -> tuple[list[str], list[str]]:
+    """(the public resolvers that answer this host, "server: why" of those that do not)."""
+    answered, failed = [], []
+    for server in dns.PUBLIC_RESOLVERS:
+        try:
+            dns.exchange(host, server, me.name, dns.A)
+            answered.append(server)
+        except dns.NoAnswer as e:
+            failed.append(f"{server}: {e}")
+    return answered, failed
+
+
+def reverse_zone(addr: str) -> str:
+    """The reverse zone to name to the provider, with its network: the /24 of an IPv4 address, the
+    /64 of an IPv6 one (the provider's delegation may be larger; the network tells them which)."""
+    ptr = ipaddress.ip_address(addr).reverse_pointer
+    if ":" not in addr:
+        return f"{ptr.split('.', 1)[1]} ({ipaddress.ip_network(addr + '/24', strict=False)})"
+    return f"{ptr.split('.', 16)[16]} ({ipaddress.ip_network(addr + '/64', strict=False)})"
+
+
+def reverse_items(host: Host, me: HostEntry, addresses: set[str], answering: list[str]) -> list[Item]:
+    mail = any(r in me.roles for r in MAIL_ROLES)
     out = []
     for addr in sorted(base_checks.global_addresses(addresses), key=lambda a: (":" in a, a)):
         ptr = ipaddress.ip_address(addr).reverse_pointer
-        r = dns.lookup(host, ptr, dns.PTR)
+        r = dns.lookup(host, ptr, dns.PTR, timeout=REVERSE_TIMEOUT_S, stop_after_timeouts=REVERSE_STOP_AFTER)
         label = f"reverse DNS of {addr}"
         panel = (f"Who: you, in the server provider's panel (reverse DNS, rDNS or PTR of {addr}). Enter: {me.name}.",)
+        dead = r.status == "servfail" or (r.status == "none" and set(r.timeouts) & set(answering))
         if r.status == "answer" and me.name in r.values:
             out.append(Item("ok", f"{label}: {me.name}"))
-        elif r.status == "answer" and r.values:
-            out.append(Item("missing", f"{label}: {', '.join(sorted(r.values))}, not {me.name}",
-                            ("Mail servers compare it with the host name; a mismatch looks like a forged sender.",
-                             *panel), "panel", f"reverse DNS of {addr}: {me.name}"))
+            continue
+        if r.status == "answer" and r.values:
+            item = Item("missing", f"{label}: {', '.join(sorted(r.values))}, not {me.name}",
+                        ("Mail servers compare it with the host name; a mismatch looks like a forged sender.",
+                         *panel), "panel", f"reverse DNS of {addr}: {me.name}")
         elif r.status in ("answer", "nxdomain"):
-            out.append(Item("missing", f"{label}: no entry",
-                            ("Mail servers distrust a host without reverse DNS.", *panel), "panel",
-                            f"reverse DNS of {addr}: {me.name}"))
-        elif r.status == "servfail":
-            zone = ptr.split(".", 1)[1] if ":" not in addr else f"the reverse zone of {addr}"
-            out.append(Item("missing", f"{label}: the provider's reverse zone does not answer ({'; '.join(r.tried)})",
-                            ("Only the server provider can fix this: ask their support to repair the reverse zone "
-                             f"{zone}, whose name servers do not answer.",
-                             f"An entry in the panel ({me.name}) shows only after that."), "support",
-                            f"ask the server provider's support to repair the reverse zone {zone}"))
+            item = Item("missing", f"{label}: no entry", ("Mail servers distrust a host without reverse DNS.", *panel),
+                        "panel", f"reverse DNS of {addr}: {me.name}")
+        elif dead:
+            zone = reverse_zone(addr)
+            how = ("" if r.status == "servfail" else
+                   "the resolvers answer other names in this run, but not this one: ")
+            item = Item("missing", f"{label}: the provider's reverse zone {zone} does not answer ({how}"
+                                   f"{'; '.join(r.tried)})",
+                        (f"Only the server provider can fix this: ask their support to repair the reverse zone {zone}, "
+                         "whose name servers do not answer.",
+                         f"An entry in the panel ({me.name}) shows only after that."), "zone",
+                        f"ask the server provider's support to repair the reverse zone {zone} (its name servers do "
+                        "not answer)")
         else:
             out.append(Item("cannot check", f"{label}: no public resolver answered ({'; '.join(r.tried)})"))
+            continue
+        if not mail:
+            # not needed by this host: no mail role sends or receives mail here
+            item = Item("info", f"{item.text} (not needed: this host has no mail role)",
+                        (f"Needed only if a mail role is added to {me.name}; then: {item.todo}.",), item.lead, item.todo)
+        out.append(item)
     if not out:
         out.append(Item("cannot check", "reverse DNS: this host has no public address"))
     return out
@@ -207,7 +250,7 @@ def _mirrors(host: Host) -> list[tuple[str, int]]:
     return out or list(DEFAULT_MIRRORS)
 
 
-def network_items(host: Host, me: HostEntry) -> list[Item]:
+def network_items(host: Host, me: HostEntry, answering: list[str], failed: list[str]) -> list[Item]:
     items = []
     mirrors = _mirrors(host)
     user = "_apt" if _user_exists(host, "_apt") else "root"
@@ -234,13 +277,7 @@ def network_items(host: Host, me: HostEntry) -> list[Item]:
                           ("Without it the clock drifts, and TLS and the alerts fail.",
                            "Who: you, in the server provider's firewall: allow outbound UDP 123 (and TCP 4460 for "
                            "NTS)."), "panel", "outbound UDP 123 (time)"))
-    answered, failed = [], []
-    for server in dns.PUBLIC_RESOLVERS:
-        try:
-            dns.exchange(host, server, me.name, dns.A)
-            answered.append(server)
-        except dns.NoAnswer as e:
-            failed.append(f"{server}: {e}")
+    answered = answering
     label = "the public resolvers of the name check (UDP and TCP 53)"
     detail = (f"{', '.join(answered)} answer" if answered else "none answers") + (f"; {'; '.join(failed)}" if failed else "")
     if answered:
@@ -364,12 +401,13 @@ def mx_item(host: Host, inv: Inventory, me: HostEntry) -> Item:
 # --- the whole run ------------------------------------------------------------------------------------
 def collect(host: Host, inv: Inventory, me: HostEntry) -> Result:
     addresses = local_addresses(host)
+    answering, failed = resolvers_answering(host, me)     # first: the reverse lookups need it
     res = Result()
     res.items.append(name_item(host, me, addresses))
-    res.items += reverse_items(host, me, addresses)
+    res.items += reverse_items(host, me, addresses, answering)
     res.items.append(alert_port_item(host, inv))
     res.items.append(mailbox_item(host, inv))
-    res.items += network_items(host, me)
+    res.items += network_items(host, me, answering, failed)
     if "mail-in" in me.roles:
         res.items += mail_in_items(host, me)
     if "mail-out" in me.roles:
@@ -404,6 +442,10 @@ def lines(res: Result, me: HostEntry) -> list[str]:
     if later:
         out.append("later, with the mail roles:")
         out += [f"  - {i.todo or i.text}" for i in later]
+    info = [i for i in res.items if i.status == "info"]
+    if info:
+        out.append("not needed by this host's roles (only if a mail role is added):")
+        out += [f"  - {i.todo or i.text}" for i in _by_lead(info)]
     return out
 
 

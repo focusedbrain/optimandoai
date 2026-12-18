@@ -32,6 +32,11 @@ class NoAnswer(Exception):
     """This resolver gave no usable answer (timeout, refusal, malformed reply)."""
 
 
+class TimedOut(NoAnswer):
+    """This resolver did not answer in time: down, unreachable, or still waiting for the servers
+    of the zone asked about (a resolver that answers other names in the same run)."""
+
+
 @dataclass
 class Answer:
     server: str
@@ -161,15 +166,15 @@ def ask(host: Host, server: str, name: str, qtype: int) -> tuple[int, set[str]]:
     return rcode, values
 
 
-def exchange(host: Host, server: str, name: str, qtype: int) -> tuple[int, set]:
+def exchange(host: Host, server: str, name: str, qtype: int, timeout: float = TIMEOUT_S) -> tuple[int, set]:
     """(rcode, values) from one resolver, whatever the rcode; NoAnswer only when it did not answer."""
     qid = secrets.randbits(16)
     q = query(qid, name, qtype)
     for tcp in (False, True):
         try:
-            reply = host.dns_exchange(server, q, tcp, TIMEOUT_S)
+            reply = host.dns_exchange(server, q, tcp, timeout)
         except TimeoutError:
-            raise NoAnswer("timed out") from None
+            raise TimedOut("timed out") from None
         except OSError as e:
             raise NoAnswer(e.strerror or type(e).__name__) from None
         rcode, values, truncated = parse(reply, qid, name, qtype)
@@ -204,20 +209,30 @@ class Records:
     values: set = field(default_factory=set)
     server: str = ""
     tried: list = field(default_factory=list)
+    timeouts: list = field(default_factory=list)    # the resolvers that did not answer in time
 
 
-def lookup(host: Host, name: str, qtype: int, servers=PUBLIC_RESOLVERS) -> Records:
-    tried, failed = [], False
+def lookup(host: Host, name: str, qtype: int, servers=PUBLIC_RESOLVERS, timeout: float = TIMEOUT_S,
+           stop_after_timeouts: int | None = None) -> Records:
+    """stop_after_timeouts: give up after that many resolvers timed out (a zone whose own servers
+    do not answer keeps every resolver waiting; asking all of them only takes longer)."""
+    tried, failed, timeouts = [], False, []
     for server in servers:
         try:
-            rcode, values = exchange(host, server, name, qtype)
+            rcode, values = exchange(host, server, name, qtype, timeout)
+        except TimedOut as e:
+            tried.append(f"{server}: {e} after {timeout:g} s")
+            timeouts.append(server)
+            if stop_after_timeouts and len(timeouts) >= stop_after_timeouts:
+                break
+            continue
         except NoAnswer as e:
             tried.append(f"{server}: {e}")
             continue
         if rcode == NOERROR:
-            return Records("answer", values, server, tried)
+            return Records("answer", values, server, tried, timeouts)
         if rcode == NXDOMAIN:
-            return Records("nxdomain", set(), server, tried)
+            return Records("nxdomain", set(), server, tried, timeouts)
         failed = True
         tried.append(f"{server}: {_RCODES.get(rcode, f'rcode {rcode}')}")
-    return Records("servfail" if failed else "none", set(), "", tried)
+    return Records("servfail" if failed else "none", set(), "", tried, timeouts)

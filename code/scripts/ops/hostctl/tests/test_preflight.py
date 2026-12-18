@@ -79,36 +79,60 @@ class PreflightTest(unittest.TestCase):
         self.assertNotIn("MX of", out)
 
     def test_pack1_as_it_was_blocked_port_and_broken_reverse_zone(self):
+        """No mail role: reverse DNS is [info], never a to-do; the blocked alert port is."""
         h = base_host()
         h.dns_records[(PTR4, "PTR")] = "SERVFAIL"
         h.dns_records[(PTR6, "PTR")] = "NXDOMAIN"
         h.probe_down[("smtp.mailbox.example", 465)] = [["192.0.2.25", "timeout"], ["192.0.2.26", "timeout"]]
         self.assertEqual(run(h, "preflight", "--host", "out1.b3ap.com"), 1)
         out = text(h)
-        self.assertIn(f"[missing]      reverse DNS of {V4}: the provider's reverse zone does not answer (9.9.9.9: SERVFAIL;", out)
-        self.assertIn("Only the server provider can fix this: ask their support to repair the reverse zone "
-                      "32.114.37.in-addr.arpa", out)
-        self.assertIn(f"[missing]      reverse DNS of {V6}: no entry", out)
-        self.assertIn(f"Who: you, in the server provider's panel (reverse DNS, rDNS or PTR of {V6}). Enter: out1.b3ap.com.", out)
+        self.assertIn(f"[info]         reverse DNS of {V4}: the provider's reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24) does not "
+                      "answer (9.9.9.9: SERVFAIL;", out)
+        self.assertIn(f"[info]         reverse DNS of {V6}: no entry (not needed: this host has no mail role)", out)
+        self.assertIn("Needed only if a mail role is added to out1.b3ap.com; then: ask the server provider's support "
+                      "to repair the reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24)", out)
         self.assertIn("[missing]      outbound to smtp.mailbox.example port 465 (alert mail, as root): no connection "
                       "(192.0.2.25 timeout; 192.0.2.26 timeout)", out)
         self.assertIn("Server providers often block mail ports (25, 465, 587, 2525) for new servers until a request "
                       "is approved, and that can take days.", out)
         summary = out[out.index("--- preflight summary"):].splitlines()
-        self.assertEqual(summary[1], "to do first, longest first (the server provider's answer is usually the slowest part):")
-        self.assertEqual(summary[2:5], [
-            "  1. ask the server provider's support to repair the reverse zone 32.114.37.in-addr.arpa "
-            "(days: the server provider's support)",
-            "  2. ask the server provider to unlock outbound TCP 465 (alert mail) (days: the server provider's support)",
-            f"  3. reverse DNS of {V6}: out1.b3ap.com (up to hours: you, in the server provider's panel)",
+        self.assertEqual(summary[1:], [
+            "to do first, longest first (the server provider's answer is usually the slowest part):",
+            "  1. ask the server provider to unlock outbound TCP 465 (alert mail) (days: the server provider's support)",
+            "check these yourself, they cannot be checked from here:",
+            "  - the alert mailbox and its password (apply asks for them)",
+            "not needed by this host's roles (only if a mail role is added):",
+            "  - ask the server provider's support to repair the reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24) (its name "
+            "servers do not answer)",
+            f"  - reverse DNS of {V6}: out1.b3ap.com",
         ])
-        self.assertNotIn("ready to run apply", out)
+
+    def test_a_host_without_mail_role_is_ready_without_reverse_dns(self):
+        h = base_host()
+        h.dns_records[(PTR4, "PTR")] = "NXDOMAIN"
+        h.dns_records[(PTR6, "PTR")] = "NXDOMAIN"
+        self.assertEqual(run(h, "preflight", "--host", "out1.b3ap.com"), 0, text(h))
+        self.assertIn("ready to run apply", text(h))
 
     def test_reverse_dns_that_points_elsewhere(self):
         h = base_host()
         h.dns_records[(PTR4, "PTR")] = [(PTR4, "PTR", "static.42.32.114.37.provider.example")]
         run(h, "preflight", "--host", "out1.b3ap.com")
+        self.assertIn(f"[info]         reverse DNS of {V4}: static.42.32.114.37.provider.example, not out1.b3ap.com", text(h))
+        h = mail_host()
+        h.dns_records[(PTR4, "PTR")] = [(PTR4, "PTR", "static.42.32.114.37.provider.example")]
+        run(h, "preflight", "--host", "out1.b3ap.com")
         self.assertIn(f"[missing]      reverse DNS of {V4}: static.42.32.114.37.provider.example, not out1.b3ap.com", text(h))
+
+    def test_a_reverse_entry_for_an_address_whose_name_has_no_aaaa_is_no_complaint(self):
+        for h in (base_host(), mail_host()):
+            self.assertNotIn(("out1.b3ap.com", "AAAA"), h.dns_records)
+            self.assertEqual(run(h, "preflight", "--host", "out1.b3ap.com"), 0, text(h))
+            out = text(h)
+            self.assertIn(f"[ok]           reverse DNS of {V6}: out1.b3ap.com", out)
+            self.assertIn("no AAAA record: this host", out)
+            self.assertNotIn("[missing]", out)
+            self.assertNotIn("AAAA record in public DNS", out)
 
     def test_a_name_that_points_elsewhere(self):
         h = base_host()
@@ -232,6 +256,61 @@ class MailRolesTest(unittest.TestCase):
         self.assertIn("[later]        MX of b3ap.com: now 0 b3ap-com.mail.protection.outlook.com", out)
         self.assertNotIn("SPF", out)
         self.assertIn("  - the server provider's confirmation that inbound TCP 25 to in1.b3ap.com is unlocked", out)
+
+
+class ReverseZoneTest(unittest.TestCase):
+    """A mail host: reverse DNS is needed, and a provider zone that does not answer comes first."""
+
+    def test_servfail_is_the_provider_zone_and_comes_first(self):
+        h = mail_host()
+        h.dns_records[(PTR4, "PTR")] = "SERVFAIL"
+        h.dns_records[("_dmarc.b3ap.com", "TXT")] = []
+        h.probe_down[("gmail-smtp-in.l.google.com", 25)] = [["142.250.27.26", "timeout"]]
+        self.assertEqual(run(h, "preflight", "--host", "out1.b3ap.com"), 1)
+        out = text(h)
+        self.assertIn(f"[missing]      reverse DNS of {V4}: the provider's reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24) does not "
+                      "answer (9.9.9.9: SERVFAIL; 1.1.1.1: SERVFAIL; 2620:fe::fe: SERVFAIL; 2606:4700:4700::1111: SERVFAIL)", out)
+        self.assertIn("Only the server provider can fix this: ask their support to repair the reverse zone "
+                      "32.114.37.in-addr.arpa (37.114.32.0/24), whose name servers do not answer.", out)
+        summary = out[out.index("--- preflight summary"):].splitlines()
+        self.assertEqual(summary[2], "  1. ask the server provider's support to repair the reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24) "
+                                     "(its name servers do not answer) (days: the server provider's support)")
+        self.assertIn("unlock outbound TCP 25", summary[3])
+        self.assertIn("DMARC", summary[4])
+
+    def test_a_timeout_from_resolvers_that_answer_other_names_is_the_provider_zone(self):
+        h = mail_host()
+        h.dns_records[(PTR4, "PTR")] = "TIMEOUT"
+        h.dns_records[(PTR6, "PTR")] = "TIMEOUT"
+        self.assertEqual(run(h, "preflight", "--host", "out1.b3ap.com"), 1)
+        out = text(h)
+        self.assertIn(f"[missing]      reverse DNS of {V4}: the provider's reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24) does not answer "
+                      "(the resolvers answer other names in this run, but not this one: 9.9.9.9: timed out after 8 s; "
+                      "1.1.1.1: timed out after 8 s)", out)
+        self.assertIn(f"[missing]      reverse DNS of {V6}: the provider's reverse zone "
+                      "e.c.3.8.8.1.0.0.0.c.8.e.4.0.a.2.ip6.arpa (2a04:e8c0:18:83ce::/64) does not answer", out)
+        # the longer wait, and only two resolvers per address: up to 4 x 8 s
+        self.assertEqual(h.dns_timeouts, [preflight.REVERSE_TIMEOUT_S] * 4)
+        summary = out[out.index("--- preflight summary"):].splitlines()
+        self.assertIn("repair the reverse zone 32.114.37.in-addr.arpa (37.114.32.0/24)", summary[2])
+        self.assertIn("repair the reverse zone e.c.3.8.8.1.0.0.0.c.8.e.4.0.a.2.ip6.arpa (2a04:e8c0:18:83ce::/64)", summary[3])
+
+    def test_resolvers_that_answer_nothing_is_cannot_check(self):
+        h = mail_host()
+        for r in ("9.9.9.9", "1.1.1.1", "2620:fe::fe", "2606:4700:4700::1111"):
+            h.dns_down[r] = TimeoutError()
+        run(h, "preflight", "--host", "out1.b3ap.com")
+        out = text(h)
+        self.assertIn(f"[cannot check] reverse DNS of {V4}: no public resolver answered", out)
+        self.assertNotIn("reverse zone", out)
+
+    def test_mail_host_without_reverse_entry(self):
+        h = mail_host()
+        h.dns_records[(PTR6, "PTR")] = "NXDOMAIN"
+        self.assertEqual(run(h, "preflight", "--host", "out1.b3ap.com"), 1)
+        out = text(h)
+        self.assertIn(f"[missing]      reverse DNS of {V6}: no entry", out)
+        self.assertIn(f"  1. reverse DNS of {V6}: out1.b3ap.com (up to hours: you, in the server provider's panel)", out)
 
 
 class ApplyRunsPreflightFirstTest(unittest.TestCase):
