@@ -78,6 +78,8 @@ class BaseHost(FakeHost):
         self.disk_total = 48 * 1024**3
         self.free = 40 * 1024**3
         self.confirm_from: str | None = SECOND_SSH   # what the author's second session sends; None: nothing
+        self.confirm_session_age = 0.0     # how long before its confirm-ssh that session was opened
+        self.session_start: float | None = None   # session_started() of this process
         self.installed = {"git", "python3-yaml", "unattended-upgrades"}
         self.names = {name.split(".")[0], name}
         self.commands |= {"nft", "ip", "timedatectl", "hostnamectl", "systemd-run", "ln", "unattended-upgrade", "ufw"}
@@ -119,6 +121,10 @@ class BaseHost(FakeHost):
             ("nft", "-c", "-f"): Result(0),
             ("systemctl", "stop"): Result(0),
             ("systemctl", "reset-failed"): Result(0),
+            # the image's units that only fetch from the internet: present, not masked
+            ("systemctl", "show", "-p", "LoadState", "--value"): Result(0, "loaded\n"),
+            **{("getent", "passwd", u): Result(0, f"{u}:x:100:100::/:/usr/sbin/nologin\n")
+               for u in ("_apt", "systemd-resolve", "systemd-network")},
         })
 
     # --- answers that depend on state -----------------------------------------------------------
@@ -162,6 +168,9 @@ class BaseHost(FakeHost):
             text = self.files.get(a[2], b"").decode()
             self.answers[("nft", "list", "table", "inet", "hostctl")] = (
                 Result(0, text) if "{" in text else Result(1, "", "No such file or directory"))
+        elif a[:3] == ("systemctl", "mask", "--now"):
+            for u in a[3:]:
+                self.answers[("systemctl", "show", "-p", "LoadState", "--value", u)] = Result(0, "masked\n")
         elif a[:2] == ("timedatectl", "set-ntp"):
             self.answers[("timedatectl", "show")] = Result(0, "NTP=yes\nNTPSynchronized=yes\n")
         return Result(0)
@@ -203,10 +212,15 @@ class BaseHost(FakeHost):
         if self.confirm_from:
             code = next((m.group(1) for l in self.lines for m in [re.search(r"confirm-ssh ([0-9a-f]{8})$", l)] if m), None)
             if code:
-                self.files[firewall.CONFIRM_FILE] = json.dumps({"code": code, "ssh_connection": self.confirm_from}).encode()
+                self.files[firewall.CONFIRM_FILE] = json.dumps({
+                    "code": code, "ssh_connection": self.confirm_from,
+                    "session_started": self.clock - self.confirm_session_age}).encode()
 
     def env(self, name):
         return self.environ.get(name, "")
+
+    def session_started(self):
+        return self.session_start
 
     def run_as(self, user, argv, stdin, timeout=120):
         self.sent.append({"user": user, "argv": list(argv), "message": json.loads(stdin)})

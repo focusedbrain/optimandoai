@@ -1,7 +1,8 @@
 """The base role: what every fresh host gets, in this order.
 
 host name, time sync, packages (and the first security updates), the alert sender's user and
-mailbox, journald, the updates policy, SSH, the hostctl command and its units, the firewall.
+mailbox, journald, the updates policy, SSH, the hostctl command and its units, the firewall (with
+it, the image's units that only fetch from the internet are switched off: SWITCHED_OFF).
 Every item compares what is on the host with what it should be and becomes a change only where
 they differ; a second run on a set-up host plans nothing.
 """
@@ -33,6 +34,13 @@ JOURNALD_TEXT = "# Written by hostctl (base role).\n[Journal]\nStorage=persisten
 CLOUD_FILE = "/etc/cloud/cloud.cfg.d/99-hostctl.cfg"
 CLOUD_TEXT = ("# Written by hostctl (base role): the host name and /etc/hosts are set by hostctl.\n"
               "preserve_hostname: true\nmanage_etc_hosts: false\n")
+# Units of the Ubuntu image that only fetch from the internet and have no use on these hosts: the
+# outbound rules give them nothing to reach. Masked, so no package update starts them again.
+SWITCHED_OFF = {
+    "fwupd-refresh": ("fwupd-refresh.timer", "fwupd-refresh.service"),   # firmware metadata
+    "motd-news": ("motd-news.timer", "motd-news.service"),               # news in the login message
+    "pollinate": ("pollinate.service",),                                 # random seed from the network
+}
 
 
 def units(me: HostEntry) -> dict[str, str]:
@@ -73,6 +81,31 @@ def _file_change(host: Host, path: str, text: str, mode: int, what: str, after=N
             after()
 
     return [Change(f"{'write' if current is None else 'update'} {path}: {what}", do, restarts=tuple(restarts))]
+
+
+def units_to_switch_off(host: Host) -> list[str]:
+    """The units of SWITCHED_OFF this host has and that are not masked yet."""
+    out = []
+    for units in SWITCHED_OFF.values():
+        for u in units:
+            state = host.run(["systemctl", "show", "-p", "LoadState", "--value", u]).out.strip()
+            if state and state not in ("masked", "not-found"):
+                out.append(u)
+    return out
+
+
+def switch_off_change(host: Host) -> Change | None:
+    units = units_to_switch_off(host)
+    if not units:
+        return None
+    names = [n for n, us in SWITCHED_OFF.items() if any(u in units for u in us)]
+
+    def do() -> None:
+        host.change(["systemctl", "mask", "--now", *units], "switch off " + ", ".join(names))
+        host.run(["systemctl", "reset-failed", *units])
+
+    return Change(f"switch off {', '.join(names)} (mask {', '.join(units)}): they only fetch from the internet, "
+                  "which the outbound rules do not allow them", do)
 
 
 def _hosts_text(current: str, me: HostEntry) -> str:
@@ -160,5 +193,6 @@ def changes(host: Host, inv: Inventory, me: HostEntry, facts: Facts, tool_entry:
                           lambda: host.change(["systemctl", "enable", "hostctl-firewall.service"], "enable at boot")))
 
     # firewall last: everything it names exists by now
-    out += firewall.changes(host, inv, me, "nftables" in facts.installed and host.which("nft") is not None, firewall_pending)
+    out += firewall.changes(host, inv, me, "nftables" in facts.installed and host.which("nft") is not None, firewall_pending,
+                            cloud_init=facts.cloud_init, before=switch_off_change(host))
     return out

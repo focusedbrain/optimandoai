@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 
-from . import dns, paths, ssh
+from . import dns, firewall, paths, ssh
 from .facts import Facts
 from .inventory import HostEntry, Inventory
 from .report import Report
@@ -179,6 +179,10 @@ def check_base(host: Host, inv: Inventory, me: HostEntry, facts: Facts) -> Repor
                 rep.question(f"nftables table {t} is neither hostctl's nor fail2ban's. The base role is this host's "
                              "only firewall owner: who set it up? Remove it (nft delete table " + t + ") and run "
                              "again, or tell the tool's author which role should own it.")
+    missing = [u for u in firewall.SERVICE_USERS if not host.run(["getent", "passwd", u]).ok]
+    if missing:
+        rep.fail(f"system user(s) {', '.join(missing)} missing: the outbound firewall rules let them through by "
+                 "name (apt, the local resolver, DHCP), and nft refuses rules that name a missing user")
     if facts.ufw_active:
         rep.question("ufw is active. The base role is this host's only firewall owner: turn ufw off "
                      "(ufw disable) and run again?")

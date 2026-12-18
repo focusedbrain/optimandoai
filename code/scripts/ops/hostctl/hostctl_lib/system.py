@@ -208,6 +208,29 @@ class Host:
     def env(self, name: str) -> str:
         return os.environ.get(name, "")
 
+    def session_started(self) -> float | None:
+        """When the SSH session this process runs in was opened (epoch seconds): the start time of
+        the nearest sshd process above this one (sshd-session since OpenSSH 9.8, sshd before).
+        None when there is none or /proc cannot be read."""
+        try:
+            with open("/proc/stat") as f:
+                btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
+            ticks = os.sysconf("SC_CLK_TCK")
+            pid = os.getppid()
+            for _ in range(32):
+                if pid <= 1:
+                    return None
+                with open(f"/proc/{pid}/stat") as f:
+                    stat = f.read()
+                comm = stat[stat.index("(") + 1:stat.rindex(")")]
+                fields = stat[stat.rindex(")") + 2:].split()
+                if comm.startswith("sshd"):
+                    return btime + int(fields[19]) / ticks     # field 22 of stat: starttime
+                pid = int(fields[1])                           # field 4: ppid
+        except (OSError, ValueError, StopIteration, IndexError):
+            return None
+        return None
+
     def run_as(self, user: str, argv: list[str], stdin: str, timeout: int = 120) -> Result:
         """A command as another (system) user, data on stdin. Used by the alert sender."""
         try:

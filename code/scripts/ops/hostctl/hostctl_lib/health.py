@@ -7,13 +7,47 @@ they are built.
 
 from __future__ import annotations
 
-from . import alerts, firewall, held, reboot, state
+import time
+
+from . import alerts, base, firewall, held, reboot, state
 from .facts import REBOOT_REQUIRED, meminfo
 from .inventory import HostEntry, Inventory
 from .system import Host
 
 GIB = 1024**3
 REBOOT_OVERDUE_S = 26 * 3600
+# apt.systemd.daily touches these only when the step succeeded: apt-get update (apt-daily.service)
+# and unattended-upgrade (apt-daily-upgrade.service). Before the first touch the age counts from
+# the base role's updates policy file, written on the first run.
+UPDATE_STAMP = "/var/lib/apt/periodic/update-stamp"
+UPGRADE_STAMP = "/var/lib/apt/periodic/upgrade-stamp"
+UPDATES_LATE_S = 3 * 86400
+
+
+def _mtime(host: Host, path: str) -> float | None:
+    try:
+        return host.mtime(path)
+    except OSError:
+        return None
+
+
+def updates_late(host: Host, now: float) -> str | None:
+    """Why the unattended security updates are late (none for 3 days), or None."""
+    since = _mtime(host, base.APT_FILE)
+    if since is None:
+        return None
+    late = []
+    for path, what in ((UPDATE_STAMP, "package lists refreshed (apt-daily.service)"),
+                       (UPGRADE_STAMP, "unattended-upgrade finished (apt-daily-upgrade.service)")):
+        last = _mtime(host, path)
+        if now - (last if last is not None else since) >= UPDATES_LATE_S:
+            when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(last)) if last is not None else "never since setup"
+            late.append(f"{what}: last success {when}")
+    if not late:
+        return None
+    return ("unattended security updates have not run successfully for 3 days or more (" + "; ".join(late)
+            + "). See journalctl -u apt-daily.service -u apt-daily-upgrade.service and /var/log/unattended-upgrades/;"
+            " blocked downloads show in journalctl -k -g hostctl-out-drop")
 
 
 def conditions(host: Host, inv: Inventory, me: HostEntry, st: dict) -> dict[str, tuple[str, str]]:
@@ -48,6 +82,9 @@ def conditions(host: Host, inv: Inventory, me: HostEntry, st: dict) -> dict[str,
         if age > REBOOT_OVERDUE_S:
             cur["reboot-pending"] = ("warning", f"a reboot has been pending for {age / 3600:.0f} h; the window "
                                                 f"{me.reboot_window} UTC did not take it")
+    late = updates_late(host, host.now())
+    if late:
+        cur["security-updates"] = ("warning", late)
     w = reboot.withheld(host)
     if w:
         cur["reboot-withheld"] = ("critical", f"reboot withheld: {w['reason']}; tried again every 30 minutes")

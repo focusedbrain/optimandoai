@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest import mock
 
-from basehost import ALERT_REPLIES, COMMIT, KEYS, OWN_SSH, TOOL, doc, fresh
+from basehost import ALERT_REPLIES, COMMIT, KEYS, OWN_SSH, TOOL, doc, fresh, inventory as doc_inventory
 from hostctl_lib import alerts, base, cli, firewall, paths, ssh, state
 from hostctl_lib.system import Result
 
@@ -300,23 +300,112 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual((cfg["user"], cfg["from"]), ("alerts-out1@mailbox.example", "alerts-out1@mailbox.example"))
         self.assertIn("<ask> Sender address [alerts-out1@mailbox.example]: ", text(h))
 
-    def test_a_failed_test_alert_names_the_usual_causes(self):
+    def test_a_failed_test_alert_names_its_step_and_cause(self):
         h = fresh()
-        h.send_result = Result(1, "the provider answered 535\n")
+        h.send_result = Result(1, "connect failed: smtp.mailbox.example port 465: 192.0.2.10 (IPv4) no answer within "
+                                  "10 s (the name has no IPv6 address)\nUsual cause: the port is blocked on the way "
+                                  "out, most often by the server provider\n")
         self.assertEqual(apply(h), 1)
         out = text(h)
-        self.assertIn("[FAIL] test alert could not be sent: the provider answered 535", out)
-        self.assertIn(alerts.SEND_FAILURE_HELP, out)
-        for cause in ("sending from an outside program (SMTP) is not switched on at the provider", "a wrong password",
-                      "the sender differs from the login", "two-factor login is on for the mailbox"):
-            self.assertIn(cause, alerts.SEND_FAILURE_HELP)
+        self.assertIn("[FAIL] test alert could not be sent: connect failed: smtp.mailbox.example port 465: 192.0.2.10 "
+                      "(IPv4) no answer within 10 s (the name has no IPv6 address)\nUsual cause: the port is blocked "
+                      "on the way out, most often by the server provider\n" + alerts.SEND_FAILURE_NEXT, out)
         h.lines.clear()
         self.assertEqual(run(h, "alert-test"), 1)
-        self.assertIn(alerts.SEND_FAILURE_HELP, text(h))
+        self.assertIn("Usual cause: the port is blocked on the way out", text(h))
+        self.assertIn(alerts.SEND_FAILURE_NEXT, text(h))
         h.lines.clear()
         h.send_result = Result(0)
         self.assertEqual(run(h, "alert-test"), 0)
-        self.assertNotIn("Usual causes", text(h))
+        self.assertNotIn("Usual cause", text(h))
+
+    def test_the_provider_firewall_list_ends_apply_and_check(self):
+        h = fresh()
+        self.assertEqual(apply(h), 0, text(h))
+        out = text(h)
+        head = f"--- provider firewall for out1.b3ap.com: a second layer, set by you in the provider's panel; hostctl never sets it"
+        self.assertLess(out.index(head), out.index("apply done"))
+        self.assertLess(out.index("[ok] test alert sent"), out.index(head))
+        h.lines.clear()
+        self.assertEqual(run(h, "check"), 0, text(h))
+        self.assertIn(head, text(h))
+        self.assertIn("  TCP 22: SSH", text(h))
+        self.assertIn("  TCP 465: alert mail (hostctl-alert)", text(h))
+        self.assertIn("in particular outbound TCP 25, 587 and 2525.", text(h))
+
+    def test_the_image_units_that_only_fetch_are_switched_off_with_the_firewall(self):
+        h = fresh()
+        self.assertEqual(apply(h), 0, text(h))
+        out = text(h)
+        self.assertIn("before loading it, switch off fwupd-refresh, motd-news, pollinate (mask fwupd-refresh.timer, "
+                      "fwupd-refresh.service, motd-news.timer, motd-news.service, pollinate.service)", out)
+        runs = [c[1] for c in h.changes if c[0] == "run"]
+        mask = runs.index(("systemctl", "mask", "--now", "fwupd-refresh.timer", "fwupd-refresh.service",
+                           "motd-news.timer", "motd-news.service", "pollinate.service"))
+        self.assertLess(mask, runs.index(("nft", "-f", firewall.PENDING_FILE)))
+        # after the rule set is written for nft -c (refused: nothing is masked, see below)
+        self.assertLess(h.changes.index(("write", firewall.PENDING_FILE, 0o600)),
+                        h.changes.index(("run", runs[mask])))
+        # units the image does not have are left alone; masked ones are done
+        h = fresh()
+        h.answers[("systemctl", "show", "-p", "LoadState", "--value", "pollinate.service")] = Result(0, "not-found\n")
+        h.answers[("systemctl", "show", "-p", "LoadState", "--value", "motd-news.timer")] = Result(0, "masked\n")
+        h.answers[("systemctl", "show", "-p", "LoadState", "--value", "motd-news.service")] = Result(0, "masked\n")
+        self.assertEqual(apply(h), 0, text(h))
+        self.assertIn(("run", ("systemctl", "mask", "--now", "fwupd-refresh.timer", "fwupd-refresh.service")), h.changes)
+
+    def test_nothing_is_switched_off_when_nft_refuses_the_rule_set(self):
+        h = fresh()
+        h.answers[("nft", "-c", "-f")] = Result(1, "", "syntax error")
+        self.assertEqual(apply(h), 1)
+        self.assertIn("nft refused the rule set (nothing loaded)", text(h))
+        self.assertFalse([c for c in h.changes if c[0] == "run" and c[1][:2] == ("systemctl", "mask")])
+
+    def test_rollout_on_a_set_up_host_changes_only_the_firewall_step(self):
+        """pack1: set up by the commit before the outbound rules (output policy accept)."""
+        h = fresh("pack1.b3ap.com")
+        self.assertEqual(apply(h, replies=[*ALERT_REPLIES, "pack1.b3ap.com"]), 0, text(h))
+        old = h.files[firewall.RULES_FILE].decode()
+        start, end = old.index("\tchain output {"), old.index("\t}\n}")
+        old = old[:start] + ('\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n'
+                             '\t\tmeta skuid "hostctl-alert" tcp dport 465 accept comment "this host\'s alert mail"\n') + old[end:]
+        h.files[firewall.RULES_FILE] = old.encode()
+        for units in base.SWITCHED_OFF.values():
+            for u in units:
+                h.answers[("systemctl", "show", "-p", "LoadState", "--value", u)] = Result(0, "loaded\n")
+        h.lines.clear()
+        h.changes.clear()
+        self.assertEqual(apply(h, replies=["pack1.b3ap.com"]), 0, text(h))
+        out = text(h)
+        plan = out[out.index("--- plan for this run"):out.index("Type the host name")]
+        self.assertIn(" 1. firewall: load table inet hostctl", plan)
+        self.assertNotIn(" 2. ", plan)
+        self.assertIn("switch off fwupd-refresh, motd-news, pollinate", plan)
+        self.assertIn("outbound, policy drop; each rule in one sentence:", plan)
+        for r in firewall.output_rules(doc_inventory(), doc_inventory().host("pack1.b3ap.com"), cloud_init=True):
+            self.assertIn(f"  - {r.says}", plan)
+        self.assertIn("-\t\ttype filter hook output priority filter; policy accept;", plan)
+        self.assertIn("+\t\ttype filter hook output priority filter; policy drop;", plan)
+        self.assertIn("[ok] port 22 answered from outside", out)
+        self.assertIn("policy drop", h.files[firewall.RULES_FILE].decode())
+
+    def test_a_session_opened_before_the_request_does_not_confirm(self):
+        h = fresh()
+        h.confirm_session_age = 3600
+        self.assertEqual(apply(h), 1)
+        out = text(h)
+        self.assertIn("[FAIL] port 22 was not confirmed from outside", out)
+        self.assertIn("the firewall is back to the rule set it had before this run", out)
+
+    def test_both_forms_of_the_confirm_line_are_printed(self):
+        h = fresh()
+        self.assertEqual(apply(h), 0, text(h))
+        out = text(h)
+        self.assertRegex(out, r"in a terminal on your own computer \(not logged in to this host\):\n"
+                              r"      ssh root@out1\.b3ap\.com /usr/local/sbin/hostctl confirm-ssh [0-9a-f]{8}\n"
+                              r"  in a second SSH session to this host that you open from your own computer now:\n"
+                              r"      /usr/local/sbin/hostctl confirm-ssh [0-9a-f]{8}\n")
+        self.assertNotIn(firewall.WANTED_FILE, h.files)
 
     def test_drifted_ssh_settings_get_a_tested_drop_in(self):
         h = fresh()

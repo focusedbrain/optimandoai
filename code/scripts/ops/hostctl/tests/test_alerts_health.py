@@ -2,7 +2,7 @@ import json
 import unittest
 
 from basehost import fresh, inventory, relay_inventory
-from hostctl_lib import alerts, health, held, paths, reboot, state
+from hostctl_lib import alerts, base, health, held, paths, reboot, state
 from hostctl_lib.facts import REBOOT_REQUIRED
 from hostctl_lib.system import Result
 
@@ -207,6 +207,37 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(sorted(cur), ["disk-space", "failed-units", "firewall", "reboot-pending", "time-sync"])
         self.assertEqual(cur["firewall"][0], "critical")
         self.assertIn("04:40 UTC did not take it", cur["reboot-pending"][1])
+
+
+    def test_security_updates_that_have_not_run_for_3_days_are_a_warning(self):
+        h, inv, me = ready()
+        day = 24 * HOUR
+        # set up 1 day ago, the daily timers have not run yet: nothing
+        h.mtimes[base.APT_FILE] = h.clock - 1 * day
+        self.assertNotIn("security-updates", health.conditions(h, inv, me, {}))
+        # set up 4 days ago and never a successful run
+        h.mtimes[base.APT_FILE] = h.clock - 4 * day
+        sev, text = health.conditions(h, inv, me, {})["security-updates"]
+        self.assertEqual(sev, "warning")
+        self.assertIn("unattended security updates have not run successfully for 3 days or more", text)
+        self.assertIn("package lists refreshed (apt-daily.service): last success never since setup", text)
+        self.assertIn("journalctl -k -g hostctl-out-drop", text)
+        # both ran today: nothing
+        h.mtimes[health.UPDATE_STAMP] = h.clock - 2 * HOUR
+        h.mtimes[health.UPGRADE_STAMP] = h.clock - 1 * HOUR
+        self.assertNotIn("security-updates", health.conditions(h, inv, me, {}))
+        # the lists are refreshed, but unattended-upgrade has failed for 3 days
+        h.mtimes[health.UPGRADE_STAMP] = h.clock - 3 * day - 60
+        text = health.conditions(h, inv, me, {})["security-updates"][1]
+        self.assertIn("unattended-upgrade finished (apt-daily-upgrade.service): last success 2030-03-", text)
+        self.assertNotIn("package lists refreshed", text)
+        # and it is mailed like any other condition
+        health.run(h, inv, me)
+        self.assertEqual(subjects(h), ["[hostctl pack1] warning: security-updates"])
+
+    def test_no_updates_check_on_a_host_not_set_up(self):
+        h, inv, me = ready()
+        self.assertNotIn("security-updates", health.conditions(h, inv, me, {}))
 
 
 class HeldTest(unittest.TestCase):

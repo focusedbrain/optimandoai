@@ -30,10 +30,10 @@ done by hand on the host.
 
 | Command | What it does |
 |---|---|
-| `hostctl check [--host NAME]` | Read-only. One line per finding (`[ok]`, `[info]`, `[WARN]`, `[FAIL]`, `[QUESTION]`); questions come last. Exit 0 or 1. |
-| `hostctl apply [--host NAME]` | `check`; then the alert mailbox explanation and questions (first run, see "The alert mailbox"); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, and the outside check of port 22. |
+| `hostctl check [--host NAME]` | Read-only. One line per finding (`[ok]`, `[info]`, `[WARN]`, `[FAIL]`, `[QUESTION]`); questions come last; then what to allow in the provider's firewall (see "Firewall"). Exit 0 or 1. |
+| `hostctl apply [--host NAME]` | `check`; then the alert mailbox explanation and questions (first run, see "The alert mailbox"); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, the outside check of port 22, the test alert (first run), and what to allow in the provider's firewall. |
 | `hostctl apply --dry-run` | `check` and the plan; changes nothing. |
-| `hostctl confirm-ssh CODE` | Run from a second SSH session during `apply` (see below). |
+| `hostctl confirm-ssh CODE` | Run in a new SSH session from your own computer during `apply` (see "Firewall"). |
 | `hostctl alert-setup`, `hostctl alert-test` | Ask the alert mailbox again (a new password); send one test alert. |
 | `hostctl health` | Every minute (`hostctl-health.timer`). |
 | `hostctl reboot-if-required` | In the reboot window (`hostctl-reboot.timer`). |
@@ -101,31 +101,75 @@ In this order, each item only where the host differs from it (a second run plans
    keys are neither removed, replaced nor reordered. fail2ban stays as it is.
 8. `/usr/local/sbin/hostctl` and the units: `hostctl-firewall.service`, `hostctl-health.timer`
    (every minute), `hostctl-reboot.timer` (the reboot window).
-9. The firewall (below).
+9. The firewall (below). In the same step, after nft has accepted the new rule set and before it
+   is loaded, the image's units that only fetch from the internet are switched off (masked, so
+   no package update starts them again): `fwupd-refresh` (firmware metadata), `motd-news` (news
+   in the login message), `pollinate` (a random seed from the network). Units the image does not
+   have are left alone.
 
 ## Firewall: one table, one owner
 
 The base role writes `table inet hostctl` and nothing else; fail2ban's table is left alone.
 Inbound: policy drop; loopback, replies to this host's own connections, the ICMP and ICMPv6 a
 network needs (neighbour discovery included), DHCPv6 replies, and **TCP 22 from any address from
-the first rule set on**. Each role's own rules are added here when the role is built. Outbound:
-open; the alert user's submission port is accepted first, so a role that later blocks outgoing
-submission never blocks this host's alerts. No forward chain. The rule set replaces the table in
-one transaction (`nft -f`).
+the first rule set on**. No forward chain. The rule set replaces the table in one transaction
+(`nft -f`). Each role's own rules are added here when the role is built.
+
+**Outbound: policy drop.** A host sends only what is listed, mostly matched by the user that
+sends it. Matching on the user keeps a service account that is taken over from sending anything
+else; root could change the table, so the rules do not limit root beyond what is listed for it.
+
+- Traffic inside the host (loopback, also to its own addresses), and replies to connections the
+  host accepted (SSH) or opened under the rules below.
+- The alert sender (user `hostctl-alert`) to the inventory's submission port (587 or 465).
+  **No other mail port is open, for no user**: TCP 25 outbound comes only with the mail role on
+  the outgoing mail host.
+- IPv6 router solicitations, neighbour discovery and multicast listener reports; ping.
+- systemd-networkd (user `systemd-network`): DHCP (UDP 67) and DHCPv6 (UDP 547) renewals.
+- The local resolver (user `systemd-resolve`) to DNS servers, UDP and TCP 53. Every program's
+  name lookups go through it.
+- root to the public resolvers of the name check (`9.9.9.9`, `1.1.1.1`, `2620:fe::fe`,
+  `2606:4700:4700::1111`), UDP and TCP 53.
+- Time sync: UDP 123 (NTP) and TCP 4460 (NTS key exchange), any user, because the time daemon's
+  user differs between Ubuntu releases.
+- apt and unattended-upgrades (downloads run as user `_apt`): TCP 80 and 443.
+- root: TCP 443 (git fetch in the bootstrap line, Ubuntu Pro and ESM).
+- With cloud-init installed: root to the provider's metadata service `169.254.169.254`, TCP 80.
+- Everything else is refused at once (reject, so programs fail fast instead of waiting) and
+  logged, at most 6 lines a minute: `journalctl -k -g hostctl-out-drop`.
+
+`check` stops when `_apt`, `systemd-resolve` or `systemd-network` is missing: nft refuses a rule
+set that names a missing user. The plan of a run that changes the firewall lists every outbound
+rule in one sentence.
 
 A run never cuts the session it runs in: replies and port 22 are accepted before anything is
 dropped. A changed rule set is loaded live with a revert armed in systemd
 (`hostctl-firewall-revert`, 12 minutes). Every run then prints the rule set as loaded and waits
-for the outside check: from your own computer, a second SSH session runs
+for the outside check, a **new** SSH connection from your own computer, in one of two forms:
 
 ```sh
+# in a terminal on your own computer (not logged in to the host):
 ssh root@NAME /usr/local/sbin/hostctl confirm-ssh CODE
+# in a second SSH session to the host that you open from your own computer after the code appeared:
+/usr/local/sbin/hostctl confirm-ssh CODE
 ```
 
-with the code the first session printed. It counts only from an address that is not this host's,
-in a session other than the one running `apply`. Confirmed: the rule set becomes the boot rule
-set (`/etc/hostctl/firewall.nft`, `hostctl-firewall.service`) and the revert is disarmed. Not
+with the code the first session printed. The first form does not work when pasted into a
+session on the host: it would connect from the host to itself (and the host has no key to do
+that). It counts only from an address that is not this host's, in a session other than the one
+running `apply`, **opened after the code was printed**: hostctl reads when that session's sshd
+process started. A session that was already open shows only that an open connection survived
+the new rules, not that a new one gets in. Confirmed: the rule set becomes the boot rule set
+(`/etc/hostctl/firewall.nft`, `hostctl-firewall.service`) and the revert is disarmed. Not
 confirmed within 10 minutes (or the run was cut off): the previous rule set is loaded again.
+
+**The provider's firewall is a second layer, and hostctl never sets it.** `check` and the end of
+`apply` print what to allow there for this host, by port only, from the same rules: inbound TCP
+22 and ICMP; outbound UDP/TCP 53, UDP 67 and 547 (if it filters DHCP), TCP 80, UDP 123, TCP 443,
+TCP 4460, the alert port, and ICMP. Everything else blocked, in particular outbound TCP 25, 465
+and 2525 (and 587 when alerts use 465). The provider's firewall cannot tell users apart, and
+target addresses (the submission host, mirrors) change without notice, so it filters by port
+only; which user may use a port is decided by hostctl's table.
 
 ## The alert mailbox
 
@@ -155,9 +199,22 @@ this one may be a personal or business address, and no password is asked for it.
 the alert mailbox, typed twice, not shown. Ctrl+C at any question stops; nothing on the host has
 changed until you confirm the plan.
 
-**If the test alert fails**, the usual causes are: sending from an outside program not switched
-on at the provider, a wrong password, a sender that differs from the login, or two-factor login
-on the mailbox. Fix it at the provider or with `hostctl alert-setup`, then `hostctl alert-test`.
+**If the test alert fails**, hostctl says at which step, with the address and port, and the
+usual cause in plain words:
+
+| Step | Usual cause |
+|---|---|
+| name lookup | no DNS from the host, or a typo in `alerts.smtp_host` |
+| connect, no answer | **the server provider blocks the port** (many block 25, 465, 587 and 2525 for new servers until you ask them to unlock it), less often a wrong host or port in the inventory |
+| connect, refused or unreachable | a wrong port, a firewall on the way, or IPv6 without a route |
+| greeting | something on the way intercepts mail ports, or the port is wrong |
+| TLS, STARTTLS, certificate | port and `tls` do not match (465: implicit, 587: starttls); a certificate that does not match; a wrong clock |
+| login | a wrong password; sending from outside programs not switched on; two-factor login on the mailbox |
+| sender, recipient, message | the sender differs from the login; the receiving address refused; a sending limit or spam filter |
+
+Every address of the submission host is tried in the order the system gives, at most four, 10
+seconds each: IPv6 first when the host has IPv6 and the name has an IPv6 address. Fix the cause,
+then `hostctl alert-test` (or `hostctl alert-setup` to give the answers again).
 
 ## Alerts
 
@@ -173,8 +230,11 @@ alert is sent once. A failed send is logged and tried again at most every 5 minu
 
 The base role's conditions: disk (below 20 % or 5 GiB: warning; below 5 % or 1 GiB: critical),
 memory (below 25 % available: warning; below 10 %: critical), failed units, the firewall table
-not loaded, the clock not synchronized, a reboot pending past its window, a withheld reboot, and
-once a week (below) newer builds of held packages.
+not loaded, the clock not synchronized, a reboot pending past its window, a withheld reboot,
+**unattended security updates that have not run successfully for 3 days** (warning; the package
+lists not refreshed, or unattended-upgrade not finished, as apt's daily jobs record it in
+`/var/lib/apt/periodic/update-stamp` and `upgrade-stamp`; counted from the first run until the
+first success), and once a week (below) newer builds of held packages.
 
 ## Reboots
 

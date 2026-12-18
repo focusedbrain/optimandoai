@@ -77,12 +77,15 @@ def explanation(inv: Inventory, me: HostEntry) -> list[str]:
     ]
 
 
-SEND_FAILURE_HELP = (
-    "Usual causes: sending from an outside program (SMTP) is not switched on at the provider (at some "
-    "providers the switch is named POP3/IMAP); a wrong password; the sender differs from the login; "
-    "two-factor login is on for the mailbox (use an app password). Fix it at the provider, or give the "
-    "answers again with hostctl alert-setup; hostctl alert-test sends another test alert."
-)
+SEND_FAILURE_NEXT = ("Fix it, then send another test alert: hostctl alert-test (hostctl alert-setup gives the "
+                     "mailbox answers again).")
+
+
+def failure_lines(detail: str) -> list[str]:
+    """A failed test alert: the step that failed (first line of the sender's output), its usual
+    cause (the sender's second line), and what to do next."""
+    lines = detail.splitlines() or ["(no output)"]
+    return [f"[FAIL] test alert could not be sent: {lines[0]}", *lines[1:], SEND_FAILURE_NEXT]
 
 
 def ask_answers(host: Host, inv: Inventory, me: HostEntry) -> dict | None:
@@ -164,7 +167,8 @@ def send(host: Host, inv: Inventory, me: HostEntry, subject: str, body: str) -> 
     r = host.run_as(USER, ["/usr/bin/python3", "-I", sender], json.dumps(message), timeout=120)
     if r.ok:
         return True, "sent"
-    return False, (r.out or r.err).strip().splitlines()[-1][:200] if (r.out or r.err).strip() else f"exit {r.rc}"
+    text = (r.out or r.err).strip()
+    return False, "\n".join(l[:600] for l in text.splitlines()[-2:]) if text else f"exit {r.rc}"
 
 
 def event(host: Host, inv: Inventory, me: HostEntry, severity: str, key: str, text: str) -> bool:
@@ -172,7 +176,7 @@ def event(host: Host, inv: Inventory, me: HostEntry, severity: str, key: str, te
     ok, detail = send(host, inv, me, f"[hostctl {me.short}] {severity}: {key}",
                       f"[{severity}] {key}: {text}\n\nSent by {me.name} itself (hostctl).\n")
     if not ok:
-        host.say(f"alert {key} could not be sent: {detail}")
+        host.say(f"alert {key} could not be sent: {detail.splitlines()[0]}")
     return ok
 
 
@@ -227,5 +231,5 @@ def process(host: Host, inv: Inventory, me: HostEntry, current: dict, now: float
         st.pop("failed_at", None)
     else:
         st["failed_at"] = now
-        host.say(f"alert mail could not be sent ({detail}); tried again in 5 minutes")
+        host.say(f"alert mail could not be sent ({detail.splitlines()[0]}); tried again in 5 minutes")
     write_json(host, st, paths.ALERT_STATE_FILE, "alert state")

@@ -50,6 +50,9 @@ def cmd_check(host: Host, args) -> int:
     if inv is None:
         return 1
     print_report(host, rep)
+    if me is not None:
+        for line in firewall.provider_lines(inv, me):
+            host.say(line)
     return 1 if rep.failures else 0
 
 
@@ -81,6 +84,8 @@ def cmd_apply(host: Host, args) -> int:
         host.say("the alert mailbox is not set up yet: the real run asks for it before its plan")
     plan.show(host, changes, commit_line)
     if args.dry_run:
+        for line in firewall.provider_lines(inv, me):
+            host.say(line)
         host.say("dry run: nothing was changed")
         return 0
     if changes and not plan.confirm(host, me.name):
@@ -104,11 +109,12 @@ def cmd_apply(host: Host, args) -> int:
     if answers:
         sent, detail = alerts.send(host, inv, me, f"[hostctl {me.short}] info: alert channel set up",
                                    f"{me.name} sends its own alerts from now on (hostctl).\n")
-        host.say(f"[ok] test alert sent to {answers['to']}: check that it arrived" if sent
-                 else f"[FAIL] test alert could not be sent: {detail}")
-        if not sent:
-            host.say(alerts.SEND_FAILURE_HELP)
+        for line in ([f"[ok] test alert sent to {answers['to']}: check that it arrived"] if sent
+                     else alerts.failure_lines(detail)):
+            host.say(line)
         ok = ok and sent
+    for line in firewall.provider_lines(inv, me):
+        host.say(line)
     host.say("apply done" if ok else "apply finished with a problem (see above)")
     return 0 if ok else 1
 
@@ -161,9 +167,8 @@ def cmd_alert_test(host: Host, args) -> int:
     if me is None:
         return 1
     sent, detail = alerts.send(host, inv, me, f"[hostctl {me.short}] info: test", f"Test alert from {me.name}.\n")
-    host.say("[ok] test alert sent" if sent else f"[FAIL] test alert could not be sent: {detail}")
-    if not sent:
-        host.say(alerts.SEND_FAILURE_HELP)
+    for line in ["[ok] test alert sent"] if sent else alerts.failure_lines(detail):
+        host.say(line)
     return 0 if sent else 1
 
 
