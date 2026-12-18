@@ -180,13 +180,20 @@ class BaseHost(FakeHost):
     def interactive(self):
         return self.tty
 
+    def _reply(self):
+        """The next reply; a KeyboardInterrupt in the list is Ctrl+C at that question."""
+        r = self.replies.pop(0) if self.replies else ""
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
     def ask(self, prompt):
         self.lines.append(f"<ask> {prompt}")
-        return self.replies.pop(0) if self.replies else ""
+        return self._reply()
 
     def ask_secret(self, prompt):
         self.lines.append(f"<ask-secret> {prompt}")
-        return self.replies.pop(0) if self.replies else ""
+        return self._reply()
 
     def now(self):
         return self.clock
@@ -247,4 +254,5 @@ def fresh(name: str = "out1.b3ap.com", inv_doc: dict | None = None) -> BaseHost:
     return BaseHost(name, inv_doc)
 
 
-ALERT_REPLIES = ["alerts-out1@mailbox.example", "", "ops@elsewhere.example", "pw-for-this-host", "pw-for-this-host"]
+# login, "only for alerts?", sender (Enter: the login), receiving address, password twice
+ALERT_REPLIES = ["alerts-out1@mailbox.example", "yes", "", "ops@elsewhere.example", "pw-for-this-host", "pw-for-this-host"]

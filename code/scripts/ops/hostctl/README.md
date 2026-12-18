@@ -31,7 +31,7 @@ done by hand on the host.
 | Command | What it does |
 |---|---|
 | `hostctl check [--host NAME]` | Read-only. One line per finding (`[ok]`, `[info]`, `[WARN]`, `[FAIL]`, `[QUESTION]`); questions come last. Exit 0 or 1. |
-| `hostctl apply [--host NAME]` | `check`; then the alert mailbox questions (first run); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, and the outside check of port 22. |
+| `hostctl apply [--host NAME]` | `check`; then the alert mailbox explanation and questions (first run, see "The alert mailbox"); then **the plan**: every change, the tool commit (and the previous run's), what is restarted or reloaded. Nothing changes until you type the host's name. Then the changes, the firewall rule set as loaded, and the outside check of port 22. |
 | `hostctl apply --dry-run` | `check` and the plan; changes nothing. |
 | `hostctl confirm-ssh CODE` | Run from a second SSH session during `apply` (see below). |
 | `hostctl alert-setup`, `hostctl alert-test` | Ask the alert mailbox again (a new password); send one test alert. |
@@ -127,13 +127,45 @@ in a session other than the one running `apply`. Confirmed: the rule set becomes
 set (`/etc/hostctl/firewall.nft`, `hostctl-firewall.service`) and the revert is disarmed. Not
 confirmed within 10 minutes (or the run was cut off): the previous rule set is loaded again.
 
+## The alert mailbox
+
+Each host sends its own alerts to you by e-mail: a failed update, a reboot that is not possible,
+a full disk. It sends them from an alert mailbox, through the submission host named in the
+inventory (`alerts.smtp_host`). The first `hostctl apply` on a host explains this and then asks
+for the mailbox; `hostctl alert-setup` asks again later.
+
+**What it exposes.** The mailbox password is stored on the host, in
+`/etc/hostctl/alert-smtp-password`, readable by root only (file 0600, folder `/etc/hostctl` 0700).
+Whoever takes over the host can send mail from this mailbox and read what is in it.
+
+**So create a new mailbox, used for nothing else.** Never a personal or business mailbox, never
+one that receives password resets for other accounts. Give it a neutral address: no personal
+name, no company name, no host name. One mailbox can serve all your hosts.
+
+**What the mailbox needs at your provider:**
+- sending from an outside program allowed (SMTP; at some providers the switch is named POP3/IMAP);
+- login and sender the same address;
+- no two-factor login on it, or an app password instead (where the provider offers app
+  passwords, one per host lets you withdraw a single host).
+
+**The questions.** Login: the full address of the alert mailbox. Then hostctl asks once whether
+this is a mailbox created only for alerts; anything but `yes` stops before any change. Sender:
+preset with the login, Enter takes it over. Receiving address: where you read mail every day;
+this one may be a personal or business address, and no password is asked for it. Password: of
+the alert mailbox, typed twice, not shown. Ctrl+C at any question stops; nothing on the host has
+changed until you confirm the plan.
+
+**If the test alert fails**, the usual causes are: sending from an outside program not switched
+on at the provider, a wrong password, a sender that differs from the login, or two-factor login
+on the mailbox. Fix it at the provider or with `hostctl alert-setup`, then `hostctl alert-test`.
+
 ## Alerts
 
 Every host sends its own alerts directly, over SMTP submission at the provider in the
 inventory, as the user `hostctl-alert` (TLS always, certificate and host name verified, login
 only inside TLS). No host depends on another to report its own state. The password is asked on
-the host, kept only there, and never copied between hosts: use one password per host where the
-provider allows it. Sender and receiving address may not be in our own domains.
+the host, kept only there, and never copied between hosts. Sender and receiving address may not
+be in our own domains.
 
 On change, not every minute: a new or worse condition is sent at once; while it lasts it is
 repeated at most every 6 hours; when it is over one "recovered" message follows. An information

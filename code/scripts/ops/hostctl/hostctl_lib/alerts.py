@@ -1,9 +1,9 @@
 """Alerts: every host sends its own, directly, to a mailbox outside our servers.
 
 No host depends on another to report its own state. The mailbox is asked on each host (login,
-sender, receiving address, password); the password is asked on that host, kept there in a
-root-only file, and never copied to another host. One password per host where the provider
-offers it.
+sender, receiving address, password), after an explanation of what it exposes and a confirmation
+that it is a mailbox made only for alerts; the password is kept on that host in a root-only file
+and never copied to another host. One mailbox can serve all hosts.
 
 Alerts go out on change, not every minute:
 - a new condition, or one that got worse, is sent at once;
@@ -48,25 +48,85 @@ def _outside(addr: str, own: set[str]) -> str | None:
     return None
 
 
+def explanation(inv: Inventory, me: HostEntry) -> list[str]:
+    """What the operator reads before the first question: what the mailbox is for, what it
+    exposes, and what to create at the provider. Provider-neutral."""
+    a = inv.alerts
+    return [
+        f"--- the alert mailbox of {me.name} (asked on this host only, never copied to another host)",
+        "This host sends its own alerts by e-mail to you, the operator: a failed update, a reboot that",
+        "is not possible, a full disk. It sends them from an alert mailbox, through the submission host",
+        f"in the inventory: {a.smtp_host}, port {a.smtp_port} ({a.tls} TLS).",
+        "",
+        "The password of this mailbox is stored on this host, in",
+        f"{PASSWORD_FILE}, readable by root only (file 0600, folder {paths.ETC} 0700).",
+        "Whoever takes over this host can send mail from this mailbox and read what is in it.",
+        "",
+        "Therefore create a new mailbox, used for nothing else:",
+        "  - never a personal or business mailbox, never one that receives password resets for",
+        "    other accounts;",
+        "  - a neutral address: no personal name, no company name, no host name.",
+        "At the provider the mailbox needs:",
+        "  - sending from an outside program allowed (SMTP; at some providers the switch is named",
+        "    POP3/IMAP);",
+        "  - login and sender the same address;",
+        "  - no two-factor login on it, or an app password for this host instead.",
+        "One mailbox can serve all your hosts.",
+        "",
+        "Ctrl+C stops here; nothing on this host has changed.",
+    ]
+
+
+SEND_FAILURE_HELP = (
+    "Usual causes: sending from an outside program (SMTP) is not switched on at the provider (at some "
+    "providers the switch is named POP3/IMAP); a wrong password; the sender differs from the login; "
+    "two-factor login is on for the mailbox (use an app password). Fix it at the provider, or give the "
+    "answers again with hostctl alert-setup; hostctl alert-test sends another test alert."
+)
+
+
 def ask_answers(host: Host, inv: Inventory, me: HostEntry) -> dict | None:
-    """The alert mailbox of this host. Returns None when the author gives up."""
+    """The alert mailbox of this host. Returns None when the operator stops or an answer is refused;
+    nothing is written here (config_changes() does that, later, in the plan)."""
+    try:
+        return _ask(host, inv, me)
+    except KeyboardInterrupt:
+        host.say("")
+        host.say("stopped; nothing on this host has changed")
+        return None
+
+
+def _ask(host: Host, inv: Inventory, me: HostEntry) -> dict | None:
     own = inv.own_domains()
-    host.say(f"--- alert mailbox of {me.name} (asked on this host only, never copied to another host)")
-    host.say(f"Submission host from the inventory: {inv.alerts.smtp_host}:{inv.alerts.smtp_port} ({inv.alerts.tls} TLS).")
+    for line in explanation(inv, me):
+        host.say(line)
+    host.say("")
+    host.say("Login: the full address of the alert mailbox.")
     user = host.ask("Login of the alert mailbox: ")
     if not user:
         return None
-    sender = host.ask(f"Sender address of alert mails [{user}]: ") or user
+    if host.ask("Is this a mailbox created only for alerts? (yes/no): ").strip().lower() != "yes":
+        host.say("[FAIL] stopped: the alert mailbox must be a new one, used for nothing else. Its password "
+                 "stays on this host, and whoever takes over the host can send mail from it and read it. "
+                 "Create one as described above and run again. Nothing on this host has changed.")
+        return None
+    host.say("Sender: preset with the login; Enter takes it over.")
+    sender = host.ask(f"Sender address [{user}]: ") or user
     why = _outside(sender, own)
     if why:
         host.say(f"[FAIL] sender {sender}: {why}")
         return None
+    if sender != user:
+        host.say("[note] the sender differs from the login; most providers refuse to send such mail")
+    host.say("Receiving address: where you read mail every day. This one may be a personal or business "
+             "address; no password is asked for it.")
     rcpt = host.ask("Receiving address for alerts: ")
     why = _outside(rcpt, own)
     if why:
         host.say(f"[FAIL] receiving address {rcpt}: {why}")
         return None
-    pw = host.ask_secret(f"Password of the alert mailbox for {me.name} (not shown; use one per host if the provider allows): ")
+    host.say("Password: of the alert mailbox, typed twice, not shown.")
+    pw = host.ask_secret("Password of the alert mailbox: ")
     if not pw or "\n" in pw:
         host.say("[FAIL] no password given")
         return None

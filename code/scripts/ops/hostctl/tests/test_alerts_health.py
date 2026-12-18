@@ -79,8 +79,68 @@ class AlertTest(unittest.TestCase):
 
     def test_two_different_passwords_stop(self):
         h, inv, me = ready()
-        h.replies = ["a@mailbox.example", "", "ops@elsewhere.example", "one", "two"]
+        h.replies = ["a@mailbox.example", "yes", "", "ops@elsewhere.example", "one", "two"]
         self.assertIsNone(alerts.ask_answers(h, inv, me))
+        self.assertIn("[FAIL] the two passwords differ", "\n".join(h.lines))
+
+    def test_the_explanation_comes_before_the_first_question(self):
+        h, inv, me = ready()
+        h.replies = ["a@mailbox.example", "yes", "", "ops@elsewhere.example", "pw", "pw"]
+        self.assertIsNotNone(alerts.ask_answers(h, inv, me))
+        first = next(i for i, l in enumerate(h.lines) if l.startswith("<ask"))
+        before = "\n".join(h.lines[:first])
+        for part in ("sends its own alerts by e-mail to you, the operator: a failed update, a reboot",
+                     "smtp.mailbox.example, port 465 (implicit TLS)",
+                     "stored on this host, in", f"{alerts.PASSWORD_FILE}, readable by root only (file 0600, folder /etc/hostctl 0700)",
+                     "Whoever takes over this host can send mail from this mailbox and read what is in it",
+                     "create a new mailbox, used for nothing else", "never a personal or business mailbox",
+                     "receives password resets", "no personal name, no company name, no host name",
+                     "sending from an outside program allowed (SMTP", "POP3/IMAP", "login and sender the same address",
+                     "no two-factor login on it, or an app password", "One mailbox can serve all your hosts",
+                     "Ctrl+C stops here; nothing on this host has changed", "Login: the full address of the alert mailbox."):
+            self.assertIn(part, before)
+        self.assertEqual(h.lines[first], "<ask> Login of the alert mailbox: ")
+        self.assertEqual(h.lines[first + 1], "<ask> Is this a mailbox created only for alerts? (yes/no): ")
+
+    def test_each_question_has_its_help_line(self):
+        h, inv, me = ready()
+        h.replies = ["a@mailbox.example", "yes", "", "ops@elsewhere.example", "pw", "pw"]
+        alerts.ask_answers(h, inv, me)
+        out = "\n".join(h.lines)
+        for help_line, prompt in (("Sender: preset with the login; Enter takes it over.", "<ask> Sender address [a@mailbox.example]: "),
+                                  ("Receiving address: where you read mail every day. This one may be a personal or "
+                                   "business address; no password is asked for it.", "<ask> Receiving address for alerts: "),
+                                  ("Password: of the alert mailbox, typed twice, not shown.", "<ask-secret> Password of the alert mailbox: ")):
+            self.assertEqual(h.lines[h.lines.index(prompt) - 1], help_line)
+        self.assertIn("<ask-secret> The same password again: ", out)
+        self.assertNotIn("[note]", out)
+
+    def test_enter_at_the_sender_takes_the_login(self):
+        h, inv, me = ready()
+        h.replies = ["a@mailbox.example", "yes", "", "ops@elsewhere.example", "pw", "pw"]
+        self.assertEqual(alerts.ask_answers(h, inv, me),
+                         {"user": "a@mailbox.example", "from": "a@mailbox.example", "to": "ops@elsewhere.example", "password": "pw"})
+        h.lines.clear()
+        h.replies = ["a@mailbox.example", "yes", "b@mailbox.example", "ops@elsewhere.example", "pw", "pw"]
+        self.assertEqual(alerts.ask_answers(h, inv, me)["from"], "b@mailbox.example")
+        self.assertIn("[note] the sender differs from the login", "\n".join(h.lines))
+
+    def test_only_yes_goes_on_after_the_alerts_only_question(self):
+        for answer in ("no", "", "y", "maybe"):
+            h, inv, me = ready()
+            h.replies = ["a@mailbox.example", answer, "", "ops@elsewhere.example", "pw", "pw"]
+            self.assertIsNone(alerts.ask_answers(h, inv, me), answer)
+            self.assertIn("[FAIL] stopped: the alert mailbox must be a new one, used for nothing else", "\n".join(h.lines))
+            self.assertEqual(h.replies, ["", "ops@elsewhere.example", "pw", "pw"], "asked on after the confirmation")
+        h, inv, me = ready()
+        h.replies = ["a@mailbox.example", " YES ", "", "ops@elsewhere.example", "pw", "pw"]
+        self.assertIsNotNone(alerts.ask_answers(h, inv, me))
+
+    def test_ctrl_c_at_a_question_stops_without_a_traceback(self):
+        h, inv, me = ready()
+        h.replies = ["a@mailbox.example", "yes", "", "ops@elsewhere.example", KeyboardInterrupt()]
+        self.assertIsNone(alerts.ask_answers(h, inv, me))
+        self.assertEqual(h.lines[-1], "stopped; nothing on this host has changed")
 
 
 class RebootTest(unittest.TestCase):

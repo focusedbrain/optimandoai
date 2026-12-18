@@ -105,7 +105,9 @@ def cmd_apply(host: Host, args) -> int:
         sent, detail = alerts.send(host, inv, me, f"[hostctl {me.short}] info: alert channel set up",
                                    f"{me.name} sends its own alerts from now on (hostctl).\n")
         host.say(f"[ok] test alert sent to {answers['to']}: check that it arrived" if sent
-                 else f"[FAIL] test alert could not be sent: {detail} (hostctl alert-test after fixing it)")
+                 else f"[FAIL] test alert could not be sent: {detail}")
+        if not sent:
+            host.say(alerts.SEND_FAILURE_HELP)
         ok = ok and sent
     host.say("apply done" if ok else "apply finished with a problem (see above)")
     return 0 if ok else 1
@@ -160,6 +162,8 @@ def cmd_alert_test(host: Host, args) -> int:
         return 1
     sent, detail = alerts.send(host, inv, me, f"[hostctl {me.short}] info: test", f"Test alert from {me.name}.\n")
     host.say("[ok] test alert sent" if sent else f"[FAIL] test alert could not be sent: {detail}")
+    if not sent:
+        host.say(alerts.SEND_FAILURE_HELP)
     return 0 if sent else 1
 
 

@@ -271,9 +271,52 @@ class ApplyTest(unittest.TestCase):
 
     def test_alert_addresses_in_our_own_domains_stop_before_any_change(self):
         h = fresh()
-        self.assertEqual(apply(h, replies=["alerts@b3ap.com", "", "ops@elsewhere.example"]), 1)
+        self.assertEqual(apply(h, replies=["alerts@b3ap.com", "yes", "", "ops@elsewhere.example"]), 1)
         self.assertIn("b3ap.com is one of our own domains", text(h))
         self.assertEqual(h.changes, [])
+
+    def test_no_at_the_alerts_only_question_stops_before_any_change(self):
+        h = fresh()
+        self.assertEqual(apply(h, replies=["alerts-out1@mailbox.example", "no"]), 1)
+        out = text(h)
+        self.assertLess(out.index("Therefore create a new mailbox, used for nothing else"),
+                        out.index("<ask> Login of the alert mailbox: "))
+        self.assertIn("[FAIL] stopped: the alert mailbox must be a new one, used for nothing else", out)
+        self.assertIn("apply stopped before any change: every host needs its alert mailbox", out)
+        self.assertNotIn("--- plan for this run", out)
+        self.assertEqual(h.changes, [])
+        self.assertFalse(alerts.configured(h))
+
+    def test_ctrl_c_at_the_questions_stops_before_any_change(self):
+        h = fresh()
+        self.assertEqual(apply(h, replies=["alerts-out1@mailbox.example", KeyboardInterrupt()]), 1)
+        self.assertIn("stopped; nothing on this host has changed", text(h))
+        self.assertEqual(h.changes, [])
+
+    def test_enter_at_the_sender_stores_the_login_as_sender(self):
+        h = fresh()
+        self.assertEqual(apply(h), 0, text(h))
+        cfg = json.loads(h.files[alerts.CONFIG_FILE])
+        self.assertEqual((cfg["user"], cfg["from"]), ("alerts-out1@mailbox.example", "alerts-out1@mailbox.example"))
+        self.assertIn("<ask> Sender address [alerts-out1@mailbox.example]: ", text(h))
+
+    def test_a_failed_test_alert_names_the_usual_causes(self):
+        h = fresh()
+        h.send_result = Result(1, "the provider answered 535\n")
+        self.assertEqual(apply(h), 1)
+        out = text(h)
+        self.assertIn("[FAIL] test alert could not be sent: the provider answered 535", out)
+        self.assertIn(alerts.SEND_FAILURE_HELP, out)
+        for cause in ("sending from an outside program (SMTP) is not switched on at the provider", "a wrong password",
+                      "the sender differs from the login", "two-factor login is on for the mailbox"):
+            self.assertIn(cause, alerts.SEND_FAILURE_HELP)
+        h.lines.clear()
+        self.assertEqual(run(h, "alert-test"), 1)
+        self.assertIn(alerts.SEND_FAILURE_HELP, text(h))
+        h.lines.clear()
+        h.send_result = Result(0)
+        self.assertEqual(run(h, "alert-test"), 0)
+        self.assertNotIn("Usual causes", text(h))
 
     def test_drifted_ssh_settings_get_a_tested_drop_in(self):
         h = fresh()
