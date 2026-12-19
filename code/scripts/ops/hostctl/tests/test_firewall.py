@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 import nftsim
 from basehost import SECOND_SSH, fresh, inventory, relay_inventory
@@ -58,7 +59,7 @@ class RenderTest(unittest.TestCase):
             self.assertTrue(r.says.endswith(".") and "\n" not in r.says, r.says)
             for line in r.nft:
                 self.assertIn(f"\t\t{line}\n", text)
-        self.assertEqual(len(rs), 13)
+        self.assertEqual(len(rs), 14)
 
 
 class OutboundTest(unittest.TestCase):
@@ -121,6 +122,61 @@ class OutboundTest(unittest.TestCase):
         p = dict(user="root", proto="tcp", dport=80, daddr=firewall.METADATA_V4)
         self.assertEqual(out(rules(cloud_init=True), **p), "accept")
         self.assertEqual(out(rules(cloud_init=False), **p), "reject")
+
+
+class LateReplyTest(unittest.TestCase):
+    """sshd's late replies to scanners the firewall no longer tracks: dropped before the log line.
+    The two kinds in1 logged on its first night: ACK FIN (conntrack: invalid) and ACK PSH (conntrack's
+    loose pickup: new)."""
+
+    SCANNER = "103.214.74.137"
+
+    def test_the_rule_and_its_place(self):
+        text = rules()
+        rule = '\t\ttcp sport 22 tcp flags & (fin|syn|rst|ack) != syn ct state { new, invalid } drop'
+        body = text.splitlines()
+        self.assertIn(rule, body)
+        output = body.index("\tchain output {")
+        self.assertEqual(body.index(rule), body.index("\t\tct state established,related accept", output) + 1)
+        self.assertLess(body.index(rule), next(i for i, l in enumerate(body) if "log prefix" in l))
+
+    def test_in1s_lines_are_dropped_without_a_log_line(self):
+        text = rules()
+        for flags, state in (({"ack", "fin"}, "invalid"), ({"ack", "psh"}, "new"), ({"ack"}, "new"),
+                             ({"ack", "rst"}, "invalid"), ({"rst"}, "invalid")):
+            p = dict(user="root", proto="tcp", sport=22, dport=32312, daddr=self.SCANNER, flags=flags, state=state)
+            self.assertEqual(out(text, **p), "drop", p)       # drop, not the log-and-reject at the end
+
+    def test_a_new_connection_always_reaches_the_log(self):
+        text = rules()
+        for user in OTHER_USERS:
+            for sport in (22, 40000):                           # even from port 22, a SYN is a new connection
+                p = dict(user=user, proto="tcp", sport=sport, dport=4444, daddr=self.SCANNER, flags={"syn"}, state="new")
+                self.assertEqual(out(text, **p), "reject", p)
+        refused = [
+            dict(user="www-data", proto="tcp", sport=40000, dport=443, daddr=SOMEWHERE4, flags={"ack", "psh"}, state="new"),
+            dict(user="root", proto="tcp", sport=2222, dport=4444, daddr=SOMEWHERE4, flags={"ack"}, state="invalid"),
+            dict(user="root", proto="udp", sport=22, dport=4444, daddr=SOMEWHERE4, state="new"),
+            dict(user="root", proto="tcp", sport=22, dport=4444, daddr=SOMEWHERE6, family=6, flags={"syn"}, state="new"),
+        ]
+        for p in refused:
+            self.assertEqual(out(text, **p), "reject", p)
+        # replies of connections that are tracked are accepted before, as always
+        self.assertEqual(out(text, user="root", proto="tcp", sport=22, dport=32312, daddr=self.SCANNER,
+                             flags={"ack", "psh"}, state="established"), "accept")
+
+    def test_a_role_that_listens_on_25_gets_the_same_rule_for_25(self):
+        inv = inventory(alerts={"smtp_host": "smtp.mailbox.example", "smtp_port": 587, "tls": "starttls"})
+        me = inv.host("pack1.b3ap.com")
+        listening = [("TCP", 22, "SSH"), ("TCP", 25, "mail from other servers"), ("ICMP and ICMPv6", None, "ping")]
+        with mock.patch.object(firewall, "inbound_ports", return_value=listening):
+            text = firewall.render(inv, me)
+            self.assertEqual(firewall.listening_tcp_ports(inv, me), [22, 25])
+        self.assertIn("tcp sport { 22, 25 } tcp flags & (fin|syn|rst|ack) != syn ct state { new, invalid } drop", text)
+        self.assertEqual(out(text, user="postfix", proto="tcp", sport=25, dport=51000, daddr=self.SCANNER,
+                             flags={"ack", "psh"}, state="new"), "drop")
+        self.assertEqual(out(text, user="postfix", proto="tcp", sport=40000, dport=25, daddr=self.SCANNER,
+                             flags={"syn"}, state="new"), "reject")
 
 
 class ProviderTest(unittest.TestCase):

@@ -40,6 +40,7 @@ REFILL_S = 3600
 KEEP_S = 7 * 86400         # a quiet destination is forgotten after this; it is new again then
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 _FIELD = re.compile(r"\b([A-Z]+)=(\S*)")
+_TCP_FLAGS = {"SYN", "ACK", "FIN", "RST", "PSH", "URG", "ECE", "CWR"}
 
 
 # --- the known list, as apply writes it -------------------------------------------------------
@@ -69,7 +70,8 @@ def read_known(host: Host) -> tuple[list[KnownDrop], str | None]:
 
 # --- reading the log ----------------------------------------------------------------------------
 def parse(message: str) -> dict | None:
-    """One drop line: uid (None when not logged), proto, dst, port (None for ICMP), icmp type."""
+    """One drop line: uid (None when not logged), proto, dst, port (None for ICMP), icmp type, and for
+    TCP the source port and the flags."""
     at = message.find(firewall.DROP_LOG)
     if at < 0:
         return None
@@ -79,8 +81,19 @@ def parse(message: str) -> dict | None:
         return None
     proto = f["PROTO"].lower()
     port = int(f["DPT"]) if f.get("DPT", "").isdigit() else None
-    return {"uid": f.get("UID") or None, "proto": proto, "dst": f["DST"], "port": port,
-            "icmp": f.get("TYPE") if proto.startswith("icmp") else None}
+    d = {"uid": f.get("UID") or None, "proto": proto, "dst": f["DST"], "port": port,
+         "icmp": f.get("TYPE") if proto.startswith("icmp") else None}
+    if proto == "tcp":
+        d["sport"] = int(f["SPT"]) if f.get("SPT", "").isdigit() else None
+        d["flags"] = sorted(_TCP_FLAGS & set(text.split()))
+    return d
+
+
+def late_reply(d: dict, listening: list[int]) -> bool:
+    """A late reply of a server on this host to a connection the firewall no longer tracks: from a
+    listening TCP port, without SYN. The rule set drops these before the log (firewall.late_replies_rule);
+    lines from before that rule are ignored here the same way. Never a connection this host opened."""
+    return d["proto"] == "tcp" and d.get("sport") in listening and "SYN" not in d.get("flags", ["SYN"])
 
 
 def _journal(host: Host, st: dict, now: float) -> tuple[list[tuple[float, dict]], str | None, str | None]:
@@ -167,7 +180,10 @@ def check(host: Host, inv: Inventory, me: HostEntry, now: float) -> tuple[str, s
 
     groups: dict = st.setdefault("groups", {})
     names: dict = {}
+    listening = firewall.listening_tcp_ports(inv, me)
     for t, d in drops:
+        if late_reply(d, listening):
+            continue
         user = _user(host, d["uid"], names)
         if any(k.matches(user, d["uid"] or "?", d["proto"], d["dst"], d["port"]) for k in known):
             continue

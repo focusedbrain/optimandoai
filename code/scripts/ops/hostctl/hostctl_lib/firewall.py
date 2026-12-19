@@ -81,6 +81,27 @@ def _and(items) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + f" and {items[-1]}"
 
 
+def listening_tcp_ports(inv: Inventory, me: HostEntry) -> list[int]:
+    """The TCP ports this host accepts connections on (22; the roles add theirs)."""
+    return sorted({port for proto, port, _ in inbound_ports(inv, me) if proto == "TCP" and port})
+
+
+# A late reply of a server on this host (sshd answering a scanner that is gone) to a connection
+# conntrack no longer tracks: from a listening port, never a SYN, conntrack state invalid (a FIN)
+# or new (an ACK that conntrack's loose pickup takes up as a new connection). The first packet of
+# every connection this host opens is a SYN alone, so it never matches and always reaches the log.
+LATE_REPLY_FLAGS = "tcp flags & (fin|syn|rst|ack) != syn"
+
+
+def late_replies_rule(inv: Inventory, me: HostEntry) -> OutRule:
+    ports = listening_tcp_ports(inv, me)
+    return OutRule((f"tcp sport {_set(ports)} {LATE_REPLY_FLAGS} ct state {{ new, invalid }} drop",),
+                   f"Late replies from this host's listening ports (TCP {_and([str(p) for p in ports])}) to "
+                   "connections the firewall no longer tracks, such as sshd answering a scanner that has gone, are "
+                   "dropped without a log line; they never start with SYN, and every connection this host opens "
+                   "does, so those always reach the log.")
+
+
 def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRule]:
     """Everything this host may send, in order. Policy drop; the last rules log and reject."""
     port = inv.alerts.smtp_port
@@ -92,6 +113,7 @@ def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRul
         OutRule(("ct state established,related accept",),
                 "Replies to connections this host accepted (SSH) and to the ones allowed below, with their "
                 "ICMP errors, are allowed."),
+        late_replies_rule(inv, me),
         OutRule((f'meta skuid "{ALERT_USER}" tcp dport {port} accept comment "this host\'s alert mail"',),
                 f"The alert sender (user {ALERT_USER}) may reach TCP {port} at the alert mailbox provider; "
                 "no other user may use a mail port.",

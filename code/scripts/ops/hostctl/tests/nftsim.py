@@ -44,12 +44,27 @@ def _matches(tokens: list[str], p: dict) -> str | None:
                 return None
             i += 2
         elif t == "ct" and tokens[i + 1] == "state":
-            states, i = {tokens[i + 2]}, i + 3          # ct state a,b: a comma list without braces
-            while i < len(tokens) and tokens[i] == ",":
-                states.add(tokens[i + 1])
-                i += 2
+            if tokens[i + 2] == "{":
+                states, i = _take_set(tokens, i + 2)
+            else:
+                states, i = {tokens[i + 2]}, i + 3      # ct state a,b: a comma list without braces
+                while i < len(tokens) and tokens[i] == ",":
+                    states.add(tokens[i + 1])
+                    i += 2
             if p.get("state", "new") not in states:
                 return None
+        elif t == "tcp" and tokens[i + 1] == "flags":    # tcp flags & (a|b|c) != x
+            if tokens[i + 2] != "&" or tokens[i + 4] not in ("==", "!="):
+                raise ValueError(f"nftsim does not know {' '.join(tokens)}")
+            mask = set(tokens[i + 3].strip("()").split("|"))
+            want = set(tokens[i + 5].split("|"))
+            flags = p.get("flags", {"syn"}) if p["proto"] == "tcp" else None
+            if flags is None:
+                return None
+            same = (set(flags) & mask) == want
+            if same != (tokens[i + 4] == "=="):
+                return None
+            i += 6
         elif t == "meta" and tokens[i + 1] == "skuid":
             want = tokens[i + 2]
             user = p.get("user")

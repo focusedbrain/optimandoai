@@ -51,7 +51,8 @@ def bodies(h):
 
 class ParseTest(unittest.TestCase):
     def test_tcp_udp_icmp_ipv4_ipv6(self):
-        self.assertEqual(drops.parse(line()), {"uid": "0", "proto": "tcp", "dst": "203.0.113.5", "port": 4444, "icmp": None})
+        self.assertEqual(drops.parse(line()), {"uid": "0", "proto": "tcp", "dst": "203.0.113.5", "port": 4444, "icmp": None,
+                                               "sport": 40000, "flags": ["SYN"]})
         self.assertEqual(drops.parse(line("2001:db8::7", 53, uid="1000", proto="UDP", v6=True)),
                          {"uid": "1000", "proto": "udp", "dst": "2001:db8::7", "port": 53, "icmp": None})
         self.assertEqual(drops.parse(line("198.51.100.1", proto="ICMP")),
@@ -208,6 +209,59 @@ class AlertTest(unittest.TestCase):
         h.files[drops.STATE_FILE] = json.dumps(st).encode()
         self.assertIsNone(tick(h, inv, me, line()))
         self.assertEqual(len(h.sent), 1)
+
+
+class LateReplyTest(unittest.TestCase):
+    """The lines in1 logged on its first night, before the rule set dropped them: never alerted."""
+
+    IN1 = [
+        "hostctl-out-drop IN= OUT=eth0 SRC=37.114.32.25 DST=103.214.74.137 LEN=52 TOS=0x00 PREC=0x00 TTL=64 ID=0 DF "
+        "PROTO=TCP SPT=22 DPT=32312 WINDOW=501 RES=0x00 ACK FIN URGP=0",
+        "hostctl-out-drop IN= OUT=eth0 SRC=37.114.32.25 DST=103.214.74.137 LEN=88 TOS=0x00 PREC=0x00 TTL=64 ID=0 DF "
+        "PROTO=TCP SPT=22 DPT=17952 WINDOW=501 RES=0x00 ACK PSH URGP=0 UID=0 GID=0",
+    ]
+
+    def test_parse_keeps_source_port_and_flags(self):
+        d = drops.parse(self.IN1[0])
+        self.assertEqual((d["sport"], d["flags"]), (22, ["ACK", "FIN"]))
+        self.assertTrue(drops.late_reply(d, [22]))
+        self.assertFalse(drops.late_reply(drops.parse(line()), [22]))                  # SPT=40000
+        syn_from_22 = line().replace("SPT=40000", "SPT=22")
+        self.assertFalse(drops.late_reply(drops.parse(syn_from_22), [22]))             # a SYN: a new connection
+
+    def test_seven_lines_from_in1_are_no_alert_and_no_counter_gap(self):
+        h, inv, me = ready()
+        tick(h, inv, me)
+        tick(h, inv, me, *(self.IN1 * 3), self.IN1[0])
+        tick(h, inv, me)
+        h.clock += 2 * HOUR
+        tick(h, inv, me)
+        self.assertEqual(h.sent, [])
+
+    def test_the_first_run_ignores_them_in_the_7_days_it_reads_back(self):
+        h, inv, me = ready()
+        for n, m in enumerate(self.IN1 * 4):
+            h.journal.append((h.clock - 8 * HOUR + n * MIN, m))
+        tick(h, inv, me)
+        self.assertEqual(h.sent, [])
+
+    def test_a_new_connection_in_the_same_minute_still_alerts(self):
+        h, inv, me = ready()
+        tick(h, inv, me, *self.IN1, line("203.0.113.66", 6667))
+        self.assertEqual(len(h.sent), 1)
+        self.assertNotIn("103.214.74.137", bodies(h)[0])
+        self.assertIn("TCP to 203.0.113.66 port 6667", bodies(h)[0])
+
+    def test_port_25_once_the_mail_in_role_listens(self):
+        h, inv, me = ready()
+        smtp = self.IN1[1].replace("SPT=22", "SPT=25")
+        tick(h, inv, me, smtp)
+        self.assertEqual(len(h.sent), 1)                 # today nothing listens on 25: a refused packet like any
+        h, inv, me = ready()
+        with mock.patch.object(firewall, "inbound_ports",
+                               return_value=[("TCP", 22, "SSH"), ("TCP", 25, "mail from other servers")]):
+            tick(h, inv, me, smtp)
+        self.assertEqual(h.sent, [])
 
 
 class HealthTest(unittest.TestCase):

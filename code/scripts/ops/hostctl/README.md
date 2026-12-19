@@ -163,6 +163,15 @@ else; root could change the table, so the rules do not limit root beyond what is
 
 - Traffic inside the host (loopback, also to its own addresses), and replies to connections the
   host accepted (SSH) or opened under the rules below.
+- **Late replies, dropped without a log line**: a server on the host answering a connection the
+  firewall no longer tracks, typically sshd answering a scanner that has gone (`ACK FIN`,
+  `ACK PSH` from port 22). The match: `tcp sport { listening ports } tcp flags & (fin|syn|rst|ack)
+  != syn ct state { new, invalid } drop`. `ct state invalid` alone is not enough: conntrack takes
+  up a lone ACK as a new connection (its default loose pickup), so the `ACK PSH` kind is "new".
+  The rule never swallows a connection the host opens: that always starts with a SYN alone, and
+  goes on to the log, from any user and any port. The listening ports come from the inbound rules,
+  so a role that listens (25 on the incoming mail host, 443 on the relay) gets the same rule for
+  its port.
 - The alert sender (user `hostctl-alert`) to the inventory's submission port (587 or 465).
   **No other mail port is open, for no user**: TCP 25 outbound comes only with the mail role on
   the outgoing mail host.
@@ -294,6 +303,9 @@ run (by journal cursor; its first run reads back 7 days), groups them by user an
 - one mail per run, at most 4 in a row, then one an hour, so that a scan of many destinations
   does not use up the alert mailbox's daily limit; a new user always goes out, with everything
   that waited. Nothing is dropped while it waits.
+
+Late replies from a listening port without SYN (above) are never alerted, also when they were
+logged before the rule set dropped them.
 
 The first such alert after a rule set was loaded says so: a unit of the image that the outbound
 rules do not allow (a daily or weekly timer) shows up there.
