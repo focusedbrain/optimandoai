@@ -12,8 +12,9 @@ import re
 from basehost import TOOL, BaseHost, doc
 from hostctl_lib import paths, relay
 from aptpolicy import ubuntu_policy
+from prereq import Prerequisites
 from hostctl_lib.relay_checks import STATE_FILE
-from hostctl_lib.system import Result
+from hostctl_lib.system import HostError, Result
 
 MAIN_IP = "198.51.100.77"
 MAIN_WG = "M" * 42 + "A="
@@ -51,7 +52,7 @@ PINNED = {"postgresql-18": "18.7-1.pgdg26.04+1", "postgresql-client-18": "18.7-1
           "libpq5": "18.7-1.pgdg26.04+1", "patroni": "4.1.5-1.pgdg26.04+1", "pgbackrest": "2.60.1-1.pgdg26.04+1"}
 
 
-class RelayHost(BaseHost):
+class RelayHost(Prerequisites, BaseHost):
     """out1 after the base role's packages: the pinned relay packages are in place (step 2 has its own tests)."""
 
     def __init__(self, inv_doc: dict | None = None):
@@ -64,6 +65,8 @@ class RelayHost(BaseHost):
             "etcd": {"version": pins.ETCD_VERSION, "sha256": pins.ETCD_SHA256["amd64"], "user_created": True},
         }).encode()
         self.files[relay.NGINX_DEFAULT] = b"server { listen 80 default_server; }\n"
+        self.installed |= set(PINNED) | {"postgresql-common", "python3-etcd"}     # step 2 has run
+        self.installed_files()
         self.dns_records[("relay.optirando.com", "A")] = [("relay.optirando.com", "A", "198.51.100.200")]
         self.input_log: list = []
         self.pg_log: list = []
@@ -110,7 +113,23 @@ class RelayHost(BaseHost):
 
     def change_input(self, argv, data, what, timeout=1800):
         self.changes.append(("input", tuple(argv)))
+        stop = self._stop_here(tuple(argv))
+        if stop:
+            raise HostError(f"{what} failed (exit 1): {stop.err}")
         return super().change_input(argv, data, what, timeout)
+
+    # --- a run stopped at its n-th command (stop_at = n, counted from 0; None: no stop) -----------
+    stop_at: int | None = None
+
+    def _stop_here(self, a: tuple) -> Result | None:
+        if self.stop_at is None:
+            return None
+        if self.stop_at == 0:
+            self.stop_at = None
+            self.stopped_at = a
+            return Result(1, "", "stopped here by the test")
+        self.stop_at -= 1
+        return None
 
     def ask_secret(self, prompt):
         if "from your paper" in prompt:
@@ -121,6 +140,8 @@ class RelayHost(BaseHost):
 
     # --- the database as user postgres ----------------------------------------------------------------
     def run_as(self, user, argv, stdin, timeout=120):
+        if not self._user_known(user):
+            return Result(127, "", f"no user {user}")
         if user != "postgres":
             return super().run_as(user, argv, stdin, timeout)
         self.pg_log.append((list(argv), stdin))
@@ -146,12 +167,19 @@ class RelayHost(BaseHost):
         if list(argv[:1]) == ["touch"]:
             self.mtimes[argv[1]] = self.clock
             return Result(0)
+        if list(argv[:5]) == ["systemctl", "show", "-p", "NeedDaemonReload", "--value"]:
+            return Result(0, "yes\n" if self.need_daemon_reload(argv[5]) else "no\n")
         return super().run(argv, env, timeout)
 
     def _effect(self, a: tuple) -> Result:
         for n in range(len(a), 0, -1):
             if a[:n] in self.fail_changes:
                 return self.fail_changes[a[:n]]
+        refused = self.prerequisite_error(a) or self._stop_here(a)
+        if refused:
+            return refused
+        if a[:2] == ("install", "-d"):
+            self.dirs.add(a[-1])
         if a[0] == "useradd" and "wrdesk-relay" in a:
             self.answers[("getent", "passwd", "wrdesk-relay")] = Result(0, "wrdesk-relay:x:51249:51249::/nonexistent:/usr/sbin/nologin\n")
             self.answers[("getent", "passwd", "51249")] = self.answers[("getent", "passwd", "wrdesk-relay")]
@@ -165,6 +193,8 @@ class RelayHost(BaseHost):
             self.answers[("losetup", "-j")] = Result(0, "")
         elif a[0] == "fallocate":
             self.files[a[-1]] = b""
+        elif a[:2] == ("mv", "-T"):
+            self.files[a[3]] = self.files.pop(a[2])
         elif a[0] == "mount":
             self.answers[("findmnt",)] = Result(0, relay.MOUNT + "\n")
         elif a[0] == "umount":
@@ -186,6 +216,9 @@ class RelayHost(BaseHost):
             if a[1] != "enable" or "--now" in a:
                 for u in units:
                     self.answers[("systemctl", "is-active", u)] = Result(0, "active\n")
+                    if u == relay.UNIT_VOLUME:          # its ExecStart: hostctl relay-volume open
+                        self.files[relay.MAPPER] = b""
+                        self.answers[("findmnt",)] = Result(0, relay.MOUNT + "\n")
                     if u == relay.UNIT_PATRONI:
                         self.http["http://127.0.0.1:8008/primary"] = (200, {"role": "primary"})
                     if u == relay.UNIT_RELAY:
@@ -202,7 +235,7 @@ def relay_host(**relay_over) -> RelayHost:
     return RelayHost(relay_doc(**relay_over) if relay_over else None)
 
 
-class MainHost(BaseHost):
+class MainHost(Prerequisites, BaseHost):
     """main: Ubuntu 24.04 with Plesk, behind Cloudflare; hostctl knows it as main.invalid."""
 
     def __init__(self):

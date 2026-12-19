@@ -39,6 +39,12 @@ def relay_report(host: Host, inv: Inventory, me, args, f) -> Report:
     if not relay_checks.module_available(host, "wireguard"):
         rep.fail("WireGuard is not available in this kernel (module wireguard): the tunnel to main cannot be set up")
     rep.extend(offer_report(host))
+    vol, made = inv.relay.data_volume.file, relay.state(host).get("volume")
+    if made and not host.exists(vol):
+        rep.fail(relay.missing_volume_text(vol, made))
+    if host.exists(relay.partial_file(inv)):
+        rep.info(f"{relay.partial_file(inv)}: an unfinished volume of a stopped run; it never held data. The next "
+                 "run removes it after asking whether to create a new volume")
     local = link.read(host)
     if inv.with_role("main-link")[0].ipv4_asked:
         rep.info(f"main's address: {'kept on this host (' + link.LINK_FILE + ')' if local.get('main_ipv4') else 'asked by apply'}"

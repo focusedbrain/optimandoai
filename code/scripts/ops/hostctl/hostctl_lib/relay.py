@@ -36,7 +36,7 @@ import posixpath
 import secrets
 import time
 
-from . import dns, firewall, paths, pins, relay_packages
+from . import dns, firewall, paths, pins, relay_packages, services
 from .inventory import HostEntry, Inventory
 from .plan import Change
 from .relay_checks import STATE_FILE, read_state
@@ -295,20 +295,9 @@ def wg_key_change(host: Host, what_for: str) -> list[Change]:
 
 
 def wg_conf_changes(host: Host, text: str) -> list[Change]:
-    cur = _current(host, WG_CONF)
-    out = []
-    if cur != text:
-        def do() -> None:
-            host.make_dir(WG_DIR, 0o700, "WireGuard")
-            host.write_file(WG_CONF, text.encode(), 0o600, f"tunnel interface {IFACE}")
-            host.change(["systemctl", "enable", WG_UNIT], f"start {IFACE} at boot")
-            host.change(["systemctl", "restart", WG_UNIT], f"(re)start the tunnel interface {IFACE}")
-        out.append(Change(f"tunnel: {'write' if cur is None else 'update'} {WG_CONF} and (re)start {IFACE}", do,
-                          detail=text.rstrip("\n"), restarts=(WG_UNIT,)))
-    elif not _active(host, WG_UNIT):
-        out.append(Change(f"tunnel: start {IFACE}", lambda: host.change(["systemctl", "enable", "--now", WG_UNIT],
-                                                                       f"start {IFACE}")))
-    return out
+    out = services.settings_file(host, WG_UNIT, WG_CONF, text, 0o600, f"tunnel: interface {IFACE}", action="restart",
+                                 dir_mode=0o700)
+    return out + services.ensure(host, WG_UNIT, f"tunnel: interface {IFACE}", planned=out)
 
 
 def steps_before(host: Host, inv: Inventory, me: HostEntry, local: dict) -> list[Change]:
@@ -624,21 +613,6 @@ def backup_active(host: Host, inv: Inventory) -> bool:
     return b is not None and state(host).get("backup", {}).get("stanza") == b.signature()
 
 
-def _unit_file(host: Host, name: str, text: str, what: str, after=None, restarts=()) -> list[Change]:
-    path = f"{paths.UNIT_DIR}/{name}"
-    cur = _current(host, path)
-    if cur == text:
-        return []
-
-    def do() -> None:
-        host.write_file(path, text.encode(), 0o644, f"unit {name}")
-        host.change(["systemctl", "daemon-reload"], "reload systemd")
-        if after:
-            after()
-
-    return [Change(f"{'write' if cur is None else 'update'} unit {name}: {what}", do, restarts=tuple(restarts))]
-
-
 def _file(host: Host, path: str, text: str, mode: int, what: str, after=None, restarts=(), detail: bool = True,
           owner: str | None = None) -> list[Change]:
     cur = _current(host, path)
@@ -680,24 +654,73 @@ def secrets_changes(host: Host) -> list[Change]:
 
 def volume_changes(host: Host, inv: Inventory, local: dict) -> list[Change]:
     vol = inv.relay.data_volume
-    out = _unit_file(host, UNIT_VOLUME, volume_unit(inv), "opens the data volume at boot, retrying, never blocking "
-                     "the boot", after=lambda: host.change(["systemctl", "enable", UNIT_VOLUME], "open the volume at boot"))
+    out = services.unit_file(host, UNIT_VOLUME, volume_unit(inv), "opens the data volume at boot, retrying, never "
+                             "blocking the boot", action=None)     # never restarted: that would close it under the database
+    out += services.ensure(host, UNIT_VOLUME, "data volume", planned=out, start=False)
     if not host.exists(vol.file):
-        out.append(Change(f"data volume: create {vol.file} ({vol.size_gib} GiB, LUKS2), unlocked by main's key "
-                          f"release (thumbprint {local.get('tang_thp')}) and by a recovery passphrase printed once; "
-                          "the run waits until you have written it down", lambda: create_volume(host, inv, local)))
+        made = state(host).get("volume")
+        if made:
+            def refuse() -> None:
+                raise StepFailed(missing_volume_text(vol.file, made))
+            out.append(Change(f"data volume: {vol.file} is missing; hostctl makes no new one over it", refuse))
+            return out
+        out.append(Change(f"data volume: create a NEW, EMPTY {vol.file} ({vol.size_gib} GiB, LUKS2), unlocked by "
+                          f"main's key release (thumbprint {local.get('tang_thp')}) and by a recovery passphrase printed "
+                          "once; the run asks before it creates anything and waits until you have written the "
+                          "passphrase down", lambda: create_volume(host, inv, local)))
     elif not (volume_open(host) and mounted(host)):
         out.append(Change(f"data volume: open {vol.file} through main's key release and mount it on {MOUNT}",
                           lambda: host.change(["systemctl", "start", UNIT_VOLUME], "open the data volume", timeout=300)))
     return out
 
 
+NEW_VOLUME_ANSWER = "create a new volume"
+
+
+def partial_file(inv: Inventory) -> str:
+    return inv.relay.data_volume.file + ".partial"
+
+
+def missing_volume_text(file: str, made: dict) -> str:
+    at = made.get("created_at")
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(at)) if isinstance(at, (int, float)) else "earlier"
+    return (f"the data volume {file}, created by hostctl on {when}, is missing. hostctl makes no new, empty volume "
+            "over it: put the file back (it opens with main's key release or the recovery passphrase). Only to start "
+            "the relay empty on purpose: remove the entry \"volume\" from " + STATE_FILE + " and run apply again; it "
+            "asks before it creates anything")
+
+
+def _discard_partial(host: Host, inv: Inventory) -> None:
+    """A volume a stopped run began and never finished: it never held data, so it goes."""
+    part = partial_file(inv)
+    if not host.exists(part):
+        return
+    if mounted(host):
+        host.change(["umount", MOUNT], "unmount the unfinished volume")
+    if volume_open(host):
+        host.change(["cryptsetup", "close", DM_NAME], "close the unfinished volume")
+    loop = _loop_of(host, part)
+    if loop:
+        host.change(["losetup", "-d", loop], "detach the unfinished volume")
+    host.remove_file(part, "an unfinished volume of a stopped run (it never held data)")
+
+
 def create_volume(host: Host, inv: Inventory, local: dict) -> None:
+    """A new, empty volume, made under another name and renamed only once it is complete and main's
+    key release has opened it: a stopped run never leaves a half-made volume under the real name."""
     vol = inv.relay.data_volume
+    if host.exists(vol.file) or state(host).get("volume"):
+        raise StepFailed(missing_volume_text(vol.file, state(host).get("volume") or {}) if not host.exists(vol.file)
+                         else f"{vol.file} exists already; nothing was created")
     if not tang_answers(host, inv):
         raise StepFailed("the key release on main does not answer through the tunnel "
                          f"({tang_url(inv)}): run hostctl apply on main, check the Plesk firewall rule (hostctl check "
-                         "on main prints it), then run apply here again. Nothing was created")
+                         "on main prints it), then run apply again here. Nothing was created")
+    host.say(f"--- no data volume at {vol.file}, and hostctl has no record of one on this host.")
+    host.say(f"    The next lines create a NEW, EMPTY volume ({vol.size_gib} GiB) and print its recovery passphrase.")
+    if host.ask(f"Type '{NEW_VOLUME_ANSWER}' to create it, anything else stops: ").strip().lower() != NEW_VOLUME_ANSWER:
+        raise StepFailed("no new data volume was created (not confirmed)")
+    _discard_partial(host, inv)
     pp = passphrase()
     if not show_once(host, "RECOVERY PASSPHRASE of the relay's data volume",
                      pp, ["It opens the volume when main's key release cannot. It is not stored anywhere: not on this",
@@ -705,10 +728,11 @@ def create_volume(host: Host, inv: Inventory, local: dict) -> None:
                           f"Use: hostctl relay-volume open --passphrase"]):
         raise StepFailed("the recovery passphrase was not confirmed; nothing was created. Run apply again for a new one")
     tang = json.dumps({"url": tang_url(inv), "thp": local["tang_thp"]})
+    part = partial_file(inv)
     host.make_dir(posixpath.dirname(vol.file), 0o755, "relay data (the volume file itself is root's only)")
-    host.change(["fallocate", "-l", f"{vol.size_gib}G", vol.file], f"reserve {vol.size_gib} GiB for the volume")
-    host.change(["chmod", "0600", vol.file], "the volume file is root's only")
-    loop = host.change(["losetup", "--find", "--show", vol.file], "attach the volume file").out.strip()
+    host.change(["fallocate", "-l", f"{vol.size_gib}G", part], f"reserve {vol.size_gib} GiB for the volume")
+    host.change(["chmod", "0600", part], "the volume file is root's only")
+    loop = host.change(["losetup", "--find", "--show", part], "attach the volume file").out.strip()
     host.change_input(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", "--key-file", "-", loop], pp,
                       "format the volume (LUKS2), recovery passphrase in key slot 0")
     host.change_input(["clevis", "luks", "bind", "-d", loop, "-k", "-", "tang", tang], pp,
@@ -719,15 +743,21 @@ def create_volume(host: Host, inv: Inventory, local: dict) -> None:
     host.change(["mount", "-o", "noatime,nodev,nosuid,noexec", MAPPER, MOUNT], "mount the volume")
     host.change(["chown", "postgres:postgres", MOUNT], "the volume belongs to postgres")
     host.change(["chmod", "0700", MOUNT], "only postgres reads the volume")
-    # the key release must open it alone, as after a boot: close it and open it through Tang now
-    close_volume(host, inv)
-    if open_volume(host, inv, retry=False) != 0:
-        raise StepFailed("the volume was created, but main's key release did not open it again. It is closed; open "
-                         "it with hostctl relay-volume open --passphrase, check the tunnel, then run apply again")
-    host.change(["systemctl", "start", UNIT_VOLUME], "the volume's unit: open", timeout=300)
+    host.change(["umount", MOUNT], "unmount the volume")
+    host.change(["cryptsetup", "close", DM_NAME], "close the volume")
+    # the key release must open it alone, as after a boot
+    r = host.run(["clevis", "luks", "unlock", "-d", loop, "-n", DM_NAME], timeout=120)
+    if not r.ok:
+        raise StepFailed("the new volume was not kept: main's key release did not open it "
+                         f"({(r.err or r.out).strip()[-200:]}). Check the tunnel, then run apply again (it asks again "
+                         "and prints a new passphrase; the one on your paper belongs to the discarded volume)")
+    host.change(["cryptsetup", "close", DM_NAME], "close the volume")
+    host.change(["losetup", "-d", loop], "detach the volume file")
+    host.change(["mv", "-T", part, vol.file], f"the volume is complete: {vol.file}")
     st = state(host)
     st["volume"] = {"created_at": int(host.now()), "file": vol.file}
     save_state(host, st)
+    host.change(["systemctl", "start", UNIT_VOLUME], "the volume's unit: open it", timeout=300)
 
 
 def _loop_of(host: Host, file: str) -> str | None:
@@ -782,33 +812,17 @@ def close_volume(host: Host, inv: Inventory) -> int:
 
 
 def etcd_changes(host: Host, inv: Inventory, me: HostEntry) -> list[Change]:
-    def start() -> None:
-        host.change(["install", "-d", "-o", "etcd", "-g", "etcd", "-m", "0700", ETCD_DATA], "etcd's data directory")
-        host.change(["systemctl", "enable", UNIT_ETCD], "start etcd at boot")
-        host.change(["systemctl", "restart", UNIT_ETCD], "(re)start etcd")
-    out = _unit_file(host, UNIT_ETCD, etcd_unit(inv, me), f"etcd {pins.ETCD_VERSION} on 127.0.0.1 only", after=start,
-                     restarts=(UNIT_ETCD,))
-    if not out and not _active(host, UNIT_ETCD):
-        out.append(Change("start etcd", start))
-    return out
+    out = services.unit_file(host, UNIT_ETCD, etcd_unit(inv, me), f"etcd {pins.ETCD_VERSION} on 127.0.0.1 only")
+    return out + services.ensure(host, UNIT_ETCD, "etcd", planned=out, before=lambda: host.change(
+        ["install", "-d", "-o", "etcd", "-g", "etcd", "-m", "0700", ETCD_DATA], "etcd's data directory"))
 
 
 def patroni_changes(host: Host, inv: Inventory, me: HostEntry) -> list[Change]:
-    def ensure_running() -> None:
-        host.change(["systemctl", "enable", UNIT_PATRONI], "start Patroni at boot")
-        if _active(host, UNIT_PATRONI):
-            host.change(["systemctl", "reload", UNIT_PATRONI], "reload Patroni's settings")
-        else:
-            host.change(["systemctl", "start", UNIT_PATRONI], "start Patroni and PostgreSQL")
-    conf = patroni_conf(inv, me, backup_active(host, inv))
-    out = _file(host, PATRONI_CONF, conf, 0o644, "Patroni and PostgreSQL settings (no password)", after=ensure_running,
-                restarts=(f"{UNIT_PATRONI} (reload)",))
-    out += _unit_file(host, UNIT_PATRONI, patroni_unit(), "Patroni as user postgres; needs the volume",
-                      after=lambda: host.change(["systemctl", "restart", UNIT_PATRONI], "restart Patroni"),
-                      restarts=(UNIT_PATRONI,))
-    if not out and not _active(host, UNIT_PATRONI):
-        out.append(Change("start Patroni and PostgreSQL", ensure_running))
-    return out
+    """The unit first, then its settings, then enable and start: nothing is enabled before its unit exists."""
+    out = services.unit_file(host, UNIT_PATRONI, patroni_unit(), "Patroni as user postgres; needs the volume")
+    out += services.settings_file(host, UNIT_PATRONI, PATRONI_CONF, patroni_conf(inv, me, backup_active(host, inv)),
+                                  0o644, "Patroni and PostgreSQL settings (no password)", action="reload")
+    return out + services.ensure(host, UNIT_PATRONI, "Patroni and PostgreSQL", planned=out)
 
 
 def primary_answers(host: Host, inv: Inventory) -> bool:
@@ -888,22 +902,24 @@ def jwks_changes(host: Host, inv: Inventory) -> list[Change]:
                    f"127.0.0.1:{JWKS_PORT}", do)]
 
 
+NGINX_UNIT = "nginx.service"
+
+
 def nginx_changes(host: Host, inv: Inventory, with_tls: bool) -> list[Change]:
-    def reload() -> None:
+    def prepare() -> None:
         host.make_dir(ACME_ROOT, 0o755, "certificate challenge")
-        if host.exists(NGINX_DEFAULT):
-            host.remove_file(NGINX_DEFAULT, "Ubuntu's default site")
         t = host.run(["nginx", "-t"])
         if not t.ok:
             raise StepFailed(f"nginx refuses the configuration: {(t.err or t.out).strip()[-600:]}")
-        host.change(["systemctl", "enable", "nginx"], "start nginx at boot")
-        host.change(["systemctl", "reload-or-restart", "nginx"], "reload nginx")
-    out = _file(host, NGINX_CONF, nginx_conf(inv, with_tls), 0o644,
-                "nginx: " + ("443 with the relay's routes, " if with_tls else "") + "port 80 for the certificate "
-                "challenge only, the login keys on loopback", after=reload, restarts=("nginx (reload)",))
-    if not out and host.exists(NGINX_DEFAULT):
-        out.append(Change(f"remove {NGINX_DEFAULT} (Ubuntu's default site)", reload))
-    return out
+    out = services.settings_file(host, NGINX_UNIT, NGINX_CONF, nginx_conf(inv, with_tls), 0o644,
+                                 "nginx: " + ("443 with the relay's routes, " if with_tls else "") + "port 80 for the "
+                                 "certificate challenge only, the login keys on loopback", action="reload")
+    if host.exists(NGINX_DEFAULT):
+        def drop() -> None:
+            services.mark(host, NGINX_UNIT, "reload")
+            host.remove_file(NGINX_DEFAULT, "Ubuntu's default site")
+        out.append(Change(f"remove {NGINX_DEFAULT} (Ubuntu's default site, port 80)", drop, restarts=("nginx (reload)",)))
+    return out + services.ensure(host, NGINX_UNIT, "nginx", planned=out, before=prepare)
 
 
 def image_changes(host: Host, inv: Inventory) -> list[Change]:
@@ -983,9 +999,7 @@ def relay_unit_changes(host: Host, inv: Inventory, active_backup: bool) -> list[
     image = image_name(host)
     text = relay_unit(inv, image, active_backup)
 
-    def start() -> None:
-        host.change(["systemctl", "enable", UNIT_RELAY], "start the relay at boot")
-        host.change(["systemctl", "restart", UNIT_RELAY], "(re)start the relay")
+    def healthy() -> None:
         try:
             wait_for(host, "the relay's /health", lambda: relay_health(host, inv)[0], WAIT_HEALTH_S)
         except StepFailed as e:
@@ -996,13 +1010,11 @@ def relay_unit_changes(host: Host, inv: Inventory, active_backup: bool) -> list[
         st = state(host)
         st.setdefault("relay", {})["first_start"] = st.get("relay", {}).get("first_start") or int(host.now())
         save_state(host, st)
-    out = _unit_file(host, UNIT_RELAY, text, f"the relay container ({image}), uid {firewall.RELAY_UID}, loopback only",
-                     after=start, restarts=(UNIT_RELAY,))
+    out = services.unit_file(host, UNIT_RELAY, text, f"the relay container ({image}), uid {firewall.RELAY_UID}, "
+                             "loopback only")
     if out:
         out[0].detail = text.rstrip("\n")
-    elif not _active(host, UNIT_RELAY):
-        out.append(Change("start the relay", start))
-    return out
+    return out + services.ensure(host, UNIT_RELAY, "the relay", planned=out, after=healthy)
 
 
 def backup_secrets_needed(host: Host, inv: Inventory) -> bool:
@@ -1019,12 +1031,12 @@ def backup_changes(host: Host, inv: Inventory, me: HostEntry, answers: dict) -> 
                           "key printed once, the run waits until it is written down), stanza, WAL archiving through "
                           "Patroni, a check, the first full backup now", lambda: activate_backup(host, inv, me, answers)))
     for name, text in backup_units(inv).items():
-        out += _unit_file(host, name, text, "the backup schedule" if name.endswith(".timer") else "one backup")
-    timers = [t for t in (TIMER_FULL, TIMER_DIFF) if not _enabled(host, t)]
-    if timers or [c for c in out if "timer" in c.what]:
-        out.append(Change(f"backup: enable {TIMER_FULL} (full, {b.full_day} {b.time} UTC) and {TIMER_DIFF} "
-                          "(differential, the other days)",
-                          lambda: host.change(["systemctl", "enable", "--now", TIMER_FULL, TIMER_DIFF], "start the backup timers")))
+        if name.endswith(".timer"):
+            unit = services.unit_file(host, name, text, "the backup schedule")
+            out += unit + services.ensure(host, name, f"backup schedule, {'full' if name == TIMER_FULL else 'differential'}",
+                                          planned=unit)
+        else:
+            out += services.unit_file(host, name, text, "one backup", action=None)   # started by its timers only
     return out
 
 
@@ -1149,7 +1161,13 @@ def reboot_changes(host: Host, inv: Inventory, me: HostEntry) -> list[Change]:
         st.setdefault("relay", {})["measured_reboot"] = {"from": host.now()}
         save_state(host, st)
         host.say("rebooting now; the health check records when the relay answers again (hostctl check shows it)")
-        host.change(["systemctl", "reboot"], "reboot to measure the relay's outage")
+        try:
+            host.change(["systemctl", "reboot"], "reboot to measure the relay's outage")
+        except HostError:
+            st = state(host)
+            st.get("relay", {}).pop("measured_reboot", None)     # no reboot: the next run plans it again
+            save_state(host, st)
+            raise
 
     return [Change("reboot this host now and measure how long the relay is down (it comes back by itself: volume "
                    "through main's key release, Patroni, relay)", do, restarts=("the whole host (reboot)",))]

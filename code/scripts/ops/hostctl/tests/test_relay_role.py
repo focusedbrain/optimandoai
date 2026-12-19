@@ -34,7 +34,7 @@ def first_run(h):
 
 def second_run(h):
     """After main-link ran on main: main's block, then the volume's recovery passphrase."""
-    h.replies = [MAIN_BLOCK, "out1.b3ap.com", "written down"]
+    h.replies = [MAIN_BLOCK, "out1.b3ap.com", "create a new volume", "written down"]
     return run(h, "apply")
 
 
@@ -175,7 +175,7 @@ class SecondRunTest(unittest.TestCase):
 
     def test_no_confirmation_on_paper_creates_nothing(self):
         h = self.h
-        h.replies = [MAIN_BLOCK, "out1.b3ap.com", "later", "no", "not yet"]
+        h.replies = [MAIN_BLOCK, "out1.b3ap.com", "create a new volume", "later", "no", "not yet"]
         self.assertEqual(run(h, "apply"), 1)
         self.assertIn("the recovery passphrase was not confirmed; nothing was created", text(h))
         self.assertFalse(ran(h, "fallocate"))
@@ -318,7 +318,9 @@ class BackupTest(unittest.TestCase):
         key = [l.strip() for l in h.lines if l.startswith(" " * 8) and l.strip().count("-") == 9][0]
         self.assertIn(f"repo1-cipher-pass={key}\n", secrets_file)
         self.assertTrue(ran(h, "chown", "postgres:postgres", relay.PGBR_SECRETS))
-        self.assertTrue(ran(h, "systemctl", "enable", "--now", relay.TIMER_FULL, relay.TIMER_DIFF))
+        for t in (relay.TIMER_FULL, relay.TIMER_DIFF):
+            self.assertTrue(ran(h, "systemctl", "enable", t))
+            self.assertTrue(ran(h, "systemctl", "start", t))
         self.assertIn("--env COORD_BACKUP_REPOSITORY_CONFIGURED=1",
                       h.files[f"{paths.UNIT_DIR}/{relay.UNIT_RELAY}"].decode())
         self.assertTrue([s for _, s in h.pg_log if "relay.record_backup(true" in s])
