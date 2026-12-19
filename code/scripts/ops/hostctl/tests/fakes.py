@@ -156,6 +156,14 @@ class FakeHost(Host):
         self.dirs.add("/tmp/hostctl-test")
         return "/tmp/hostctl-test"
 
+    def write_scratch(self, path, content):
+        assert path.startswith("/tmp/hostctl-test/"), path
+        self.__dict__.setdefault("scratch", {})[path] = content
+        if content is None:
+            self.dirs.add(path)
+        else:
+            self.files[path] = content
+
     def remove_tree(self, path):
         self.changes.append(("rmtree", path))
         for p in [p for p in self.files if p.startswith(path + "/")]:

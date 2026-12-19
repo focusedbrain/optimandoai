@@ -11,6 +11,7 @@ import re
 
 from basehost import TOOL, BaseHost, doc
 from hostctl_lib import paths, relay
+from aptpolicy import ubuntu_policy
 from hostctl_lib.relay_checks import STATE_FILE
 from hostctl_lib.system import Result
 
@@ -95,6 +96,7 @@ class RelayHost(BaseHost):
             ("e2fsck",): Result(0),
             ("journalctl", "-u"): Result(0, "relay log line\n"),
             ("modinfo",): Result(1),
+            ("apt-cache", "policy"): Result(0, ubuntu_policy([*relay.UBUNTU_PACKAGES, "python3-etcd"])),
         })
 
     # --- commands with data on stdin ------------------------------------------------------------------

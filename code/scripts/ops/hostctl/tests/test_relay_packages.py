@@ -1,16 +1,23 @@
 import hashlib
 import io
 import json
+import os
+import re
+import shutil
+import subprocess
 import tarfile
+import tempfile
 import unittest
 from unittest import mock
 
+from aptpolicy import offered_pgdg, pgdg_policy, ubuntu_policy
 from fakes import FakeHost, inventory
 from hostctl_lib import pins
 from hostctl_lib.relay_checks import PGDG_SOURCE_FILE, STATE_FILE, run_checks
 from hostctl_lib.relay_packages import (
-    CREATECLUSTER_FILE, KEY_FILE, PREFERENCES_FILE, StepError, apply_step2, candidates, preferences_text,
-    primary_fingerprints, review_plan, simulation,
+    CREATECLUSTER_FILE, KEY_FILE, PREFERENCES_FILE, StepError, apply_step2, candidates, isolated_apt_options, offer,
+    offer_problems,
+    preferences_text, primary_fingerprints, review_plan, simulation, version_tables,
 )
 from hostctl_lib.system import Result
 
@@ -22,13 +29,7 @@ V = {"24.04": "pgdg24.04", "26.04": "pgdg26.04"}
 
 
 def policy(rel):
-    return "\n".join([
-        f"postgresql-18:\n  Installed: (none)\n  Candidate: 18.7-1.{rel}+5",
-        f"postgresql-client-18:\n  Installed: (none)\n  Candidate: 18.7-1.{rel}+5",
-        f"patroni:\n  Installed: (none)\n  Candidate: 4.1.5-3.{rel}+1",
-        f"pgbackrest:\n  Installed: (none)\n  Candidate: 2.60.1-1.{rel}+1",
-        f"libpq5:\n  Installed: 18.1-1\n  Candidate: 18.7-1.{rel}+2",
-    ]) + "\n"
+    return pgdg_policy(rel[4:])
 
 
 def sim(rel, extra=""):
@@ -117,9 +118,11 @@ class ParsingTest(unittest.TestCase):
     def test_preferences_take_nothing_from_pgdg_but_the_pins(self):
         t = preferences_text("24.04")
         self.assertIn('Package: *\nPin: origin "apt.postgresql.org"\nPin-Priority: -1', t)
-        self.assertIn("Package: postgresql-18 postgresql-client-18 libpq5\nPin: version 18.7-*.pgdg24.04+*\nPin-Priority: 990", t)
-        self.assertIn("Package: patroni\nPin: version 4.1.5-*.pgdg24.04+*", t)
-        self.assertIn("Package: pgbackrest\nPin: version 2.60.1-*.pgdg24.04+*", t)
+        self.assertIn("Package: postgresql-18 postgresql-client-18 libpq5\n"
+                      "Pin: version /^18\\.7-[0-9]+\\.pgdg24\\.04\\+[0-9]+$/\nPin-Priority: 990", t)
+        self.assertIn("Package: patroni\nPin: version /^4\\.1\\.5-[0-9]+\\.pgdg24\\.04\\+[0-9]+$/", t)
+        self.assertIn("Package: pgbackrest\nPin: version /^2\\.60\\.1-[0-9]+\\.pgdg24\\.04\\+[0-9]+$/", t)
+        self.assertNotIn("*", t.split("Pin-Priority: -1", 1)[1])          # no glob: apt matches none
         self.assertIn("Package: postgresql-common postgresql-client-common postgresql-common-dev\n", t)
         self.assertNotIn("1001", t)
 
@@ -136,7 +139,7 @@ class StepTwoTest(unittest.TestCase):
         self.assertIn(b"Suites: resolute-pgdg\n", h.files[PGDG_SOURCE_FILE])
         self.assertIn(f"Signed-By: {KEY_FILE}".encode(), h.files[PGDG_SOURCE_FILE])
         self.assertIn(b"create_main_cluster = false", h.files[CREATECLUSTER_FILE])
-        self.assertIn(b"pgdg26.04+*", h.files[PREFERENCES_FILE])
+        self.assertIn(b"Pin: version /^18\\.7-[0-9]+\\.pgdg26\\.04\\+[0-9]+$/", h.files[PREFERENCES_FILE])
         install = [r for r in runs(h) if r[:3] == ("apt-get", "install", "-y")][0]
         self.assertIn("postgresql-18=18.7-1.pgdg26.04+5", install)
         self.assertIn("patroni=4.1.5-3.pgdg26.04+1", install)
@@ -152,6 +155,15 @@ class StepTwoTest(unittest.TestCase):
         self.assertEqual(state["etcd"], {"version": pins.ETCD_VERSION, "sha256": sha, "dir": pins.ETCD_INSTALL_DIR, "user_created": True})
         self.assertEqual(state["packages"]["patroni"], "4.1.5-3.pgdg26.04+1")
         self.assertIn(("rmtree", "/tmp/hostctl-test"), h.changes)
+
+    def test_the_glob_pin_file_a_stopped_run_left_is_replaced(self):
+        h, sha = ready_host("26.04")
+        glob = re.sub(r"/\^([0-9.\\]+)-.*\$/", lambda m: m.group(1).replace("\\", "") + "-*.pgdg26.04+*",
+                      preferences_text("26.04"))
+        h.files[PREFERENCES_FILE] = glob.encode()
+        self.apply(h, sha)
+        self.assertEqual(h.files[PREFERENCES_FILE].decode(), preferences_text("26.04"))
+        self.assertIn(("write", PREFERENCES_FILE, 0o644), h.changes)
 
     def test_works_on_24_04(self):
         h, sha = ready_host("24.04")
@@ -200,8 +212,10 @@ class StepTwoTest(unittest.TestCase):
 
     def test_versions_the_repository_no_longer_offers_stop_before_install(self):
         h, sha = ready_host()
-        h.answers[("apt-cache", "policy")] = Result(0, policy("pgdg26.04").replace("4.1.5-3", "4.1.6-1"))
-        with self.assertRaisesRegex(StepError, "patroni: candidate 4.1.6-1"):
+        offered = {**offered_pgdg("26.04"), "patroni": ["4.1.6-2.pgdg26.04+1"]}
+        h.answers[("apt-cache", "policy")] = Result(0, pgdg_policy("26.04", offered))
+        with self.assertRaisesRegex(StepError, r"patroni: the repository offers a newer build than the pin "
+                                               r"\(4\.1\.6-2\.pgdg26\.04\+1; pinned 4\.1\.5-<n>\.pgdg26\.04\+<m>\)"):
             self.apply(h, sha)
         self.assertFalse(any(r[:3] == ("apt-get", "install", "-y") for r in runs(h)))
 
@@ -248,6 +262,226 @@ class StepTwoTest(unittest.TestCase):
         self.assertIn("would download PGDG signing key", out)
         self.assertIn(f"would download etcd {pins.ETCD_VERSION}", out)
         self.assertIn("would create the system user etcd", out)
+
+# out1, 2026-12-19, after the stopped run: apt-cache policy postgresql-18 patroni pgbackrest (glob pin file).
+OUT1_POLICY = """postgresql-18:
+  Installed: (none)
+  Candidate: 18.7-0ubuntu0.26.04.1
+  Version table:
+     18.7-1.pgdg26.04+5 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     18.7-1.pgdg26.04+2 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     18.7-0ubuntu0.26.04.1 500
+        500 http://archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages
+        500 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages
+     18.6-1.pgdg26.04+2 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     18.3-1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages
+patroni:
+  Installed: (none)
+  Candidate: 4.1.0-2
+  Version table:
+     4.1.6-2.pgdg26.04+1 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     4.1.5-3.pgdg26.04+1 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     4.1.5-2.pgdg26.04+1 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     4.1.0-2 500
+        500 http://archive.ubuntu.com/ubuntu resolute/universe amd64 Packages
+pgbackrest:
+  Installed: (none)
+  Candidate: 2.58.0-1
+  Version table:
+     2.60.1-1.pgdg26.04+1 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     2.60.0-1.pgdg26.04+1 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     2.59.3-1.pgdg26.04+1 -1
+         -1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg/main amd64 Packages
+     2.58.0-1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/universe amd64 Packages
+"""
+
+
+class OfferTest(unittest.TestCase):
+    """The three reasons, each in its own words."""
+
+    def test_out1s_output_the_pinned_builds_are_offered_and_the_pin_file_hid_them(self):
+        t = version_tables(OUT1_POLICY)
+        self.assertEqual(t["patroni"][1], ("4.1.5-3.pgdg26.04+1", -1, [pins.PGDG_URI]))
+        self.assertEqual(t["postgresql-18"][2][2], ["http://archive.ubuntu.com/ubuntu", "http://security.ubuntu.com/ubuntu"])
+        problems = offer_problems(OUT1_POLICY, "26.04", "resolute")
+        for name, build, cand in (("postgresql-18", "18.7-1.pgdg26.04+5", "18.7-0ubuntu0.26.04.1"),
+                                  ("patroni", "4.1.5-3.pgdg26.04+1", "4.1.0-2"),
+                                  ("pgbackrest", "2.60.1-1.pgdg26.04+1", "2.58.0-1")):
+            self.assertIn(f"{name}: the repository offers the pinned build {build}, but apt does not choose it "
+                          f"(priority -1, candidate {cand}): the pin file does not select it, an error in hostctl, "
+                          "not in the repository", problems)
+        # the two packages that command did not ask for
+        self.assertIn("postgresql-client-18: the repository offers nothing for this release "
+                      "(resolute-pgdg has no postgresql-client-18)", problems)
+
+    def test_the_same_offer_with_the_regex_pins_is_fine(self):
+        self.assertEqual(offer_problems(pgdg_policy("26.04"), "26.04", "resolute"), [])
+        self.assertEqual(offer_problems(pgdg_policy("24.04"), "24.04", "noble"), [])
+
+    def test_nothing_for_this_release(self):
+        problems = offer_problems(pgdg_policy("26.04", offered={}), "26.04", "resolute")
+        self.assertEqual(problems, ["the repository offers nothing for this release: resolute-pgdg (Ubuntu 26.04) has "
+                                    "none of postgresql-18, postgresql-client-18, patroni, pgbackrest, libpq5"])
+
+    def test_a_newer_build_than_the_pin(self):
+        offered = {**offered_pgdg("26.04"), "pgbackrest": ["2.61.0-1.pgdg26.04+1", "2.60.2-1.pgdg26.04+1"]}
+        problems = offer_problems(pgdg_policy("26.04", offered), "26.04", "resolute")
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("pgbackrest: the repository offers a newer build than the pin "
+                                               "(2.61.0-1.pgdg26.04+1, 2.60.2-1.pgdg26.04+1; pinned "
+                                               "2.60.1-<n>.pgdg26.04+<m>)"), problems[0])
+
+    def test_only_older_builds(self):
+        offered = {**offered_pgdg("26.04"), "patroni": ["4.1.4-1.pgdg26.04+1"]}
+        problems = offer_problems(pgdg_policy("26.04", offered), "26.04", "resolute")
+        self.assertEqual(problems, ["patroni: the repository offers other builds than the pin (4.1.4-1.pgdg26.04+1; "
+                                    "pinned 4.1.5-<n>.pgdg26.04+<m>)"])
+
+    def test_a_build_of_another_release_is_not_the_pin(self):
+        offered = {**offered_pgdg("26.04"), "patroni": ["4.1.5-3.pgdg24.04+1"]}
+        problems = offer_problems(pgdg_policy("26.04", offered), "26.04", "resolute")
+        self.assertTrue(problems and problems[0].startswith("patroni: the repository offers other builds"), problems)
+
+
+def offer_host(policy_text=None, update=Result(0, "Hit:1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg InRelease\n")):
+    h = FakeHost("26.04")
+    h.answers.update({
+        ("curl",): Result(0),
+        ("gpg",): Result(0, GPG_OK),
+        ("apt-get", "-o"): update,
+        ("apt-cache", "-o"): Result(0, policy_text if policy_text is not None else pgdg_policy("26.04")),
+    })
+    return h
+
+
+class OfferCheckTest(unittest.TestCase):
+    """offer(): PGDG asked with the files step 2 would write, in an apt setup of its own; nothing on the host."""
+
+    def test_asks_in_a_temporary_apt_setup_and_changes_nothing(self):
+        h = offer_host()
+        problems, chosen = offer(h, "26.04", "resolute", "amd64")
+        self.assertEqual(problems, [])
+        self.assertEqual(chosen["patroni"], "4.1.5-3.pgdg26.04+1")
+        self.assertEqual(h.changes, [("rmtree", "/tmp/hostctl-test")])
+        for path in (KEY_FILE, PGDG_SOURCE_FILE, PREFERENCES_FILE, CREATECLUSTER_FILE):
+            self.assertNotIn(path, h.files)
+        tmp = "/tmp/hostctl-test"
+        self.assertEqual(h.scratch[f"{tmp}/preferences"].decode(), preferences_text("26.04"))
+        self.assertIn(f"Signed-By: {tmp}/pgdg.asc\n", h.scratch[f"{tmp}/sources.list.d/pgdg.sources"].decode())
+        self.assertFalse(any(p.startswith(tmp) for p in h.files))          # removed after
+        update = next(c for c in h.log if c[0] == "apt-get")
+        self.assertEqual(update[-1], "update")
+        for opt in ("Dir::Etc::sourcelist=/dev/null", f"Dir::Etc::sourceparts={tmp}/sources.list.d",
+                    f"Dir::Etc::preferences={tmp}/preferences", f"Dir::State::lists={tmp}/lists",
+                    f"Dir::Cache={tmp}/cache", "Dir::State::status=/dev/null"):
+            self.assertIn(opt, update)
+        curl = next(c for c in h.log if c[0] == "curl")
+        self.assertEqual(curl[-3:], ["-o", f"{tmp}/pgdg.asc", pins.PGDG_KEY_URL])
+
+    def test_a_key_already_in_place_is_used(self):
+        h = offer_host()
+        h.files[KEY_FILE] = b"key"
+        offer(h, "26.04", "resolute", "amd64")
+        self.assertFalse(any(c[0] == "curl" for c in h.log))
+        self.assertIn(f"Signed-By: {KEY_FILE}\n", h.scratch["/tmp/hostctl-test/sources.list.d/pgdg.sources"].decode())
+
+    def test_a_missing_suite_is_nothing_for_this_release(self):
+        h = offer_host(update=Result(100, "Err:1 https://apt.postgresql.org/pub/repos/apt resolute-pgdg Release\n  404  Not Found\n",
+                                     "E: The repository 'https://apt.postgresql.org/pub/repos/apt resolute-pgdg Release' "
+                                     "does not have a Release file.\n"))
+        problems, _ = offer(h, "26.04", "resolute", "amd64")
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("the repository offers nothing for this release: the suite resolute-pgdg "
+                                               "(Ubuntu 26.04) does not exist"), problems[0])
+
+    def test_a_refused_signature_is_its_own_reason(self):
+        h = offer_host(update=Result(100, "", "W: GPG error: https://apt.postgresql.org/pub/repos/apt resolute-pgdg "
+                                     "InRelease: The following signatures couldn't be verified\nE: The repository is not signed.\n"))
+        problems, _ = offer(h, "26.04", "resolute", "amd64")
+        self.assertTrue(problems[0].startswith("apt cannot read the repository"), problems)
+        self.assertIn("GPG error", problems[0])
+
+    def test_apt_3_long_prefixes_count_too(self):
+        h = offer_host(update=Result(0, "", "Warning: Failed to fetch https://apt.postgresql.org/pub/repos/apt/dists/"
+                                     "resolute-pgdg/InRelease  Could not connect to apt.postgresql.org:443\n"))
+        problems, _ = offer(h, "26.04", "resolute", "amd64")
+        self.assertTrue(problems[0].startswith("apt cannot read the repository"), problems)
+
+    def test_a_key_with_another_fingerprint(self):
+        h = offer_host()
+        h.answers[("gpg",)] = Result(0, GPG_OTHER)
+        problems, _ = offer(h, "26.04", "resolute", "amd64")
+        self.assertIn("expected exactly " + FPR, problems[0])
+        self.assertFalse(any(c[0] == "apt-get" for c in h.log))
+
+    def test_the_glob_pins_would_have_been_found(self):
+        h = offer_host(OUT1_POLICY)
+        problems, _ = offer(h, "26.04", "resolute", "amd64")
+        self.assertTrue(any("the pin file does not select it" in p for p in problems), problems)
+
+
+
+def _packages_index(offered: dict) -> str:
+    return "".join(f"Package: {n}\nVersion: {v}\nArchitecture: amd64\nFilename: pool/{n}_{i}.deb\nSize: 1\n"
+                   f"Description: test\n\n" for n, vs in offered.items() for i, v in enumerate(vs))
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("apt-get") and shutil.which("apt-cache"), "needs apt")
+class RealAptTest(unittest.TestCase):
+    """The pin file as hostctl writes it, read by the real apt of this machine, in the same isolated setup
+    offer() uses, against a local repository holding what PGDG offered on out1."""
+
+    def policy(self, pref_text: str, offered: dict) -> str:
+        d = tempfile.mkdtemp(prefix="hostctl-aptpin-")
+        try:
+            for sub in ("repo", "sources.list.d", "preferences.d", "lists/partial", "cache/archives/partial"):
+                os.makedirs(f"{d}/{sub}")
+            with open(f"{d}/repo/Packages", "w") as f:
+                f.write(_packages_index(offered))
+            with open(f"{d}/sources.list.d/pgdg.sources", "w") as f:
+                f.write(f"Types: deb\nURIs: file:{d}/repo\nSuites: ./\nTrusted: yes\n")
+            # a local repository's origin (its site) is empty: the generic rule must name it so
+            with open(f"{d}/preferences", "w") as f:
+                f.write(pref_text.replace(f'"{pins.PGDG_ORIGIN}"', '""'))
+            opts = isolated_apt_options(d) + ["-o", "Debug::NoLocking=1"]
+            names = list(pins.SERVER_PACKAGES) + ["libpq5"]
+            subprocess.run(["apt-get", *opts, "-qq", "update"], check=True, capture_output=True)
+            out = subprocess.run(["apt-cache", *opts, "policy", *names], check=True, capture_output=True,
+                                 text=True).stdout
+            return out.replace(f"file:{d}/repo", pins.PGDG_URI)
+        finally:
+            shutil.rmtree(d)
+
+    def test_the_regex_pins_select_the_pinned_builds(self):
+        out = self.policy(preferences_text("26.04"), offered_pgdg("26.04"))
+        self.assertEqual(offer_problems(out, "26.04", "resolute"), [], out)
+        self.assertEqual(candidates(out)["patroni"], "4.1.5-3.pgdg26.04+1")
+        self.assertEqual(candidates(out)["postgresql-18"], "18.7-1.pgdg26.04+5")
+        self.assertIn("     4.1.6-2.pgdg26.04+1 -1\n", out)                 # the newer build stays out
+
+    def test_the_glob_pins_selected_nothing(self):
+        glob = re.sub(r"Pin: version /\^([0-9.\\]+)-.*\$/", lambda m: "Pin: version " + m.group(1).replace("\\", "")
+                      + "-*.pgdg26.04+*", preferences_text("26.04"))
+        self.assertIn("Pin: version 4.1.5-*.pgdg26.04+*", glob)
+        problems = offer_problems(self.policy(glob, offered_pgdg("26.04")), "26.04", "resolute")
+        self.assertEqual(len(problems), 5, problems)
+        self.assertTrue(all("the pin file does not select it" in p for p in problems), problems)
+
+    def test_a_newer_build_only(self):
+        offered = {**offered_pgdg("26.04"), "pgbackrest": ["2.61.0-1.pgdg26.04+1"]}
+        problems = offer_problems(self.policy(preferences_text("26.04"), offered), "26.04", "resolute")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("pgbackrest: the repository offers a newer build than the pin", problems[0])
 
 
 if __name__ == "__main__":

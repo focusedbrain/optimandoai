@@ -1,6 +1,7 @@
 """Everything hostctl does to or reads from the host goes through Host.
 
-- run(): a command that only reads. It runs in dry-run mode too.
+- run(): a command that only reads. It runs in dry-run mode too. A command that writes only into a
+  directory from temp_dir() (apt with its Dir:: options there, curl -o there) counts as a read.
 - change(), write_file(), remove_file(), download(): change the host. In dry-run mode they print
   what they would do and change nothing.
 - ask(), ask_secret(): the author's answers at the terminal; ask_secret() never echoes.
@@ -180,6 +181,19 @@ class Host:
     def temp_dir(self) -> str:
         """A fresh directory readable by root only, for downloads. Caller removes it."""
         return tempfile.mkdtemp(prefix="hostctl-")
+
+    def write_scratch(self, path: str, content: bytes | None) -> None:
+        """A file (content None: a directory) inside a directory from temp_dir(), in dry-run mode too:
+        nothing outside that directory changes, and the caller removes the directory."""
+        root = os.path.join(tempfile.gettempdir(), "hostctl-")
+        if not os.path.realpath(path).startswith(root):
+            raise HostError(f"write_scratch outside a hostctl temporary directory: {path}")
+        if content is None:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            return
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
 
     def remove_tree(self, path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)

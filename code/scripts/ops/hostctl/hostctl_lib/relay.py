@@ -233,7 +233,6 @@ def image_name(host: Host) -> str:
 
 # --- 1-4: before the firewall -------------------------------------------------------------------------
 def packages_in_place(host: Host) -> bool:
-    import fnmatch
     st = state(host)
     osr = relay_packages.os_release(host)
     try:
@@ -241,7 +240,7 @@ def packages_in_place(host: Host) -> bool:
     except ValueError:
         return False
     pk = st.get("packages", {})
-    ok = all(fnmatch.fnmatchcase(pk.get(n, ""), patterns[n]) for n in pins.SERVER_PACKAGES)
+    ok = all(pins.matches(patterns[n], pk.get(n, "")) for n in pins.SERVER_PACKAGES)
     arch = host.run(["dpkg", "--print-architecture"]).out.strip()
     return ok and st.get("etcd", {}).get("sha256") == pins.ETCD_SHA256.get(arch)
 

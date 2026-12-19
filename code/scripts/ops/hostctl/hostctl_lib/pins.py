@@ -8,6 +8,8 @@ the tarballs; deviation C10, accepted).
 
 from __future__ import annotations
 
+import re
+
 # Ubuntu releases the tool supports, and their codenames (the PGDG suite is "<codename>-pgdg").
 UBUNTU_CODENAMES = {"24.04": "noble", "26.04": "resolute"}
 
@@ -51,16 +53,35 @@ def etcd_url(arch: str) -> str:
 ETCD_INSTALL_DIR = f"/opt/etcd-v{ETCD_VERSION}"
 
 
+# What each pinned package's version is, upstream (PGDG adds "-<n>.pgdg<release>+<m>").
+PINNED_UPSTREAM = {
+    f"postgresql-{POSTGRESQL_MAJOR}": POSTGRESQL_VERSION,
+    f"postgresql-client-{POSTGRESQL_MAJOR}": POSTGRESQL_VERSION,
+    "libpq5": POSTGRESQL_VERSION,
+    "patroni": PATRONI_VERSION,
+    "pgbackrest": PGBACKREST_VERSION,
+}
+
+
+def _ere(text: str) -> str:
+    return text.replace(".", r"\.").replace("+", r"\+")
+
+
 def version_patterns(ubuntu_version: str) -> dict[str, str]:
-    """apt version globs of the pinned packages for one Ubuntu release (PGDG builds per release)."""
+    """Anchored regular expressions (POSIX ERE, the same in Python's re) of the pinned PGDG builds
+    for one Ubuntu release. apt reads them as "Pin: version /<regex>/". A glob does not work there:
+    apt takes a trailing "*" as a prefix match and then compares the rest literally, so
+    "2.60.1-*.pgdg26.04+*" matches no version at all."""
     if ubuntu_version not in UBUNTU_CODENAMES:
         raise ValueError(f"unsupported Ubuntu release {ubuntu_version}")
-    rel = f"pgdg{ubuntu_version}+*"
-    pg = f"{POSTGRESQL_VERSION}-*.{rel}"
-    return {
-        f"postgresql-{POSTGRESQL_MAJOR}": pg,
-        f"postgresql-client-{POSTGRESQL_MAJOR}": pg,
-        "libpq5": pg,
-        "patroni": f"{PATRONI_VERSION}-*.{rel}",
-        "pgbackrest": f"{PGBACKREST_VERSION}-*.{rel}",
-    }
+    build = rf"-[0-9]+\.pgdg{_ere(ubuntu_version)}\+[0-9]+"
+    return {name: f"^{_ere(upstream)}{build}$" for name, upstream in PINNED_UPSTREAM.items()}
+
+
+def matches(pattern: str, version: str) -> bool:
+    return re.fullmatch(pattern, version or "") is not None
+
+
+def shown(name: str, ubuntu_version: str) -> str:
+    """The pin as a person reads it: 18.7-<n>.pgdg26.04+<m>."""
+    return f"{PINNED_UPSTREAM[name]}-<n>.pgdg{ubuntu_version}+<m>"

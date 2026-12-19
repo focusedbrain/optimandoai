@@ -4,8 +4,10 @@ import json
 import unittest
 from unittest import mock
 
+from aptpolicy import pgdg_policy, ubuntu_policy
 from basehost import ALERT_REPLIES, TOOL
-from hostctl_lib import cli, firewall, health, link, mainlink, paths, relay
+from hostctl_lib import cli, firewall, health, link, mainlink, paths, pins, relay
+from hostctl_lib.relay_checks import STATE_FILE
 from hostctl_lib.inventory import validate
 from hostctl_lib.system import Result
 from relayhost import (BACKUP, JWKS_URL, MAIN_IP, MAIN_WG, OUT1_WG, MainHost, RelayHost, relay_doc,
@@ -88,6 +90,44 @@ class FirstRunTest(unittest.TestCase):
         h.replies = [*ALERT_REPLIES, MAIN_IP, OUT1_BLOCK]
         self.assertEqual(run(h, "apply"), 1)
         self.assertIn("this is the block of out1, not of main", text(h))
+
+
+class OfferBeforeAnyChangeTest(unittest.TestCase):
+    """out1 before step 2: check asks PGDG first; apply stops before it writes anything."""
+
+    def fresh(self, policy_text):
+        h = relay_host()
+        del h.files[STATE_FILE]
+        h.answers.update({
+            ("gpg",): Result(0, "pub:-:4096:1:7FCC7D46ACCC4CF8:1:::-:::scESC:\n"
+                                f"fpr:::::::::{pins.PGDG_KEY_FINGERPRINT}:\n"),
+            ("apt-get", "-o"): Result(0),
+            ("apt-cache", "-o"): Result(0, policy_text),
+        })
+        return h
+
+    def test_nothing_on_offer_stops_apply_before_any_change_and_any_question(self):
+        h = self.fresh(pgdg_policy("26.04", offered={}))
+        h.replies = [*ALERT_REPLIES, MAIN_IP, "", "out1.b3ap.com"]
+        self.assertEqual(run(h, "apply"), 1)
+        out = text(h)
+        self.assertIn("[FAIL]     PGDG: the repository offers nothing for this release: resolute-pgdg (Ubuntu 26.04)", out)
+        self.assertIn("apply stopped before any change", out)
+        self.assertNotIn("<ask", out)
+        self.assertEqual([c for c in h.changes if c != ("rmtree", "/tmp/hostctl-test")], [])
+
+    def test_the_offer_is_shown_when_it_is_there(self):
+        h = self.fresh(pgdg_policy("26.04"))
+        run(h, "check")
+        self.assertIn("PGDG offers the pinned builds for Ubuntu 26.04 and the pin file selects them", text(h))
+        self.assertIn("patroni 4.1.5-3.pgdg26.04+1", text(h))
+
+    def test_a_missing_ubuntu_package_is_found_too(self):
+        h = self.fresh(pgdg_policy("26.04"))
+        h.answers[("apt-cache", "policy")] = Result(0, ubuntu_policy([*relay.UBUNTU_PACKAGES, "python3-etcd"],
+                                                                     missing=("clevis-luks",)))
+        self.assertEqual(run(h, "check"), 1)
+        self.assertIn("Ubuntu 26.04: this host's package lists offer no clevis-luks", text(h))
 
 
 class SecondRunTest(unittest.TestCase):

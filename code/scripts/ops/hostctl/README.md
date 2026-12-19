@@ -386,6 +386,16 @@ The relay (`packages/coordination-service`) on the relay host (out1), with its d
 that only main's key release (or the recovery passphrase on paper) opens. The details of each step
 are in `hostctl_lib/relay.py`; the plan shows each one before anything changes.
 
+**Before anything is written**, `check` (and so `apply` and `apply --dry-run`) asks the PostgreSQL
+repository whether it offers the pinned builds for this Ubuntu release: with exactly the sources and
+pin file step 2 would write, in an apt setup of its own in a temporary directory (removed after;
+the host's apt setup is neither read nor changed). It stops with one of three reasons: the
+repository offers nothing for this release, it offers a newer build than the pin (a pin commit is
+needed), or it offers the pinned build and the pin file does not select it (an error in hostctl).
+It also asks the host's package lists for the packages taken from Ubuntu. Pins are anchored
+regular expressions (`Pin: version /^18\.7-[0-9]+\.pgdg26\.04\+[0-9]+$/`): apt does not read a
+glob with a `*` inside as a glob, and matched nothing with the earlier `18.7-*.pgdg26.04+*`.
+
 **Run in four sittings, all by hand:**
 
 1. **out1, `apply`.** Asks once for main's public IPv4 (kept on out1 only, in

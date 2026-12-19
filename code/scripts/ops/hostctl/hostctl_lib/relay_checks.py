@@ -6,7 +6,6 @@ changes the host.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -219,10 +218,10 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
         if re.fullmatch(r"postgresql-\d+", name) and name != f"postgresql-{pins.POSTGRESQL_MAJOR}":
             rep.fail(f"{name} {version} is installed: another PostgreSQL server on this host is not supported")
         elif name in pins.SERVER_PACKAGES and patterns:
-            if fnmatch.fnmatchcase(version, patterns[name]):
+            if pins.matches(patterns[name], version):
                 rep.ok(f"{name} {version} already installed (the pinned version)")
             else:
-                rep.fail(f"{name} {version} is installed, not the pinned {patterns[name]}")
+                rep.fail(f"{name} {version} is installed, not the pinned {pins.shown(name, ver)}")
         elif name.startswith("etcd"):
             rep.fail(f"package {name} {version} is installed: hostctl installs etcd {pins.ETCD_VERSION} itself")
     if host.which("pg_lsclusters"):

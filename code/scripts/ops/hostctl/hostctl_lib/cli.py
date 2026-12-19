@@ -8,7 +8,8 @@ import posixpath
 import sys
 
 from . import (alerts, base, base_checks, facts as factsmod, firewall, health, link, mainlink, paths, plan, preflight,
-               reboot, relay, relay_checks, state)
+               reboot, relay, relay_checks, relay_packages, state)
+from . import pins
 from .inventory import Inventory, InventoryError, default_path, load
 from .report import Finding, Report, print_report
 from .system import Host, HostError
@@ -37,6 +38,7 @@ def relay_report(host: Host, inv: Inventory, me, args, f) -> Report:
                  "(the firewall and the image name this uid)")
     if not relay_checks.module_available(host, "wireguard"):
         rep.fail("WireGuard is not available in this kernel (module wireguard): the tunnel to main cannot be set up")
+    rep.extend(offer_report(host))
     local = link.read(host)
     if inv.with_role("main-link")[0].ipv4_asked:
         rep.info(f"main's address: {'kept on this host (' + link.LINK_FILE + ')' if local.get('main_ipv4') else 'asked by apply'}"
@@ -44,6 +46,31 @@ def relay_report(host: Host, inv: Inventory, me, args, f) -> Report:
     rep.info("main's public block: " + ("known" if local.get("main_wg") else "not yet; apply asks for it"))
     for line in relay.outage_lines(host):
         rep.info(line.split("]", 1)[1].strip())
+    return rep
+
+
+def offer_report(host: Host) -> Report:
+    """Before apply writes anything: does PGDG offer the pinned builds for this release, and does
+    this host's Ubuntu offer the packages taken from it? Only while step 2 has not run."""
+    rep = Report()
+    osr = relay_checks.os_release(host)
+    ver, codename = osr.get("VERSION_ID", ""), osr.get("VERSION_CODENAME", "")
+    arch = host.run(["dpkg", "--print-architecture"]).out.strip()
+    if pins.UBUNTU_CODENAMES.get(ver) != codename or arch not in pins.SUPPORTED_ARCHITECTURES:
+        return rep                      # the platform check above says why
+    ubuntu = sorted(set(relay.UBUNTU_PACKAGES) - relay.installed(host, relay.UBUNTU_PACKAGES))
+    if not relay.packages_in_place(host):
+        ubuntu += list(relay_packages.UBUNTU_EXTRAS)
+        problems, chosen = relay_packages.offer(host, ver, codename, arch)
+        for p in problems:
+            rep.fail(f"PGDG: {p}")
+        if not problems:
+            rep.ok(f"PGDG offers the pinned builds for Ubuntu {ver} and the pin file selects them (asked now, in an "
+                   "apt setup of its own in a temporary directory): "
+                   + ", ".join(f"{n} {v}" for n, v in chosen.items()))
+    for n in relay_packages.ubuntu_offer_problems(host, ubuntu):
+        rep.fail(f"Ubuntu {ver}: this host's package lists offer no {n} (apt-cache policy {n}); the relay role "
+                 "installs it from Ubuntu")
     return rep
 
 
