@@ -377,6 +377,7 @@ failed lookup is tried again the next day.
 | `/etc/wrdesk-relay/secrets/` | relay host: database passwords, routing key (root, 0700/0600; generated there, never printed) |
 | `/var/lib/wrdesk-relay/pgdata.luks` | relay host: the data volume (LUKS2), mounted at `/var/lib/wrdesk-relay/pgdata` |
 | `/var/lib/hostctl/relay-state.json` | relay host: what the relay role did (pins, volume, database, backup, measured reboot); no secret |
+| `/var/lib/hostctl/pending-restarts.json` | services a stopped run left to restart or reload (empty after a complete run) |
 | `/etc/pgbackrest/pgbackrest.conf`, `conf.d/hostctl-secrets.conf` | relay host: the backup; the second holds the access key and encryption key (postgres, 0600) |
 | `/var/lib/tang`, `/etc/systemd/system/tangd.socket.d/50-hostctl.conf` | main: the key release's keys (never leave main) and its socket on the tunnel address |
 
@@ -408,8 +409,9 @@ glob with a `*` inside as a glob, and matched nothing with the earlier `18.7-*.p
    block and prints main's: `hostctl-link main wg=<public key> tang=<thumbprint>`.
 3. **main, Plesk's firewall, by hand:** the one rule `check` on main prints.
 4. **out1, `apply` again**, with main's block pasted. Then, after the outside check: secrets, the
-   data volume (the recovery passphrase is shown once; the run waits for `written down` and for it
-   typed back from paper, then clears the screen), etcd, Patroni, the database, the login keys,
+   data volume (the run asks `create a new volume` first; the recovery passphrase is shown once; the
+   run waits for `written down` and for it typed back from paper, then clears the screen), etcd,
+   Patroni, the database, the login keys,
    nginx on port 80, the image, the migration, the relay, and a reboot that measures how long the
    relay is down. `health` reports the seconds once the relay answers again.
 
@@ -439,6 +441,23 @@ fetches only pinned things: the base image by digest (Dockerfile), pnpm by versi
 through Clevis and main's Tang (pinned by thumbprint), retried every 30 s and never blocking the
 boot; Patroni waits for it. The second key slot is the recovery passphrase, shown once and stored
 nowhere: with main gone, `hostctl relay-volume open --passphrase` opens it.
+
+A volume is made only after the question, as `pgdata.luks.partial`, and renamed once it is complete
+and main's key release has opened it; `relay-state.json` records it. A recorded volume is never made
+again: when its file is missing, `check` fails and `apply` stops before any change (put the file
+back; only to start the relay empty on purpose, remove the entry `volume` from `relay-state.json`).
+An unfinished `.partial` of a stopped run is removed by the next run, after the question.
+
+**A stopped run is finished by the next one.** Every service of the relay and main-link roles is
+one step in the same order (`hostctl_lib/services.py`): its unit file, then its settings, then one
+change that reloads systemd, enables the unit at boot and starts it (or restarts / reloads it).
+Nothing is enabled or started before its unit file exists. The restart or reload a write needs is
+recorded in `/var/lib/hostctl/pending-restarts.json` before the write and cleared once done, so a
+run that stops in between leaves the record, and the next run restarts the service although its
+files are in place. The tests stop sitting 4 at each of its commands in turn and check that the
+next run ends where an uninterrupted run ends; the relay test host refuses what Ubuntu refuses
+(`tests/prereq.py`: a unit that does not exist, its user, `EnvironmentFile`, program,
+`ReadWritePaths`, image and secrets, a unit changed without `daemon-reload`).
 
 **Relay backup.** Off until the inventory has `relay.backup_repository` (format in
 `inventory.example.yaml`). Switching it on is that entry and one `apply` on out1: it asks for the
