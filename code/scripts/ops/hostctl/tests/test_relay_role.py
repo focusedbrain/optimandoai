@@ -373,6 +373,20 @@ class MainLinkTest(unittest.TestCase):
             self.assertNotIn(p, touched)
         self.assertIn(f"{paths.UNIT_DIR}/hostctl-health.timer", touched)
 
+    def test_dry_run_on_main_asks_nothing_and_changes_nothing(self):
+        h = MainHost()
+        h.dry_run = True
+        files, dirs = dict(h.files), set(h.dirs)
+        self.assertEqual(run(h, "apply", "--dry-run", "--host", "main.invalid"), 0, text(h))
+        out = text(h)
+        self.assertNotIn("<ask", out)
+        self.assertEqual(h.changes, [])
+        self.assertEqual(h.input_log, [])
+        self.assertEqual((h.files, h.dirs), (files, dirs))
+        self.assertIn("dry run: nothing was changed", out)
+        self.assertIn("Plesk is installed: its firewall, web server, Keycloak and the old relay are left as they are", out)
+        self.assertIn("install from Ubuntu", out)                 # the plan is shown, not run
+
     def test_main_block_is_accepted_on_out1(self):
         thp = link.thumbprint({"crv": "P-521", "kty": "EC", "x": "AX", "y": "AY"})
         self.assertEqual(link.parse_block(f"hostctl-link main wg={MAIN_WG} tang={thp}", "main", True),
