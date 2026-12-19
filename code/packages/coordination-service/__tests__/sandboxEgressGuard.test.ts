@@ -1,6 +1,10 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import http from 'http'
 import https from 'https'
+import {
+  SANDBOX_CONTEXT_SYNC_MAX_BYTES,
+  SANDBOX_CONTEXT_SYNC_MAX_PER_WINDOW,
+} from '@repo/ingestion-core'
 import type { CoordinationConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { toV4WireJson } from '../../ingestion-core/test-fixtures/handshakeV4Wire'
@@ -19,6 +23,10 @@ process.env.COORD_TEST_MODE = '1'
  * sealed_service_rpc) is
  * permitted. Host devices and unknown senders are unaffected. INV-HANDSHAKE:
  * lifecycle capsules from the sandbox are accepted.
+ *
+ * The cap and the rate are read from ingestion-core as the relay sees them, so
+ * the tests hold under any runner: the package's vitest config sets a small cap
+ * and rate, the repository's runner (pnpm test:relay) leaves the defaults.
  */
 
 const SAME_USER = 'sameuser'
@@ -224,8 +232,10 @@ describe('coordination /beap/capsule — sandbox egress backstop (P2)', () => {
   test('context_sync from sandbox is permitted (within cap)', async () => {
     const hs = 'hs-sbx-ctx-ok'
     await registerSandboxHandshake(port, hs, 'dev-host-3', 'dev-sand-ctx-ok')
+    const body = lifecycleCapsule(hs, 'context_sync', 'dev-sand-ctx-ok', 'dev-host-3')
+    expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(SANDBOX_CONTEXT_SYNC_MAX_BYTES)
     const r = await request(port, 'POST', '/beap/capsule', {
-      body: lifecycleCapsule(hs, 'context_sync', 'dev-sand-ctx-ok', 'dev-host-3'),
+      body,
       auth: AUTH,
       contentType: 'application/json',
     })
@@ -252,11 +262,13 @@ describe('coordination /beap/capsule — sandbox egress backstop (P2)', () => {
   test('context_sync over the byte cap from sandbox → 413 sandbox_context_sync_over_cap', async () => {
     const hs = 'hs-sbx-ctx-big'
     await registerSandboxHandshake(port, hs, 'dev-host-4', 'dev-sand-ctx-big')
-    // Cap is 4096 bytes in test env; pad well past it.
+    // Pad past the cap in effect.
+    const body = lifecycleCapsule(hs, 'context_sync', 'dev-sand-ctx-big', 'dev-host-4', {
+      filler: 'x'.repeat(SANDBOX_CONTEXT_SYNC_MAX_BYTES),
+    })
+    expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(SANDBOX_CONTEXT_SYNC_MAX_BYTES)
     const r = await request(port, 'POST', '/beap/capsule', {
-      body: lifecycleCapsule(hs, 'context_sync', 'dev-sand-ctx-big', 'dev-host-4', {
-        filler: 'x'.repeat(8192),
-      }),
+      body,
       auth: AUTH,
       contentType: 'application/json',
     })
@@ -267,18 +279,22 @@ describe('coordination /beap/capsule — sandbox egress backstop (P2)', () => {
   test('context_sync rate limit from sandbox → throttled (429) past quota', async () => {
     const hs = 'hs-sbx-ctx-rate'
     await registerSandboxHandshake(port, hs, 'dev-host-5', 'dev-sand-ctx-rate')
-    // Limit is 4 per window in test env.
-    const statuses: number[] = []
-    for (let i = 0; i < 5; i++) {
-      const r = await request(port, 'POST', '/beap/capsule', {
-        body: lifecycleCapsule(hs, 'context_sync', 'dev-sand-ctx-rate', 'dev-host-5', { seq: i }),
-        auth: AUTH,
-        contentType: 'application/json',
-      })
-      statuses.push(r.status)
+    // One more than the limit in effect; every capsule is within the byte cap.
+    const limit = SANDBOX_CONTEXT_SYNC_MAX_PER_WINDOW
+    const results: { status: number; body: string }[] = []
+    for (let i = 0; i <= limit; i++) {
+      const body = lifecycleCapsule(hs, 'context_sync', 'dev-sand-ctx-rate', 'dev-host-5', { seq: i })
+      expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(SANDBOX_CONTEXT_SYNC_MAX_BYTES)
+      results.push(
+        await request(port, 'POST', '/beap/capsule', { body, auth: AUTH, contentType: 'application/json' }),
+      )
     }
-    expect(statuses.slice(0, 4).every((s) => s !== 429)).toBe(true)
-    expect(statuses[4]).toBe(429)
+    for (const r of results.slice(0, limit)) {
+      expect(r.status).not.toBe(429)
+      expect(r.body).not.toContain('sandbox_context_sync_throttled')
+    }
+    expect(results[limit].status).toBe(429)
+    expect(JSON.parse(results[limit].body).code).toBe('sandbox_context_sync_throttled')
   })
 
   test('inference service message (type) from sandbox is permitted', async () => {
