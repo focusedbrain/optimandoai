@@ -42,11 +42,16 @@ class InventoryTest(unittest.TestCase):
         d = yaml.safe_load(open(os.path.join(HERE, "inventory.yaml"), encoding="utf-8"))
         inv = validate(d)
         self.assertEqual((inv.alerts.smtp_host, inv.alerts.smtp_port, inv.alerts.tls), ("smtp.web.de", 587, "starttls"))
-        self.assertEqual(sorted(inv.hosts), ["in1.b3ap.com", "out1.b3ap.com", "pack1.b3ap.com"])
+        self.assertEqual(sorted(inv.hosts), ["in1.b3ap.com", "main.invalid", "out1.b3ap.com", "pack1.b3ap.com"])
         self.assertEqual({n: h.roles for n, h in inv.hosts.items()},
                          {"pack1.b3ap.com": ("base",), "in1.b3ap.com": ("base", "mail-in"),
-                          "out1.b3ap.com": ("base", "mail-out")})
+                          "out1.b3ap.com": ("base", "relay", "mail-out"), "main.invalid": ("main-link",)})
         self.assertEqual(inv.host("out1.b3ap.com").ipv4, "37.114.32.42")
+        # main is published by placeholder only; its address is asked on out1
+        self.assertTrue(inv.host("main.invalid").ipv4_asked)
+        self.assertIsNone(inv.host("main.invalid").ipv4)
+        self.assertEqual((inv.relay.host, inv.relay.name, inv.relay.backup_repository),
+                         ("out1.b3ap.com", "relay.optirando.com", None))
         d["alerts"]["smtp_host"] = None
         with self.assertRaises(InventoryError) as ctx:
             validate(d)
@@ -84,12 +89,12 @@ class InventoryTest(unittest.TestCase):
     def test_exactly_one_relay_host_with_a_main_link(self):
         inv = relay_inventory()
         self.assertEqual(inv.tunnel.client_address, "10.77.0.2")
-        self.assertEqual(inv.relay_settings("c" * 40, "/opt/hostctl/checkout/code").key_release_host, "main.b3ap.com")
+        self.assertEqual(inv.relay_settings("c" * 40, "/opt/hostctl/checkout/code").key_release_host, "main.invalid")
         d = doc(**RELAY_DOC)
         d["hosts"]["pack1.b3ap.com"] = {"roles": ["base", "relay"], "reboot_window": "04:40"}
         self.assertIn("exactly one relay host", refused(d))
         d = doc(**RELAY_DOC)
-        del d["hosts"]["main.b3ap.com"]["ipv4"]
+        del d["hosts"]["main.invalid"]["ipv4"]
         self.assertIn("accepts the tunnel from it only", refused(d))
 
     def test_relay_sections_without_a_relay_host_are_refused(self):
@@ -100,6 +105,36 @@ class InventoryTest(unittest.TestCase):
         d["hosts"]["pack1.b3ap.com"]["ipv4"] = "10.1.2.3"
         self.assertIn("public address", refused(d))
         self.assertIn("587 with tls: starttls", refused(doc(alerts={"smtp_host": "smtp.x.example", "smtp_port": 587, "tls": "implicit"})))
+
+    def test_main_is_a_placeholder_and_its_address_is_asked(self):
+        from relayhost import BACKUP, relay_doc
+        inv = validate(relay_doc())
+        main = inv.host("main.invalid")
+        self.assertTrue(main.placeholder and main.ipv4_asked)
+        self.assertIsNone(main.ipv4)
+        self.assertEqual(inv.own_domains(), {"b3ap.com", "optirando.com"})
+        # only main may stay unnamed, and only main's address may be asked
+        d = relay_doc()
+        d["hosts"]["other.invalid"] = {"roles": ["base"]}
+        self.assertIn(".invalid", refused(d))
+        d = relay_doc()
+        d["hosts"]["out1.b3ap.com"]["ipv4"] = "asked"
+        self.assertIn("asked", refused(d))
+        d = relay_doc()
+        d["hosts"]["main.invalid"]["ipv4"] = "10.0.0.5"
+        self.assertIn("main.invalid", refused(d))
+
+    def test_backup_repository_and_login_keys(self):
+        from relayhost import BACKUP, relay_doc
+        self.assertIsNone(validate(relay_doc()).relay.backup_repository)
+        r = validate(relay_doc(backup_repository=BACKUP)).relay
+        self.assertEqual(r.backup_repository.signature(), "s3://s3.eu-central-2.example.net/wrdesk-relay-backup/relay")
+        self.assertEqual(r.oidc.jwks_url, "https://auth.optirando.com/realms/wrdesk/protocol/openid-connect/certs")
+        self.assertEqual(r.oidc.audience, "wrdesk-orchestrator")
+        for key, bad in (("type", "gcs"), ("full_day", "Sunday"), ("time", "2:30"), ("retention_full", 0),
+                         ("path", "relay"), ("bucket", "")):
+            self.assertIn("backup_repository", refused(relay_doc(backup_repository={**BACKUP, key: bad})), key)
+        self.assertIn("backup_repository", refused(relay_doc(backup_repository={**BACKUP, "secret": "x"})))
 
     def test_own_domains(self):
         self.assertEqual(inventory().own_domains(), {"b3ap.com"})

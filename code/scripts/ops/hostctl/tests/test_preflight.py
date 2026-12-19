@@ -209,7 +209,7 @@ class MailRolesTest(unittest.TestCase):
         self.assertIn("[ok]           DMARC of b3ap.com: v=DMARC1; p=none", out)
         self.assertIn("[later]        DKIM: comes with the mail-out role", out)
         self.assertIn("[ok]           MX of b3ap.com: 10 in1.b3ap.com", out)
-        self.assertIn("later, with the mail roles:\n  - DKIM: comes with the mail-out role", out)
+        self.assertIn("later, when that role goes live:\n  - DKIM: comes with the mail-out role", out)
         self.assertIn("ready to run apply", out)
 
     def test_mail_out_today_port_25_blocked_spf_without_ipv6_no_dmarc_mx_elsewhere(self):

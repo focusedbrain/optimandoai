@@ -20,17 +20,26 @@ class Change:
     restarts: tuple = field(default_factory=tuple)
 
 
-def show(host: Host, changes: list[Change], commit_line: str) -> None:
+def show(host: Host, changes: list[Change], commit_line: str, after: list[Change] | None = None) -> None:
+    """after: the steps that run only once port 22 is confirmed from outside (the relay's steps
+    that need the tunnel through the loaded rule set)."""
+    after = after or []
     host.say("--- plan for this run")
     host.say(commit_line)
-    if not changes:
+    if not changes and not after:
         host.say("nothing to change: every setting of this host's roles is in place")
         return
     for n, c in enumerate(changes, 1):
         host.say(f"{n:2}. {c.what}")
         for line in c.detail.splitlines():
             host.say(f"      {line}")
-    restarted = sorted({r for c in changes for r in c.restarts})
+    if after:
+        host.say("after port 22 is confirmed from outside:")
+        for n, c in enumerate(after, len(changes) + 1):
+            host.say(f"{n:2}. {c.what}")
+            for line in c.detail.splitlines():
+                host.say(f"      {line}")
+    restarted = sorted({r for c in changes + after for r in c.restarts})
     host.say("restarted or reloaded on this run: " + (", ".join(restarted) if restarted else "nothing"))
     host.say("everything else keeps running as it is")
 
@@ -43,7 +52,8 @@ def confirm(host: Host, name: str) -> bool:
     return True
 
 
-def execute(host: Host, changes: list[Change]) -> None:
-    for n, c in enumerate(changes, 1):
-        host.say(f"--- {n}/{len(changes)}: {c.what}")
+def execute(host: Host, changes: list[Change], first: int = 1, total: int | None = None) -> None:
+    total = total or len(changes)
+    for n, c in enumerate(changes, first):
+        host.say(f"--- {n}/{total}: {c.what}")
         c.do()

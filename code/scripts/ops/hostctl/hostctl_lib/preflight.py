@@ -399,7 +399,45 @@ def mx_item(host: Host, inv: Inventory, me: HostEntry) -> Item:
 
 
 # --- the whole run ------------------------------------------------------------------------------------
+def relay_items(host: Host, inv: Inventory, me: HostEntry) -> list[Item]:
+    """The relay role: its public name (switched last) and what the provider's firewall lets in."""
+    from .relay import dns_points_here
+    name = inv.relay.name
+    here, why = dns_points_here(host, inv, me)
+    out = [Item("ok", f"{name} points to this host ({why})") if here else
+           Item("later", f"{name}: {why}",
+                (f"The switch, after the relay runs here: at your DNS provider set the A record of {name} to "
+                 f"{me.ipv4} (Cloudflare: DNS only, not proxied), then run apply here again for the certificate.",),
+                "dns", f"the DNS switch of {name}: A {me.ipv4}, DNS only (after the relay runs here)")]
+    t = inv.tunnel
+    out.append(Item("cannot check", "inbound TCP 80 and 443 from anywhere, and UDP "
+                    f"{t.udp_port} from main only, in the provider's firewall",
+                    ("Only something outside this host can test them: Let's Encrypt (port 80) at the certificate "
+                     "step, the clients (443), main's tunnel (the next out1 run shows whether main connected).",),
+                    "panel", f"provider firewall of {me.short}: inbound TCP 80, 443 from anywhere; UDP {t.udp_port} "
+                             "from main's IPv4 only"))
+    return out
+
+
+def main_link_items(host: Host, inv: Inventory, me: HostEntry) -> list[Item]:
+    t = inv.tunnel
+    relay = inv.host(t.server)
+    return [
+        Item("ok", f"{me.name}: the name is not checked (main is reached through Cloudflare; its address is not "
+                   "published)"),
+        alert_port_item(host, inv),
+        mailbox_item(host, inv),
+        Item("cannot check", f"Plesk firewall: incoming TCP {inv.key_release_port} and ICMP from {t.server_address} "
+                             f"(the tunnel); outgoing UDP to {relay.ipv4} port {t.udp_port} if it filters outgoing",
+             ("Plesk's firewall belongs to Plesk; hostctl never changes it. The relay host's next run shows whether "
+              "the key release answers through the tunnel.",),
+             "you", f"Plesk firewall on {me.short}: allow TCP {inv.key_release_port} and ICMP from {t.server_address}"),
+    ]
+
+
 def collect(host: Host, inv: Inventory, me: HostEntry) -> Result:
+    if "main-link" in me.roles:
+        return Result(main_link_items(host, inv, me))
     addresses = local_addresses(host)
     answering, failed = resolvers_answering(host, me)     # first: the reverse lookups need it
     res = Result()
@@ -414,6 +452,8 @@ def collect(host: Host, inv: Inventory, me: HostEntry) -> Result:
         res.items += mail_out_items(host, me, addresses)
     if any(r in me.roles for r in ("mail-in", "mail-out")):
         res.items.append(mx_item(host, inv, me))
+    if "relay" in me.roles and inv.relay is not None:
+        res.items += relay_items(host, inv, me)
     return res
 
 
@@ -440,7 +480,7 @@ def lines(res: Result, me: HostEntry) -> list[str]:
         out += [f"  - {i.todo or i.text}" for i in _by_lead(unchecked)]
     later = [i for i in res.items if i.status == "later"]
     if later:
-        out.append("later, with the mail roles:")
+        out.append("later, when that role goes live:")
         out += [f"  - {i.todo or i.text}" for i in later]
     info = [i for i in res.items if i.status == "info"]
     if info:

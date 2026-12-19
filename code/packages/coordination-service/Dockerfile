@@ -3,6 +3,12 @@
 # JavaScript).
 # Build from repo root: podman build -t coordination-test -f packages/coordination-service/Dockerfile .
 #
+# Everything the build fetches is pinned: the base image by digest (below), pnpm by version and
+# SHA-512 (package.json packageManager, checked by corepack), the npm packages by pnpm-lock.yaml
+# (--frozen-lockfile, integrity hashes, no install scripts). Nothing comes from apt.
+# hostctl (relay role) builds it on the relay host and runs it as uid 51249 on the host's network,
+# where the firewall lets that uid send nothing but loopback.
+#
 # Base image pinned by digest (the multi-architecture index of node:22-bookworm-slim, Node 22.24.0,
 # image of 2026-12-09). To move it: pull the tag, read the index digest with
 # `podman image inspect node:22-bookworm-slim --format '{{.RepoDigests}}'`, replace both FROM lines.
@@ -25,10 +31,9 @@ RUN corepack enable pnpm \
 
 FROM docker.io/library/node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 
-RUN apt-get update && apt-get install -y --no-install-recommends tini \
-  && rm -rf /var/lib/apt/lists/*
-
-RUN groupadd -r beap && useradd -r -g beap -d /app -s /sbin/nologin beap
+# A fixed uid: the relay host's firewall refuses every outbound packet of uid 51249 except loopback.
+# No init process: the relay handles SIGTERM itself and starts no child processes.
+RUN groupadd -g 51249 beap && useradd -u 51249 -g beap -M -d /app -s /usr/sbin/nologin beap
 
 WORKDIR /app
 
@@ -45,7 +50,7 @@ ENV WRDESK_BUILD_TIME=${WRDESK_BUILD_TIME}
 ENV COORD_PORT=51249
 ENV COORD_HOST=0.0.0.0
 # The relay's store is PostgreSQL: COORD_PG_* and the password file come from the deployment
-# (relayctl), never from the image. Without them the relay refuses to start.
+# (hostctl, relay role), never from the image. Without them the relay refuses to start.
 # The routing key file (decision D-A: e-mail fingerprints), a podman secret too. Without it the
 # relay refuses to start.
 ENV COORD_ROUTING_KEY_FILE=/run/secrets/coord_routing_keys
@@ -55,7 +60,6 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
 
 EXPOSE 51249
 
-USER beap
+USER 51249:51249
 
-ENTRYPOINT ["tini", "--"]
 CMD ["node", "packages/coordination-service/dist/index.js"]

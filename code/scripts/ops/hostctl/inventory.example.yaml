@@ -9,7 +9,9 @@ hosts:
   # reboot_window: "HH:MM" UTC, for hosts with the base role. ipv4/ipv6: optional; when given,
   # check makes sure they are this host's.
   out1.example.com: { ipv4: 192.0.2.10, roles: [base, relay, mail-out], reboot_window: "03:40" }
-  main.example.com: { ipv4: 198.51.100.7, roles: [main-link] }
+  # A host whose name and address must not be published: a name ending in .invalid (main-link
+  # only), and ipv4: asked. apply on the relay host asks for the address and keeps it there.
+  main.invalid:     { ipv4: asked, roles: [main-link] }
   in1.example.com:  { roles: [base, mail-in], reboot_window: "04:10" }
 
 # Alerts: every host sends its own, directly. Mailbox, receiving address and password are asked
@@ -17,7 +19,7 @@ hosts:
 alerts: { smtp_host: smtp.example.net, smtp_port: 465, tls: implicit }
 
 # Only with a relay host (and then all three are required).
-tunnel:      { server: out1.example.com, client: main.example.com, udp_port: 51820, net: 10.77.0.0/30 }
+tunnel:      { server: out1.example.com, client: main.invalid, udp_port: 51820, net: 10.77.0.0/30 }
 key_release: { port: 7500 }      # Tang on main, on the tunnel address only
 relay:
   host: out1.example.com
@@ -28,7 +30,22 @@ relay:
   etcd: { client_port: 2379, peer_port: 2380 }
   patroni: { rest_port: 8008 }
   replicas: []
-  backup_repository: null        # none yet: check, apply and /health say so loudly
+  # Login keys the relay accepts: fetched by hostctl (root) and served to the relay on loopback.
+  oidc: { issuer: "https://auth.example.com/realms/wrdesk", audience: wrdesk-orchestrator }
+  # null: none yet; check, apply and /health say so loudly. With a repository, apply asks for the
+  # access key on the host, makes the encryption key and shows it once, and switches it on.
+  # full_day: the weekly full backup (Mon..Sun), differential on the other days, at time (UTC).
+  # retention_full: full backups kept (1..52); WAL older than the oldest kept full is expired.
+  backup_repository:
+    type: s3
+    endpoint: s3.example.net
+    region: eu-central-1
+    bucket: relay-backup
+    path: /relay
+    uri_style: host              # or path
+    full_day: Sun
+    time: "02:30"
+    retention_full: 2
 
 # Optional: refused outbound traffic that is known and harmless. It stays refused; only its alert
 # stops. apply shows the list in its plan. See README "Refused outbound traffic".

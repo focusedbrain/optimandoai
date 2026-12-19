@@ -130,7 +130,10 @@ def _hosts_text(current: str, me: HostEntry) -> str:
 
 
 def changes(host: Host, inv: Inventory, me: HostEntry, facts: Facts, tool_entry: str,
-            alert_answers: dict | None, firewall_pending: list, first_run: bool) -> list[Change]:
+            alert_answers: dict | None, firewall_pending: list, first_run: bool,
+            role_changes: list[Change] | None = None, local: dict | None = None) -> list[Change]:
+    """role_changes: the other roles' steps that come before the firewall (their users exist when
+    the rules name them). local: answers kept on this host that the rules need (link.py)."""
     out: list[Change] = []
 
     # host name, /etc/hosts, cloud-init
@@ -208,7 +211,10 @@ def changes(host: Host, inv: Inventory, me: HostEntry, facts: Facts, tool_entry:
     # refused outbound traffic known and harmless: read by the health check, so only through a plan
     out += known_drops_changes(host, inv, me)
 
+    # the other roles' steps that the rules need (their packages, users, the tunnel)
+    out += role_changes or []
+
     # firewall last: everything it names exists by now
     out += firewall.changes(host, inv, me, "nftables" in facts.installed and host.which("nft") is not None, firewall_pending,
-                            cloud_init=facts.cloud_init, before=switch_off_change(host))
+                            cloud_init=facts.cloud_init, before=switch_off_change(host), local=local)
     return out

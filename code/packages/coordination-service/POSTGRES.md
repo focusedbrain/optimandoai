@@ -136,8 +136,9 @@ Deleting the row at the ACK removes it from the live tables. Copies remain elsew
 | backups | a backup taken while the capsule was stored keeps it until that backup expires: the same span |
 | locked object store | the later of the backup's expiry and the Object Lock period |
 
-This repository has no pgBackRest configuration; the span is set by the operator's settings. With
-weekly full backups and two fulls kept, an acknowledged capsule can exist in the archive and in
+hostctl's relay role writes the pgBackRest configuration (`scripts/ops/hostctl`, `relay.backup_repository`
+in its inventory: weekly full, differential on the other days, `retention_full` fulls kept, the
+repository encrypted with AES-256). With weekly full backups and two fulls kept, an acknowledged capsule can exist in the archive and in
 backups for up to about 21 days; with four fulls, about 35 days. The capsule is end-to-end
 encrypted to the recipient, so these copies are ciphertext plus the routing metadata of the row.
 `removal_log` keeps the capsule id and the rule (`acknowledged`) for 90 days, not the content.

@@ -36,6 +36,10 @@ def identify(host: Host, inv: Inventory, facts: Facts, requested: str | None) ->
                          f"--host NAME, NAME one of: {', '.join(sorted(inv.hosts))}.")
             return None, rep
         entry = inv.host(matches.pop())
+    if "main-link" in entry.roles:
+        rep.ok(f"this host is {entry.name} (roles: {', '.join(entry.roles)}); its name is not checked in public DNS "
+               "(main is reached through Cloudflare, its own address is not published)")
+        return entry, rep
     check_public_name(rep, host, entry, facts)
     for label, addr in (("ipv4", entry.ipv4), ("ipv6", entry.ipv6)):
         if addr and addr not in facts.addresses:

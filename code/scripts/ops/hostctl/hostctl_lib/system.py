@@ -62,6 +62,17 @@ class Host:
             return Result(124, "", f"{argv[0]}: timed out after {timeout} s")
         return Result(p.returncode, p.stdout, p.stderr)
 
+    def run_input(self, argv: list[str], data: str, timeout: int = 120) -> Result:
+        """A command with data on stdin (a key, a passphrase): never on the command line, never printed."""
+        e = dict(os.environ, LC_ALL="C", LANG="C")
+        try:
+            p = subprocess.run(argv, input=data.encode(), capture_output=True, env=e, timeout=timeout, check=False)
+        except FileNotFoundError:
+            return Result(127, "", f"{argv[0]}: not found")
+        except subprocess.TimeoutExpired:
+            return Result(124, "", f"{argv[0]}: timed out after {timeout} s")
+        return Result(p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"))
+
     def which(self, cmd: str) -> str | None:
         return shutil.which(cmd)
 
@@ -122,6 +133,17 @@ class Host:
             return Result(0)
         self.say(f"[run] {what}")
         r = self.run(argv, env=env, timeout=timeout)
+        if not r.ok:
+            raise HostError(f"{what} failed (exit {r.rc}): {(r.err or r.out).strip()[-2000:]}")
+        return r
+
+    def change_input(self, argv: list[str], data: str, what: str, timeout: int = 1800) -> Result:
+        """change() with data on stdin; the data is never printed."""
+        if self.dry_run:
+            self.say(f"[dry-run] would {what}: {' '.join(argv)}")
+            return Result(0)
+        self.say(f"[run] {what}")
+        r = self.run_input(argv, data, timeout=timeout)
         if not r.ok:
             raise HostError(f"{what} failed (exit {r.rc}): {(r.err or r.out).strip()[-2000:]}")
         return r

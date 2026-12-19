@@ -7,8 +7,8 @@ repository at a pinned commit. It needs Python 3 and `python3-yaml`, nothing fro
 | Role | Hosts | State |
 |---|---|---|
 | `base` | every fresh host (Ubuntu 26.04): the host's only firewall owner, hardening, updates, reboots, health and alerts | built |
-| `relay` | the relay host (out1): the coordination relay and its PostgreSQL | not built yet (its checks and package step exist, see below) |
-| `main-link` | main (Ubuntu 24.04, Plesk): tunnel, key release, alerts; never the base role | not built yet |
+| `relay` | the relay host (out1): the coordination relay, its PostgreSQL on an encrypted volume, nginx, the certificate, the backup | built |
+| `main-link` | main (Ubuntu 24.04, Plesk): tunnel, key release, alerts; never the base role | built |
 | `mail-in`, `mail-out` | the incoming (in1) and outgoing (out1) mail hosts; need the base role | not built yet; `preflight` already shows what they need |
 
 A role is added to a host in the inventory and set up by another run. It never reopens or
@@ -76,6 +76,8 @@ done by hand on the host.
 | `hostctl health` | Every minute (`hostctl-health.timer`): the conditions under "Alerts", and refused outbound traffic (see "Refused outbound traffic"). |
 | `hostctl reboot-if-required` | In the reboot window (`hostctl-reboot.timer`). |
 | `hostctl reboot-gate` | Exit 0 when this host may reboot now, else 1 with the reason. mail-edge's health check asks it. |
+| `hostctl relay-volume open [--passphrase]`, `hostctl relay-volume close` | The relay's data volume (`wrdesk-relay-volume.service` runs `open` at boot). `open` unlocks through main's key release and retries every 30 s; `--passphrase` asks for the recovery passphrase instead (main unreachable). |
+| `hostctl relay-backup-recorded` | After each backup (`wrdesk-relay-backup@.service`): records the newest backup's time for the relay's `/health`. |
 
 `check` stops (`[FAIL]`) on: not root; not running from `/opt/hostctl/checkout`; a checkout not
 owned by root, writable by others, or with local changes; a host name whose public A record is
@@ -111,7 +113,8 @@ address belongs in it. The whole format, with the relay sections, is in
 - `hosts`: full name -> `roles`, optional `ipv4`/`ipv6` (checked to be this host's),
   `reboot_window` (`"HH:MM"` UTC, every host with the base role). Roles: `base`, `relay`,
   `main-link`, `mail-in`, `mail-out`. The mail roles need the base role; their mail domain is the
-  host name's domain (`out1.b3ap.com`: `b3ap.com`).
+  host name's domain (`out1.b3ap.com`: `b3ap.com`). A host that must not be published (main,
+  behind Cloudflare) is named `<something>.invalid` with `ipv4: asked`; only main-link may be.
 - `alerts`: `smtp_host`, `smtp_port` and `tls` of the alert mailbox provider (465 implicit or
   587 starttls). Mailbox login, sender, receiving address and password are asked on each host.
 - `tunnel`, `key_release`, `relay`: only with a relay host, and then all three. One relay host
@@ -369,14 +372,92 @@ failed lookup is tried again the next day.
 | `/var/lib/hostctl/alerts.json` | which alerts were sent when |
 | `/etc/hostctl/known-drops.json` | refused outbound traffic marked known (from the inventory, written by apply) |
 | `/var/lib/hostctl/drops.json` | the drop sensor: journal cursor, counter, destinations seen and when they were alerted |
+| `/etc/hostctl/link.json` | relay host and main: the other side's public block; on the relay host also main's IPv4 (root, 0600) |
+| `/etc/wireguard/wg-relay.key`, `wg-relay.conf` | the tunnel: this host's private key (0600, never leaves the host) and the interface (no secret) |
+| `/etc/wrdesk-relay/secrets/` | relay host: database passwords, routing key (root, 0700/0600; generated there, never printed) |
+| `/var/lib/wrdesk-relay/pgdata.luks` | relay host: the data volume (LUKS2), mounted at `/var/lib/wrdesk-relay/pgdata` |
+| `/var/lib/hostctl/relay-state.json` | relay host: what the relay role did (pins, volume, database, backup, measured reboot); no secret |
+| `/etc/pgbackrest/pgbackrest.conf`, `conf.d/hostctl-secrets.conf` | relay host: the backup; the second holds the access key and encryption key (postgres, 0600) |
+| `/var/lib/tang`, `/etc/systemd/system/tangd.socket.d/50-hostctl.conf` | main: the key release's keys (never leave main) and its socket on the tunnel address |
 
-## The relay role (not run yet)
+## The relay role
 
-The relay role is the next step. Its read-only checks (`relay_checks.py`) and its package step
-(`relay_packages.py`, PGDG packages and etcd) were built earlier as the tool's steps 1 and 2 and
-are kept unchanged; `hostctl apply` does not run them yet. Pins (`hostctl_lib/pins.py`):
-PostgreSQL 18.7, Patroni 4.1.5, pgBackRest 2.60.1 from the PostgreSQL apt repository; etcd
-3.6.17 with its SHA-256. A pin changes only in its own commit.
+The relay (`packages/coordination-service`) on the relay host (out1), with its database on a volume
+that only main's key release (or the recovery passphrase on paper) opens. The details of each step
+are in `hostctl_lib/relay.py`; the plan shows each one before anything changes.
+
+**Run in four sittings, all by hand:**
+
+1. **out1, `apply`.** Asks once for main's public IPv4 (kept on out1 only, in
+   `/etc/hostctl/link.json`; the plan, the rules shown and every message print `<main's IPv4>`
+   instead), and for main's public block (Enter: not yet). Installs the pinned server packages and
+   the Ubuntu ones, creates the user `wrdesk-relay` (uid and gid 51249), makes the tunnel key and
+   loads the firewall. After port 22 is confirmed it prints out1's block:
+   `hostctl-link out1 wg=<public key>`. Everything that needs the tunnel waits (`[later]`).
+2. **main, the bootstrap line with `--host main.invalid`** (main-link, below). Asks for out1's
+   block and prints main's: `hostctl-link main wg=<public key> tang=<thumbprint>`.
+3. **main, Plesk's firewall, by hand:** the one rule `check` on main prints.
+4. **out1, `apply` again**, with main's block pasted. Then, after the outside check: secrets, the
+   data volume (the recovery passphrase is shown once; the run waits for `written down` and for it
+   typed back from paper, then clears the screen), etcd, Patroni, the database, the login keys,
+   nginx on port 80, the image, the migration, the relay, and a reboot that measures how long the
+   relay is down. `health` reports the seconds once the relay answers again.
+
+The certificate follows the DNS switch (RUNBOOK of the relay, "The switch"): once
+`relay.optirando.com` points to out1's address, `apply` asks for the Let's Encrypt subscriber
+agreement, fetches the certificate and opens 443. Before that, `check` and `apply` show it as
+waiting. A second run with nothing new plans nothing; a hostctl commit that leaves the relay's
+sources alone keeps the relay running (the image's tag is a hash of their git objects).
+
+**The relay process sends nothing off the host.** It runs in a rootful podman container on the
+host's network as uid 51249 (`--user 51249:51249 --read-only --cap-drop=all
+--security-opt=no-new-privileges`), listening on 127.0.0.1 only. The firewall's second outbound
+rule, right after loopback and before every other rule, refuses and logs every packet of uid 51249:
+it cannot use root's HTTPS rule, the time rules or DNS. What it needs from outside is brought to
+it: the login keys of `relay.oidc` are fetched by hostctl (root) every 5 minutes and served to it by
+nginx on `127.0.0.1:51250`; the database is on loopback. nginx terminates TLS and passes `/beap/`,
+`/beap/ws`, `/api/coordination/` and `/health` to it; everything else is 404, and its access log
+holds no query strings.
+
+**The image is built on out1 as root** (`podman build --network=host`), from `git archive` of the
+checkout's commit, never the work tree. Its traffic leaves as root through root's HTTPS rule and
+fetches only pinned things: the base image by digest (Dockerfile), pnpm by version and SHA-512
+(`packageManager` in `package.json`, checked by corepack), the npm packages by `pnpm-lock.yaml`
+(`--frozen-lockfile`, integrity hashes, no install scripts). No apt in the image.
+
+**The data volume** is a 20 GiB LUKS2 file, unlocked at boot by `wrdesk-relay-volume.service`
+through Clevis and main's Tang (pinned by thumbprint), retried every 30 s and never blocking the
+boot; Patroni waits for it. The second key slot is the recovery passphrase, shown once and stored
+nowhere: with main gone, `hostctl relay-volume open --passphrase` opens it.
+
+**Relay backup.** Off until the inventory has `relay.backup_repository` (format in
+`inventory.example.yaml`). Switching it on is that entry and one `apply` on out1: it asks for the
+bucket's access key (hidden, twice), makes the repository's encryption key and shows it once (the
+run waits for `written down` again), opens TCP 443 for user postgres, writes
+`/etc/pgbackrest/pgbackrest.conf` (S3, AES-256-CBC, `retention_full` full backups kept, zstd),
+creates the stanza, switches Patroni's `archive_command` to pgBackRest (a reload; `archive_mode`
+is on from the start, so no restart), checks the archive, takes the first full backup and enables
+the timers: full on `full_day`, differential on the other days, at `time` UTC. `health` alerts when
+the newest backup is older than 26 h (critical at 50 h) or WAL archiving fails. The restore test
+is in the relay's RUNBOOK.
+
+Pins (`hostctl_lib/pins.py`): PostgreSQL 18.7, Patroni 4.1.5, pgBackRest 2.60.1 from the
+PostgreSQL apt repository; etcd 3.6.17 with its SHA-256. A pin changes only in its own commit.
+
+## The main-link role
+
+On main only, never with the base role: Plesk owns main's firewall, SSH and updates, and none of
+them is touched; neither are Keycloak and the old relay. The bootstrap line is the same, with
+`--host main.invalid` (main is not named in the repository; hostctl does not check its public
+name). `apply` on main: Tang's socket is set to `10.77.0.2:7500` before the package is installed
+(it never takes port 80); the packages `wireguard-tools` and `tang`; main's alert mailbox; the
+tunnel key and `wg-relay` (connects to out1, keepalive 25 s); Tang's keys; a health check every
+minute. No outside check (no firewall change), no reboot. It ends with main's block and the Plesk
+firewall rule to add by hand: incoming TCP 7500 and ICMP from 10.77.0.1, and, if Plesk filters
+outgoing traffic, outgoing UDP to out1 port 51820.
+
+On main, `health` alerts when the tunnel, once seen, has had no handshake for 3 minutes, when the
+key release does not answer, and when the disk runs low.
 
 ## Tests
 

@@ -4,14 +4,34 @@
 version: 2
 
 hosts:
-  # Fresh Ubuntu 26.04 hosts. The base role is built. The mail roles (in1, out1) are listed so
-  # that preflight shows what they need before they are built; apply does nothing for them yet.
-  # The relay role (out1) is added here when it is built.
+  # Fresh Ubuntu 26.04 hosts. The base and relay roles are built. The mail roles (in1, out1) are
+  # listed so that preflight shows what they need before they are built; apply does nothing for
+  # them yet.
   pack1.b3ap.com: { roles: [base], reboot_window: "04:40" }
   in1.b3ap.com:   { roles: [base, mail-in], reboot_window: "04:10" }
-  out1.b3ap.com:  { ipv4: 37.114.32.42, ipv6: "2a04:e8c0:18:83ce::1", roles: [base, mail-out], reboot_window: "03:40" }
+  out1.b3ap.com:  { ipv4: 37.114.32.42, ipv6: "2a04:e8c0:18:83ce::1", roles: [base, relay, mail-out], reboot_window: "03:40" }
+  # main (Plesk, Keycloak) sits behind Cloudflare: its name and address are not published.
+  # apply on out1 asks for its IPv4 and keeps it on out1 only (/etc/hostctl/link.json).
+  main.invalid:   { ipv4: asked, roles: [main-link] }
 
 alerts:
   smtp_host: smtp.web.de # the alert mailbox provider's submission host
   smtp_port: 587
   tls: starttls
+
+# The relay (wrdesk coordination service) on out1, with its key release on main.
+tunnel:      { server: out1.b3ap.com, client: main.invalid, udp_port: 51820, net: 10.77.0.0/30 }
+key_release: { port: 7500 }
+relay:
+  host: out1.b3ap.com
+  name: relay.optirando.com
+  port: 51249
+  data_volume: { file: /var/lib/wrdesk-relay/pgdata.luks, size_gib: 20 }
+  database: { port: 5432, shared_buffers_mb: 512, max_connections: 30, work_mem_mb: 4 }
+  etcd: { client_port: 2379, peer_port: 2380 }
+  patroni: { rest_port: 8008 }
+  replicas: []
+  # Switching the backup on is this entry and one apply on out1 (README "Relay backup"):
+  #   backup_repository: { type: s3, endpoint: ..., region: ..., bucket: ..., path: /relay,
+  #                        full_day: Sun, time: "02:30", retention_full: 2 }
+  backup_repository: null

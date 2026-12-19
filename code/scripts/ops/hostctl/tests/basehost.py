@@ -36,9 +36,9 @@ INVENTORY_DOC = {
 RELAY_DOC = {
     "hosts": {
         "out1.b3ap.com": {"ipv4": "37.114.32.42", "roles": ["base", "relay"], "reboot_window": "03:40"},
-        "main.b3ap.com": {"ipv4": "198.51.100.7", "roles": ["main-link"]},
+        "main.invalid": {"ipv4": "198.51.100.7", "roles": ["main-link"]},
     },
-    "tunnel": {"server": "out1.b3ap.com", "client": "main.b3ap.com", "udp_port": 51820, "net": "10.77.0.0/30"},
+    "tunnel": {"server": "out1.b3ap.com", "client": "main.invalid", "udp_port": 51820, "net": "10.77.0.0/30"},
     "key_release": {"port": 7500},
     "relay": {
         "host": "out1.b3ap.com", "name": "relay.optirando.com", "port": 51249,
@@ -241,7 +241,7 @@ class BaseHost(FakeHost):
     def sleep(self, seconds):
         self.clock += seconds
         if self.confirm_from:
-            code = next((m.group(1) for l in self.lines for m in [re.search(r"confirm-ssh ([0-9a-f]{8})$", l)] if m), None)
+            code = next((m.group(1) for l in reversed(self.lines) for m in [re.search(r"confirm-ssh ([0-9a-f]{8})$", l)] if m), None)
             if code:
                 self.files[firewall.CONFIRM_FILE] = json.dumps({
                     "code": code, "ssh_connection": self.confirm_from,

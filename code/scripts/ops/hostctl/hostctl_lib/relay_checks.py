@@ -200,9 +200,12 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
 
     # --- ports -----------------------------------------------------------------------------
     socks = listening(host)
+    ours = bool(state.get("volume"))     # the relay's services run here, set up by hostctl
     for name, port in inv.local_ports().items():
         users = sorted({f"{a}:{p} ({proc})" for a, p, proc in socks if p == port})
-        if users:
+        if users and ours and all(a.startswith("127.") for a, p, _ in socks if p == port):
+            rep.ok(f"port {port} ({name}): the relay's own, on loopback ({', '.join(users)})")
+        elif users:
             rep.fail(f"port {port} ({name}) is in use: {', '.join(users)}")
         else:
             rep.ok(f"port {port} ({name}) is free")
@@ -318,8 +321,13 @@ def run_checks(host: Host, inv: Inventory, inventory_path: str, tool_dir: str) -
              f"curl -fsSL https://github.com/etcd-io/etcd/releases/download/v{pins.ETCD_VERSION}/SHA256SUMS | grep linux-amd64")
 
     # --- backups: loud, never silent -----------------------------------------------------------
-    rep.warn("NO BACKUP REPOSITORY CONFIGURED. A lost disk or volume loses every handshake registration, "
-             "pairing code and pending capsule. The relay runs and /health says so (database.backup.note).")
+    if inv.backup_repository is None:
+        rep.warn("NO BACKUP REPOSITORY CONFIGURED. A lost disk or volume loses every handshake registration, "
+                 "pairing code and pending capsule. The relay runs and /health says so (database.backup.note).")
+    else:
+        b = inv.backup_repository
+        rep.ok(f"backup repository {b.signature()}: full {b.full_day} {b.time} UTC, differential the other days, "
+               f"{b.retention_full} full backups kept")
     return rep
 
 

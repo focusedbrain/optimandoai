@@ -39,8 +39,8 @@ def _matches(tokens: list[str], p: dict) -> str | None:
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t == "oif":
-            if p.get("oif", "eth0") != tokens[i + 1]:
+        if t in ("oif", "iif"):
+            if p.get(t, "eth0") != tokens[i + 1]:
                 return None
             i += 2
         elif t == "ct" and tokens[i + 1] == "state":
@@ -84,9 +84,9 @@ def _matches(tokens: list[str], p: dict) -> str | None:
             if p["proto"] != t or str(p.get(tokens[i + 1])) not in ports:
                 return None
             i = j
-        elif t in ("ip", "ip6") and tokens[i + 1] == "daddr":
+        elif t in ("ip", "ip6") and tokens[i + 1] in ("daddr", "saddr"):
             addrs, j = _take_set(tokens, i + 2)
-            if p.get("family", 4) != (4 if t == "ip" else 6) or p["daddr"] not in addrs:
+            if p.get("family", 4) != (4 if t == "ip" else 6) or p.get(tokens[i + 1]) not in addrs:
                 return None
             i = j
         elif t in ("icmp", "icmpv6") and tokens[i + 1] == "type":

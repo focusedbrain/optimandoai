@@ -32,10 +32,16 @@ class HostEntry:
     ipv4: str | None = None
     ipv6: str | None = None
     reboot_window: str | None = None  # "HH:MM" UTC; every host with the base role has one
+    ipv4_asked: bool = False          # ipv4: asked -- the address stays on the hosts, never in the repository
 
     @property
     def short(self) -> str:
         return self.name.split(".", 1)[0]
+
+    @property
+    def placeholder(self) -> bool:
+        """A name under .invalid: the real name is not published (main, behind Cloudflare)."""
+        return self.name.endswith(".invalid")
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,34 @@ class Database:
 
 
 @dataclass(frozen=True)
+class BackupRepository:
+    """An S3 bucket for pgBackRest. Its access key and the encryption key are asked on the relay
+    host and kept there; the bucket's Object Lock is set at the provider."""
+    endpoint: str
+    region: str
+    bucket: str
+    path: str = "/relay"
+    uri_style: str = "host"           # host | path
+    full_day: str = "Sun"             # the weekly full backup; a differential on the other days
+    time: str = "02:30"               # UTC
+    retention_full: int = 2           # full backups kept (each with its differentials and WAL)
+
+    def signature(self) -> str:
+        """What a stanza belongs to: another bucket or path is another repository."""
+        return f"s3://{self.endpoint}/{self.bucket}{self.path}"
+
+
+@dataclass(frozen=True)
+class Oidc:
+    issuer: str = "https://auth.optirando.com/realms/wrdesk"
+    audience: str = "wrdesk-orchestrator"
+
+    @property
+    def jwks_url(self) -> str:
+        return f"{self.issuer}/protocol/openid-connect/certs"
+
+
+@dataclass(frozen=True)
 class Relay:
     host: str
     name: str
@@ -108,7 +142,8 @@ class Relay:
     etcd_peer_port: int
     patroni_rest_port: int
     replicas: tuple = field(default_factory=tuple)
-    backup_repository: object = None
+    backup_repository: BackupRepository | None = None
+    oidc: Oidc = field(default_factory=Oidc)
 
 
 @dataclass(frozen=True)
@@ -131,7 +166,7 @@ class Inventory:
 
     def own_domains(self) -> set[str]:
         """The domains of our own hosts: an alert must leave through, and reach, someone else's."""
-        names = list(self.hosts) + ([self.relay.name] if self.relay else [])
+        names = [n for n, h in self.hosts.items() if not h.placeholder] + ([self.relay.name] if self.relay else [])
         return {".".join(n.split(".")[-2:]) for n in names}
 
     def key_release_url(self) -> str | None:
@@ -147,7 +182,7 @@ class Inventory:
             relay_host=r.host, key_release_host=self.tunnel.client, db_port=r.database.port,
             data_volume=r.data_volume, relay_commit=commit, code_dir=code_dir, relay_port=r.port,
             etcd_client_port=r.etcd_client_port, etcd_peer_port=r.etcd_peer_port,
-            patroni_rest_port=r.patroni_rest_port,
+            patroni_rest_port=r.patroni_rest_port, backup_repository=r.backup_repository,
         )
 
 
@@ -222,6 +257,13 @@ def _host_entry(name: object, d: object) -> HostEntry:
     for r in MAIL_ROLES:
         if r in roles and "base" not in roles:
             raise InventoryError(f"hosts.{fq}: the {r} role needs the base role (the host's firewall owner)")
+    if fq.endswith(".invalid") and roles != ["main-link"]:
+        raise InventoryError(f"hosts.{fq}: a name under .invalid is a placeholder for a host whose name is not "
+                             "published; only main-link runs there")
+    asked = e.get("ipv4") == "asked"
+    if asked and roles != ["main-link"]:
+        raise InventoryError(f"hosts.{fq}.ipv4: 'asked' is only for the main-link host (its address is asked on "
+                             "the relay host and stays there)")
     window = e.get("reboot_window")
     if "base" in roles:
         if not isinstance(window, str) or not _WINDOW.match(window):
@@ -230,9 +272,9 @@ def _host_entry(name: object, d: object) -> HostEntry:
         raise InventoryError(f"hosts.{fq}.reboot_window: only for hosts with the base role")
     return HostEntry(
         name=fq, roles=tuple(roles),
-        ipv4=_public(e["ipv4"], f"hosts.{fq}.ipv4", 4) if "ipv4" in e else None,
+        ipv4=_public(e["ipv4"], f"hosts.{fq}.ipv4", 4) if "ipv4" in e and not asked else None,
         ipv6=_public(e["ipv6"], f"hosts.{fq}.ipv6", 6) if "ipv6" in e else None,
-        reboot_window=window,
+        reboot_window=window, ipv4_asked=asked,
     )
 
 
@@ -251,7 +293,7 @@ def _alerts(d: object) -> Alerts:
 
 def _relay(d: object, host: str) -> Relay:
     r = _section(d, "relay", {"host", "name", "port", "data_volume", "database", "etcd", "patroni",
-                              "replicas", "backup_repository"},
+                              "replicas", "backup_repository", "oidc"},
                  {"host", "name", "data_volume", "database", "replicas", "backup_repository"})
     if _fqdn(r["host"], "relay.host") != host:
         raise InventoryError(f"relay.host must be the host with the relay role ({host})")
@@ -262,8 +304,13 @@ def _relay(d: object, host: str) -> Relay:
     patroni = _section(r.get("patroni", {}), "relay.patroni", {"rest_port"}, set())
     if r["replicas"] != []:
         raise InventoryError("relay.replicas: one node in this version; leave it empty ([])")
-    if r["backup_repository"] is not None:
-        raise InventoryError("relay.backup_repository: not built yet in this version; leave it empty (null)")
+    oidc = _section(r.get("oidc", {}), "relay.oidc", {"issuer", "audience"}, set())
+    issuer = oidc.get("issuer", Oidc.issuer)
+    if not isinstance(issuer, str) or not re.match(r"^https://[a-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$", issuer) or issuer.endswith("/"):
+        raise InventoryError("relay.oidc.issuer: the issuer URL, https://, without a trailing slash")
+    audience = oidc.get("audience", Oidc.audience)
+    if not isinstance(audience, str) or not re.match(r"^[A-Za-z0-9._-]{1,100}$", audience):
+        raise InventoryError("relay.oidc.audience: the client id the tokens are issued for")
     relay = Relay(
         host=host,
         name=_fqdn(r["name"], "relay.name"),
@@ -279,11 +326,47 @@ def _relay(d: object, host: str) -> Relay:
         etcd_client_port=_port(etcd.get("client_port", 2379), "relay.etcd.client_port"),
         etcd_peer_port=_port(etcd.get("peer_port", 2380), "relay.etcd.peer_port"),
         patroni_rest_port=_port(patroni.get("rest_port", 8008), "relay.patroni.rest_port"),
+        backup_repository=_backup(r["backup_repository"]),
+        oidc=Oidc(issuer=issuer, audience=audience),
     )
     ports = [relay.port, relay.database.port, relay.etcd_client_port, relay.etcd_peer_port, relay.patroni_rest_port]
     if len(set(ports)) != len(ports):
         raise InventoryError("relay: every service needs its own port")
     return relay
+
+
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _backup(d: object) -> BackupRepository | None:
+    if d is None:
+        return None
+    b = _section(d, "relay.backup_repository",
+                 {"type", "endpoint", "region", "bucket", "path", "uri_style", "full_day", "time", "retention_full"},
+                 {"type", "endpoint", "region", "bucket"})
+    if b["type"] != "s3":
+        raise InventoryError("relay.backup_repository.type: s3 (an S3 bucket with Object Lock)")
+    if not isinstance(b["region"], str) or not re.match(r"^[a-z0-9-]{2,40}$", b["region"]):
+        raise InventoryError("relay.backup_repository.region: the provider's region name (for example eu-central-2)")
+    bucket = b["bucket"]
+    if not isinstance(bucket, str) or not re.match(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", bucket):
+        raise InventoryError("relay.backup_repository.bucket: a bucket name (3-63 of a-z 0-9 . -)")
+    path = b.get("path", "/relay")
+    if not isinstance(path, str) or not re.match(r"^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$", path):
+        raise InventoryError("relay.backup_repository.path: a path in the bucket, starting with / (for example /relay)")
+    style = b.get("uri_style", "host")
+    if style not in ("host", "path"):
+        raise InventoryError("relay.backup_repository.uri_style: host or path")
+    day = b.get("full_day", "Sun")
+    if day not in _DAYS:
+        raise InventoryError(f"relay.backup_repository.full_day: one of {', '.join(_DAYS)}")
+    t = b.get("time", "02:30")
+    if not isinstance(t, str) or not _WINDOW.match(t):
+        raise InventoryError('relay.backup_repository.time: "HH:MM" UTC, in quotes')
+    return BackupRepository(
+        endpoint=_fqdn(b["endpoint"], "relay.backup_repository.endpoint"), region=b["region"], bucket=bucket,
+        path=path, uri_style=style, full_day=day, time=t,
+        retention_full=_int(b.get("retention_full", 2), "relay.backup_repository.retention_full", 1, 52, "a count"))
 
 
 def _tunnel(d: object, server: str, client: str) -> Tunnel:
@@ -378,8 +461,9 @@ def validate(doc: object) -> Inventory:
     if not links:
         raise InventoryError("hosts: the relay role needs a main-link host (key release and tunnel)")
     link = links[0]
-    if link.ipv4 is None:
-        raise InventoryError(f"hosts.{link.name}.ipv4: needed, the relay host accepts the tunnel from it only")
+    if link.ipv4 is None and not link.ipv4_asked:
+        raise InventoryError(f"hosts.{link.name}.ipv4: needed, the relay host accepts the tunnel from it only "
+                             "(an address, or 'asked': asked on the relay host and kept there)")
     missing = {"relay", "tunnel", "key_release"} - set(top)
     if missing:
         raise InventoryError(f"missing setting(s) for the relay role: {', '.join(sorted(missing))}")

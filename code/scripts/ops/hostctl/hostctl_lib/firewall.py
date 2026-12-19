@@ -65,10 +65,48 @@ class OutRule:
     provider: tuple = ()
 
 
-def role_rules(inv: Inventory, me: HostEntry) -> tuple[list[str], list[OutRule]]:
-    """(input rules, output rules) the host's other roles need. None are built yet: port 25
-    outbound comes with the mail role on out1, the tunnel with the relay role."""
-    return [], []
+# The relay process (in its container, on the host's network) runs as this user and uid. It has no
+# outbound rule: it may send only inside this host (loopback). Fixed, so the rules and the
+# container agree; the image creates the same uid (packages/coordination-service/Dockerfile).
+RELAY_USER = "wrdesk-relay"
+RELAY_UID = 51249
+
+
+def relay_first_rules() -> OutRule:
+    """Right after loopback, before every other rule: nothing else from the relay's user leaves."""
+    return OutRule((f"meta skuid {RELAY_UID} limit rate {DROP_LOG_RATE}/minute burst 10 packets log prefix "
+                    f'"{DROP_LOG}" level info flags skuid',
+                    f'meta skuid {RELAY_UID} counter name "{DROP_COUNTER}" reject with icmpx type admin-prohibited'),
+                   f"The relay (user {RELAY_USER}, uid {RELAY_UID}) may send only inside this host (loopback: its "
+                   "database, nginx, the local copy of the login keys); anything else it sends is refused here, "
+                   "before any other rule (also root's HTTPS and time sync), counted and logged.")
+
+
+def role_rules(inv: Inventory, me: HostEntry, local: dict | None = None) -> tuple[list[str], list[OutRule]]:
+    """(input rules, output rules) the host's other roles need. The relay role: HTTPS and the
+    certificate challenge in, the tunnel from main only; out: root to the key release through the
+    tunnel, the tunnel's own packets to main, and pgBackRest (user postgres) to the backup store
+    once a repository is in the inventory. local: the answers kept on this host (link.py)."""
+    if "relay" not in me.roles or inv.tunnel is None or inv.relay is None:
+        return [], []
+    from .link import main_ipv4
+    t, port = inv.tunnel, inv.key_release_port
+    main = main_ipv4(inv, local or {})
+    inp = ['tcp dport { 80, 443 } accept comment "relay: HTTPS, and HTTP for the certificate challenge only"']
+    out = [OutRule((f'meta skuid 0 ip daddr {t.client_address} tcp dport {port} accept comment "key release on main"',),
+                   f"root may reach the key release on main (Tang) at {t.client_address}:{port}, inside the tunnel: "
+                   "it unlocks the relay's data volume after a boot.")]
+    if main:
+        inp.append(f'ip saddr {main} udp dport {t.udp_port} accept comment "tunnel from main"')
+        out.append(OutRule((f'ip daddr {main} udp sport {t.udp_port} accept comment "tunnel to main"',),
+                           f"The tunnel's own packets (WireGuard, from UDP {t.udp_port}) may reach main's address.",
+                           (("UDP", t.udp_port, "tunnel to main (replies; to main's IPv4 only)"),)))
+    if inv.relay.backup_repository is not None:
+        b = inv.relay.backup_repository
+        out.append(OutRule(('meta skuid "postgres" tcp dport 443 accept comment "pgBackRest to the backup store"',),
+                           f"pgBackRest (user postgres) may reach the backup store over HTTPS (TCP 443, {b.endpoint}).",
+                           (("TCP", 443, "the backup store (postgres)"),)))
+    return inp, out
 
 
 def _set(items) -> str:
@@ -102,7 +140,7 @@ def late_replies_rule(inv: Inventory, me: HostEntry) -> OutRule:
                    "does, so those always reach the log.")
 
 
-def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRule]:
+def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool, local: dict | None = None) -> list[OutRule]:
     """Everything this host may send, in order. Policy drop; the last rules log and reject."""
     port = inv.alerts.smtp_port
     v4 = [r for r in dns.PUBLIC_RESOLVERS if ":" not in r]
@@ -110,6 +148,7 @@ def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRul
     rules = [
         OutRule(('oif "lo" accept',),
                 "Traffic inside this host (loopback, also to its own addresses) is allowed."),
+        *([relay_first_rules()] if "relay" in me.roles else []),
         OutRule(("ct state established,related accept",),
                 "Replies to connections this host accepted (SSH) and to the ones allowed below, with their "
                 "ICMP errors, are allowed."),
@@ -156,7 +195,7 @@ def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRul
         rules.append(OutRule((f"meta skuid 0 ip daddr {METADATA_V4} tcp dport 80 accept",),
                              f"cloud-init (root) may ask the provider's metadata service at {METADATA_V4} on TCP 80 "
                              "when it starts at boot."))
-    rules += role_rules(inv, me)[1]
+    rules += role_rules(inv, me, local)[1]
     rules.append(OutRule((f'limit rate {DROP_LOG_RATE}/minute burst 10 packets log prefix "{DROP_LOG}" level info '
                           "flags skuid",
                           f'counter name "{DROP_COUNTER}" reject with icmpx type admin-prohibited'),
@@ -169,7 +208,11 @@ def output_rules(inv: Inventory, me: HostEntry, cloud_init: bool) -> list[OutRul
 
 def inbound_ports(inv: Inventory, me: HostEntry) -> list[tuple]:
     """(protocol, port, purpose) the provider's firewall must let in. The roles add theirs."""
-    return [("TCP", 22, "SSH"), ("ICMP and ICMPv6", None, "ping, ICMP errors, IPv6 neighbour discovery")]
+    ports = [("TCP", 22, "SSH"), ("ICMP and ICMPv6", None, "ping, ICMP errors, IPv6 neighbour discovery")]
+    if "relay" in me.roles and inv.tunnel is not None:
+        ports += [("TCP", 80, "the relay's certificate challenge (Let's Encrypt)"), ("TCP", 443, "the relay (HTTPS)"),
+                  ("UDP", inv.tunnel.udp_port, "tunnel from main (from main's IPv4 only)")]
+    return ports
 
 
 def _port_lines(entries) -> list[str]:
@@ -201,8 +244,8 @@ def provider_lines(inv: Inventory, me: HostEntry) -> list[str]:
     ]
 
 
-def render(inv: Inventory, me: HostEntry, cloud_init: bool = False) -> str:
-    inp, _ = role_rules(inv, me)
+def render(inv: Inventory, me: HostEntry, cloud_init: bool = False, local: dict | None = None) -> str:
+    inp, _ = role_rules(inv, me, local)
     lines = [
         "#!/usr/sbin/nft -f",
         f"# Written by hostctl (base role) for {me.name}. Do not edit: the next run replaces it.",
@@ -229,7 +272,7 @@ def render(inv: Inventory, me: HostEntry, cloud_init: bool = False) -> str:
         "\t}",
         "\tchain output {",
         "\t\ttype filter hook output priority filter; policy drop;",
-        *[f"\t\t{line}" for r in output_rules(inv, me, cloud_init) for line in r.nft],
+        *[f"\t\t{line}" for r in output_rules(inv, me, cloud_init, local) for line in r.nft],
         "\t}",
         "}",
     ]
@@ -256,13 +299,13 @@ def dropped_count(host: Host) -> int | None:
 
 
 def changes(host: Host, inv: Inventory, me: HostEntry, nft_installed: bool, pending: list,
-            cloud_init: bool = False, before: Change | None = None) -> list[Change]:
+            cloud_init: bool = False, before: Change | None = None, local: dict | None = None) -> list[Change]:
     """The firewall change of this run, if any. `pending` receives True when a rule set is loaded
     that still needs the outside confirmation before it becomes the boot rule set. `before` (the
     units switched off because the rules leave them nothing to reach) runs inside the firewall
     step, after nft has accepted the new rule set and before it is loaded; with no firewall
     change it is a step of its own."""
-    text = render(inv, me, cloud_init)
+    text = render(inv, me, cloud_init, local)
     current = _read(host, RULES_FILE)
     loaded = nft_installed and table_loaded(host)
     if current == text and loaded:
@@ -279,8 +322,11 @@ def changes(host: Host, inv: Inventory, me: HostEntry, nft_installed: bool, pend
     if before:
         what += f"; before loading it, {before.what}"
     sentences = ["outbound, policy drop; each rule in one sentence:",
-                 *[f"  - {r.says}" for r in output_rules(inv, me, cloud_init)]]
+                 *[f"  - {r.says}" for r in output_rules(inv, me, cloud_init, local)]]
     detail = "\n".join(sentences) + "\n" + (diff.rstrip("\n") or text.rstrip("\n"))
+    if local:
+        from .link import redact
+        detail = redact(detail, inv, local)
     return [Change(what, do, detail=detail, restarts=("firewall table inet hostctl (atomic replace)",))]
 
 
@@ -302,10 +348,11 @@ def load_with_revert(host: Host, text: str, previous: str | None, before_load=No
     host.change(["nft", "-f", PENDING_FILE], "load the rule set")
 
 
-def print_rules(host: Host) -> None:
+def print_rules(host: Host, shown=lambda text: text) -> None:
+    """The loaded table; shown() removes what must not be printed (main's address, link.redact)."""
     r = host.run(["nft", "list", "table", *TABLE.split()])
     host.say("--- firewall rule set now loaded (nft list table inet hostctl)")
-    for line in (r.out if r.ok else f"(not loaded: {r.err.strip()})").splitlines():
+    for line in shown(r.out if r.ok else f"(not loaded: {r.err.strip()})").splitlines():
         host.say(line)
     t = host.run(["nft", "list", "tables"])
     others = [l.strip() for l in t.out.splitlines() if l.strip() and l.strip() != f"table {TABLE}"]

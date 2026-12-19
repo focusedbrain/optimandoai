@@ -47,9 +47,86 @@ class RenderTest(unittest.TestCase):
         # the counter every refused packet goes through, declared before the chains that name it
         self.assertIn("table inet hostctl {\n\tcounter out_dropped {\n\t\tpackets 0 bytes 0\n\t}\n\tchain input {", text)
 
-    def test_roles_add_no_rules_yet(self):
-        inv = relay_inventory()
+    def test_hosts_without_the_relay_role_get_no_role_rules(self):
+        inv = inventory()
         self.assertEqual(firewall.role_rules(inv, inv.host("out1.b3ap.com")), ([], []))
+        inv = relay_inventory()
+        self.assertEqual(firewall.role_rules(inv, inv.host("main.invalid")), ([], []))
+
+
+class RelayRulesTest(unittest.TestCase):
+    """The relay role's rules (condition 1: the relay's uid sends nothing but loopback)."""
+    MAIN = "198.51.100.77"
+
+    def text(self, backup=False):
+        from relayhost import BACKUP, relay_doc
+        from hostctl_lib.inventory import validate
+        inv = validate(relay_doc(**({"backup_repository": BACKUP} if backup else {})))
+        return firewall.render(inv, inv.host("out1.b3ap.com"), cloud_init=True, local={"main_ipv4": self.MAIN})
+
+    def test_the_relay_user_cannot_open_any_outbound_connection(self):
+        for backup in (False, True):
+            text = self.text(backup)
+            targets = [(4, SOMEWHERE4), (4, "10.77.0.2"), (4, self.MAIN), (4, "9.9.9.9"), (4, firewall.METADATA_V4),
+                       (6, SOMEWHERE6), (6, "2620:fe::fe")]
+            for family, addr in targets:
+                for proto in ("tcp", "udp"):
+                    for port in (22, 25, 53, 67, 80, 123, 443, 465, 547, 587, 4460, 5432, 7500, 51820):
+                        for state in ("new", "established", "related", "invalid"):
+                            for sport in (40000, 51820, 443):
+                                v = out(text, user="51249", proto=proto, dport=port, sport=sport, daddr=addr,
+                                        family=family, state=state, flags={"syn"})
+                                self.assertEqual(v, "reject", (backup, family, addr, proto, port, state, sport))
+                for icmp, proto in (("echo-request", "icmp"), ("echo-request", "icmpv6"), ("nd-neighbor-solicit", "icmpv6")):
+                    self.assertEqual(out(text, user="51249", proto=proto, icmp=icmp, daddr=addr, family=family), "reject")
+            # what the relay needs: loopback, to its database, nginx and the login keys
+            self.assertEqual(out(text, user="51249", proto="tcp", dport=5432, daddr="127.0.0.1", oif="lo"), "accept")
+            # the one thing root may: 443, which the relay's uid may not
+            self.assertEqual(out(text, user="root", proto="tcp", dport=443, daddr=SOMEWHERE4), "accept")
+        # the relay's rule comes right after loopback, before every rule that names no user
+        lines = [l.strip() for l in self.text().splitlines()]
+        at = lines.index('oif "lo" accept')
+        self.assertTrue(lines[at + 1].startswith("meta skuid 51249 limit rate 6/minute"))
+        self.assertTrue(lines[at + 2].startswith('meta skuid 51249 counter name "out_dropped" reject'))
+
+    def test_tunnel_key_release_and_backup(self):
+        text = self.text()
+        # inbound: HTTPS and the challenge from anywhere; the tunnel from main only
+        for port in (80, 443):
+            self.assertEqual(nftsim.verdict(text, "input", proto="tcp", dport=port, saddr=SOMEWHERE4), "accept")
+        self.assertEqual(nftsim.verdict(text, "input", proto="udp", dport=51820, saddr=self.MAIN), "accept")
+        self.assertEqual(nftsim.verdict(text, "input", proto="udp", dport=51820, saddr=SOMEWHERE4), "drop")
+        # outbound: root to the key release inside the tunnel; nobody else, nowhere else
+        self.assertEqual(out(text, user="root", proto="tcp", dport=7500, daddr="10.77.0.2"), "accept")
+        self.assertEqual(out(text, user="www-data", proto="tcp", dport=7500, daddr="10.77.0.2"), "reject")
+        self.assertEqual(out(text, user="root", proto="tcp", dport=7500, daddr=SOMEWHERE4), "reject")
+        # the tunnel's own packets (no user: the kernel sends them) to main only
+        self.assertEqual(out(text, proto="udp", sport=51820, dport=40001, daddr=self.MAIN), "accept")
+        self.assertEqual(out(text, proto="udp", sport=51820, dport=40001, daddr=SOMEWHERE4), "reject")
+        # pgBackRest (postgres) reaches 443 only with a repository in the inventory
+        self.assertEqual(out(text, user="postgres", proto="tcp", dport=443, daddr=SOMEWHERE4), "reject")
+        self.assertEqual(out(self.text(True), user="postgres", proto="tcp", dport=443, daddr=SOMEWHERE4), "accept")
+        # nginx answers on 80 and 443, never opens a connection itself
+        self.assertEqual(out(text, user="www-data", proto="tcp", dport=443, daddr=SOMEWHERE4), "reject")
+        # late replies of the web server are dropped like sshd's; its first packet out (SYN) is logged
+        self.assertEqual(out(text, user="root", proto="tcp", sport=443, dport=50000, daddr=SOMEWHERE4,
+                             flags={"ack", "fin"}, state="invalid"), "drop")
+
+    def test_main_address_only_with_the_answer_kept_on_the_host(self):
+        from relayhost import relay_doc
+        from hostctl_lib import link
+        from hostctl_lib.inventory import validate
+        inv = validate(relay_doc())
+        me = inv.host("out1.b3ap.com")
+        text = firewall.render(inv, me)
+        self.assertNotIn("51820 accept", text)            # nothing to name the tunnel's source by yet
+        text = firewall.render(inv, me, local={"main_ipv4": self.MAIN})
+        shown = link.redact(text, inv, {"main_ipv4": self.MAIN})
+        self.assertNotIn(self.MAIN, shown)
+        self.assertIn(f"ip saddr {link.MAIN_IPV4_SHOWN} udp dport 51820", shown)
+        lines = firewall.provider_lines(inv, me)
+        self.assertIn("  UDP 51820: tunnel from main (from main's IPv4 only)", lines)
+        self.assertNotIn(self.MAIN, "\n".join(lines))
 
     def test_every_outbound_rule_has_one_plain_sentence(self):
         inv = inventory()
