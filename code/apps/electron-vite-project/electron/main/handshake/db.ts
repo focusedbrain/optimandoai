@@ -12,7 +12,7 @@
  */
 
 import { deleteHandshakeKeys, ensureHybridKeyStoreSchema } from './hybridKeyStore'
-import { ensurePeerKeyPinSchema } from './peerKeyPins'
+import { backfillPeerKeyColumnsFromPins, ensurePeerKeyPinSchema } from './peerKeyPins'
 import { ensurePrivacyRecordSchema } from './privacyRecord'
 import { parsePolicyToMode, serializePolicyForDb, type AiProcessingMode } from '../../../../../packages/shared/src/handshake/policyUtils'
 import type {
@@ -1754,6 +1754,8 @@ export function migrateHandshakeTables(db: any, options?: { freezeAtVersion?: nu
   ensureHybridKeyStoreSchema(db)
   // Handshake v4 key pins on the handshakes row (same reason).
   ensurePeerKeyPinSchema(db)
+  // Rows pinned before the pin also filled peer_x25519 / peer_mlkem768 get them from the pin.
+  backfillPeerKeyColumnsFromPins(db)
   // Privacy record (notice/terms versions and hashes, write-once) on the handshakes row (same reason).
   ensurePrivacyRecordSchema(db)
 

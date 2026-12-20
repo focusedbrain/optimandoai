@@ -62,11 +62,11 @@ export function acceptPrivacyRefusalMessage(detail: string): string {
     'The handshake is not active. Ask the other side to correct their privacy information, then revoke this request and send a new one.'
   )
 }
-import { pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
+import { peerKeyColumnsFromKem, pinPeerKeys, repinPeerKemKeys, rotatePeerSigKeys, setHandshakeV4Local } from './peerKeyPins'
 import { recordHandshakePrivacy, recordHandshakePrivacyBlocks } from './privacyRecord'
 import { offeringKindOf } from './privacyBlock'
 import { logHandshakeKeyBinding } from './keyBindingDebug'
-import { getNextStateAfterInboundContextSync } from './contextSyncActiveGate'
+import { getNextStateAfterInboundContextSync, missingPeerKeys, PEER_KEYS_MISSING, peerKeysMissingMessage } from './contextSyncActiveGate'
 export { getNextStateAfterInboundContextSync }
 import { getP2PConfig } from '../p2p/p2pConfig'
 import { registerHandshakeWithRelay } from '../p2p/relaySync'
@@ -85,25 +85,6 @@ function mapCapsuleTypeToHandshake(type: string): 'handshake-initiate' | 'handsh
     case 'context_sync': return 'handshake-context-sync'
     default: throw new Error(`Cannot map capsule_type "${type}" to handshake type`)
   }
-}
-
-/** Accept capsule may carry key agreement fields at top level or nested (relay / transport). */
-function extractAcceptCapsuleSenderKeyMaterial(capsuleObj: Record<string, any>): {
-  senderX25519: string | null
-  senderMlkem768: string | null
-} {
-  const pick = (o: any, k: string): string | null => {
-    if (!o || typeof o !== 'object') return null
-    const v = o[k]
-    return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null
-  }
-  let senderX25519 = pick(capsuleObj, 'sender_x25519_public_key_b64')
-  let senderMlkem768 = pick(capsuleObj, 'sender_mlkem768_public_key_b64')
-  if (!senderX25519) senderX25519 = pick(capsuleObj?.capsule, 'sender_x25519_public_key_b64')
-  if (!senderMlkem768) senderMlkem768 = pick(capsuleObj?.capsule, 'sender_mlkem768_public_key_b64')
-  if (!senderX25519) senderX25519 = pick(capsuleObj?.payload, 'sender_x25519_public_key_b64')
-  if (!senderMlkem768) senderMlkem768 = pick(capsuleObj?.payload, 'sender_mlkem768_public_key_b64')
-  return { senderX25519, senderMlkem768 }
 }
 
 /**
@@ -426,28 +407,25 @@ export function processHandshakeCapsule(
       ? capsuleObj.p2p_auth_token.trim()
       : null
 
-  let senderX25519: string | null
-  let senderMlkem768: string | null
-  if (input.capsuleType === 'handshake-accept') {
-    const ext = extractAcceptCapsuleSenderKeyMaterial(capsuleObj)
-    senderX25519 = ext.senderX25519
-    senderMlkem768 = ext.senderMlkem768
-    console.log('[HANDSHAKE-ACCEPT-RECV] Keys extracted from accept capsule:', {
-      x25519: senderX25519?.substring(0, 20) || 'NULL',
-      mlkem: senderMlkem768?.substring(0, 20) || 'NULL',
-      capsuleKeys: Object.keys(capsuleObj || {}).filter(
-        (k) => k.includes('x25519') || k.includes('mlkem') || k.includes('MLKEM'),
-      ),
+  // The sender's X25519 and ML-KEM-768 public keys arrive only as the verified core's kem_keys
+  // (first contact: initiate and accept). The flat sender_x25519_public_key_b64 /
+  // sender_mlkem768_public_key_b64 fields are not part of a v4 core, so they are never read here.
+  // Own capsules (v4.own: the acceptor ingesting the accept it sent) carry this side's keys: not peer keys.
+  let senderX25519: string | null = null
+  let senderMlkem768: string | null = null
+  if ((input.capsuleType === 'handshake-initiate' || input.capsuleType === 'handshake-accept') && v4?.peerKeys && !v4.own) {
+    const cols = peerKeyColumnsFromKem(v4.peerKeys.kem_keys)
+    senderX25519 = cols.peer_x25519_public_key_b64
+    senderMlkem768 = cols.peer_mlkem768_public_key_b64
+  }
+  if (input.capsuleType === 'handshake-initiate' || input.capsuleType === 'handshake-accept') {
+    console.log('[HANDSHAKE-KEYS-RECV] Peer keys from the verified core:', {
+      handshake_id: input.handshake_id,
+      capsuleType: input.capsuleType,
+      own: v4?.own === true,
+      x25519: senderX25519 ? 'present' : 'absent',
+      mlkem768: senderMlkem768 ? 'present' : 'absent',
     })
-  } else {
-    senderX25519 =
-      typeof capsuleObj?.sender_x25519_public_key_b64 === 'string' && capsuleObj.sender_x25519_public_key_b64.trim().length > 0
-        ? capsuleObj.sender_x25519_public_key_b64.trim()
-        : null
-    senderMlkem768 =
-      typeof capsuleObj?.sender_mlkem768_public_key_b64 === 'string' && capsuleObj.sender_mlkem768_public_key_b64.trim().length > 0
-        ? capsuleObj.sender_mlkem768_public_key_b64.trim()
-        : null
   }
 
   const tx = db.transaction(() => {
@@ -464,6 +442,10 @@ export function processHandshakeCapsule(
         if (profileRes.ok && profileRes.record.same_principal && record.same_principal !== true) {
           record = { ...record, same_principal: true }
         }
+      }
+      const missingOnInitiate = missingPeerKeys(record)
+      if (missingOnInitiate.length > 0) {
+        throw new Error(`${PEER_KEYS_MISSING}: initiate carries no ${missingOnInitiate.join(', ')} key`)
       }
       insertHandshakeRecord(db, record, formationMeta)
       if (v4) {
@@ -489,6 +471,12 @@ export function processHandshakeCapsule(
       if (v4 && handshakeRecord!.local_role === 'acceptor') {
         // v4 chains are per sender: on the acceptor, the received chain stays at the initiate.
         record = { ...record, last_capsule_hash_received: handshakeRecord!.last_capsule_hash_received }
+      }
+      // Either row must hold both peer keys from here on: the initiator from this accept, the
+      // acceptor from the initiate it consented to. Without them the handshake is refused now.
+      const missingOnAccept = missingPeerKeys(record)
+      if (missingOnAccept.length > 0) {
+        throw new Error(`${PEER_KEYS_MISSING}: after accept the ${record.local_role} row lacks ${missingOnAccept.join(', ')}`)
       }
       updateHandshakeRecord(db, record)
       // H2: the acceptor's block, verified in verifyInboundV4 (signed accept core only). Kept on
@@ -701,6 +689,21 @@ export function processHandshakeCapsule(
   } catch (txErr: any) {
     const errMsg: string = txErr?.message ?? String(txErr)
     console.error('[HANDSHAKE] atomic_transaction error:', errMsg, txErr)
+
+    if (errMsg.startsWith(PEER_KEYS_MISSING)) {
+      const missing = errMsg.match(/(x25519|mlkem768)/g) ?? ['x25519', 'mlkem768']
+      recordHandshakeStepIssue(input.handshake_id, 'peer_keys', peerKeysMissingMessage([...new Set(missing)]))
+      try {
+        insertAuditLogEntry(db, buildDenialAuditEntry(input, ReasonCode.INTERNAL_ERROR, 'peer_keys', durationMs))
+      } catch { /* audit must not mask */ }
+      return {
+        success: false,
+        reason: ReasonCode.INTERNAL_ERROR,
+        failedStep: 'peer_keys',
+        detail: errMsg,
+        pipelineDurationMs: durationMs,
+      }
+    }
 
     const isCommitmentMismatch = errMsg.includes('CONTEXT_COMMITMENT_MISMATCH')
     const isIngestionFailure = errMsg.includes('Context commitment') ||
@@ -1154,13 +1157,16 @@ function buildContextSyncRecord(
 ): HandshakeRecord {
   const nextState = getNextStateAfterInboundContextSync(existing, input.seq)
   if (nextState === HS.ACTIVE) {
-    if (!existing.peer_x25519_public_key_b64?.trim() || !existing.peer_mlkem768_public_key_b64?.trim()) {
-      console.error('[HANDSHAKE] CRITICAL: Handshake ACTIVE but missing peer BEAP keys!', {
+    // Hard gate: a handshake never becomes ACTIVE without both peer keys. The throw rolls the
+    // transaction back (state stays ACCEPTED) and the caller records a visible step issue.
+    const missing = missingPeerKeys(existing)
+    if (missing.length > 0) {
+      console.error('[HANDSHAKE] ACTIVE refused: peer keys missing', {
         handshakeId: existing.handshake_id,
         localRole: existing.local_role,
-        hasPeerX25519: !!existing.peer_x25519_public_key_b64?.trim(),
-        hasPeerMlkem: !!existing.peer_mlkem768_public_key_b64?.trim(),
+        missing,
       })
+      throw new Error(`${PEER_KEYS_MISSING}: ${missing.join(', ')}`)
     }
   }
   const cpTok = inboundPeerP2pAuthTokenUpdate(existing, input)

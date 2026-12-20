@@ -82,10 +82,19 @@ export function createHandshakeTestDb() {
           return { changes: 1 }
         }
         if (/UPDATE handshakes SET peer_sig_kid = \?, peer_sig_keys = \?, peer_kem_kid = \?, peer_kem_keys = \?/i.test(sql)) {
-          const [sk, sks, kk, kks, id] = positional
+          // The pin also fills the two peer key columns (peerKeyPins.pinPeerKeys).
+          const [sk, sks, kk, kks, px, pm, id] = positional
           const e = handshakes.get(id)
           if (!e || e.peer_sig_kid) return { changes: 0 }
-          handshakes.set(id, { ...e, peer_sig_kid: sk, peer_sig_keys: sks, peer_kem_kid: kk, peer_kem_keys: kks })
+          handshakes.set(id, {
+            ...e,
+            peer_sig_kid: sk,
+            peer_sig_keys: sks,
+            peer_kem_kid: kk,
+            peer_kem_keys: kks,
+            peer_x25519_public_key_b64: px,
+            peer_mlkem768_public_key_b64: pm,
+          })
           return { changes: 1 }
         }
         if (/UPDATE handshakes SET peer_sig_kid = \?, peer_sig_keys = \? WHERE handshake_id = \? AND peer_sig_kid = \?/i.test(sql)) {
@@ -96,10 +105,10 @@ export function createHandshakeTestDb() {
           return { changes: 1 }
         }
         if (/UPDATE handshakes SET peer_kem_kid = \?, peer_kem_keys = \?/i.test(sql)) {
-          const [kk, kks, id] = positional
+          const [kk, kks, px, pm, id] = positional
           const e = handshakes.get(id)
           if (!e || !e.peer_sig_kid) return { changes: 0 }
-          handshakes.set(id, { ...e, peer_kem_kid: kk, peer_kem_keys: kks })
+          handshakes.set(id, { ...e, peer_kem_kid: kk, peer_kem_keys: kks, peer_x25519_public_key_b64: px, peer_mlkem768_public_key_b64: pm })
           return { changes: 1 }
         }
         // Named-parameter call: single object arg

@@ -9,10 +9,17 @@
  * The peer signer pin is write-once: pinPeerKeys only fills an empty pin. A later key change is a
  * rotation (refresh with next_sig_keys + sig_next), applied by rotatePeerSigKeys under the old pin.
  *
+ * The peer KEM pin also fills peer_x25519_public_key_b64 and peer_mlkem768_public_key_b64 (the
+ * same two public keys, standard base64). Since v4 these keys reach this side only as the core's
+ * kem_keys: the flat sender_x25519_public_key_b64 / sender_mlkem768_public_key_b64 fields are not
+ * on the wire. Everything that asks "does this handshake have the peer's keys" (the ACTIVE gate,
+ * the composer's recipient list, the internal sandbox list) reads those two columns, so they are
+ * written wherever the KEM pin is written, never apart from it.
+ *
  * Columns are added idempotently on every open (migrateHandshakeTables), not by a versioned
  * migration, because the ledger handle is frozen at schema v74 while it is the active DB.
  */
-import type { KemPublicKeysJson, SignerPublicKeysJson } from '@repo/wr-crypto'
+import { decodeKemPublicKeys, type KemPublicKeysJson, type SignerPublicKeysJson } from '@repo/wr-crypto'
 
 const PIN_COLUMNS = [
   'peer_sig_kid',
@@ -98,6 +105,21 @@ export function setHandshakeV4Local(
 
 export type PinResult = 'pinned' | 'same' | 'conflict' | 'no_row'
 
+/** The peer's X25519 and ML-KEM-768 public keys, standard base64, as the two row columns hold them. */
+export interface PeerKeyColumns {
+  peer_x25519_public_key_b64: string
+  peer_mlkem768_public_key_b64: string
+}
+
+/** Row columns from a KEM key set (base64url JSON). Throws on a malformed set (sizes are checked). */
+export function peerKeyColumnsFromKem(k: KemPublicKeysJson): PeerKeyColumns {
+  const keys = decodeKemPublicKeys(k)
+  return {
+    peer_x25519_public_key_b64: Buffer.from(keys.x25519).toString('base64'),
+    peer_mlkem768_public_key_b64: Buffer.from(keys.mlkem768).toString('base64'),
+  }
+}
+
 /**
  * Pin the peer's key sets from a verified initiate or accept. Fills an empty pin only; an existing
  * pin with the same signer kid is 'same', a different one is 'conflict' (nothing written).
@@ -108,12 +130,22 @@ export function pinPeerKeys(
   k: { sig_kid: string; sig_keys: SignerPublicKeysJson; kem_kid: string; kem_keys: KemPublicKeysJson },
 ): PinResult {
   ensurePeerKeyPinSchema(db)
+  const cols = peerKeyColumnsFromKem(k.kem_keys)
   const res = db
     .prepare(
-      `UPDATE handshakes SET peer_sig_kid = ?, peer_sig_keys = ?, peer_kem_kid = ?, peer_kem_keys = ?
+      `UPDATE handshakes SET peer_sig_kid = ?, peer_sig_keys = ?, peer_kem_kid = ?, peer_kem_keys = ?,
+         peer_x25519_public_key_b64 = ?, peer_mlkem768_public_key_b64 = ?
        WHERE handshake_id = ? AND peer_sig_kid IS NULL`,
     )
-    .run(k.sig_kid, JSON.stringify(k.sig_keys), k.kem_kid, JSON.stringify(k.kem_keys), handshakeId) as { changes: number }
+    .run(
+      k.sig_kid,
+      JSON.stringify(k.sig_keys),
+      k.kem_kid,
+      JSON.stringify(k.kem_keys),
+      cols.peer_x25519_public_key_b64,
+      cols.peer_mlkem768_public_key_b64,
+      handshakeId,
+    ) as { changes: number }
   if (res.changes === 1) return 'pinned'
   const cur = getHandshakePins(db, handshakeId)
   if (!cur) return 'no_row'
@@ -137,9 +169,55 @@ export function rotatePeerSigKeys(
 /** KEM rotation: a verified later capsule carrying kem_keys re-pins the peer's KEM set. */
 export function repinPeerKemKeys(db: any, handshakeId: string, k: { kem_kid: string; kem_keys: KemPublicKeysJson }): void {
   ensurePeerKeyPinSchema(db)
-  db.prepare('UPDATE handshakes SET peer_kem_kid = ?, peer_kem_keys = ? WHERE handshake_id = ? AND peer_sig_kid IS NOT NULL').run(
-    k.kem_kid,
-    JSON.stringify(k.kem_keys),
-    handshakeId,
+  const cols = peerKeyColumnsFromKem(k.kem_keys)
+  db.prepare(
+    `UPDATE handshakes SET peer_kem_kid = ?, peer_kem_keys = ?, peer_x25519_public_key_b64 = ?, peer_mlkem768_public_key_b64 = ?
+     WHERE handshake_id = ? AND peer_sig_kid IS NOT NULL`,
+  ).run(k.kem_kid, JSON.stringify(k.kem_keys), cols.peer_x25519_public_key_b64, cols.peer_mlkem768_public_key_b64, handshakeId)
+}
+
+/**
+ * Rows pinned before the pin filled the two key columns (handshakes formed from v4 until this fix)
+ * get them from their pinned KEM set: the verified keys the peer published, nothing new. Only empty
+ * columns are filled. Idempotent; runs on every open (migrateHandshakeTables).
+ */
+export function backfillPeerKeyColumnsFromPins(db: any): { filled: number; failed: number } {
+  let rows: Array<{ handshake_id: string; peer_kem_keys: string }>
+  try {
+    rows = db
+      .prepare(
+        `SELECT handshake_id, peer_kem_keys FROM handshakes
+         WHERE peer_kem_keys IS NOT NULL AND peer_kem_keys <> ''
+           AND (peer_x25519_public_key_b64 IS NULL OR peer_x25519_public_key_b64 = ''
+             OR peer_mlkem768_public_key_b64 IS NULL OR peer_mlkem768_public_key_b64 = '')`,
+      )
+      .all() as Array<{ handshake_id: string; peer_kem_keys: string }>
+  } catch {
+    return { filled: 0, failed: 0 }
+  }
+  let filled = 0
+  let failed = 0
+  const update = db.prepare(
+    `UPDATE handshakes SET
+       peer_x25519_public_key_b64 = CASE WHEN peer_x25519_public_key_b64 IS NULL OR peer_x25519_public_key_b64 = '' THEN ? ELSE peer_x25519_public_key_b64 END,
+       peer_mlkem768_public_key_b64 = CASE WHEN peer_mlkem768_public_key_b64 IS NULL OR peer_mlkem768_public_key_b64 = '' THEN ? ELSE peer_mlkem768_public_key_b64 END
+     WHERE handshake_id = ?`,
   )
+  for (const r of rows) {
+    const kem = parse<KemPublicKeysJson>(r.peer_kem_keys)
+    try {
+      if (!kem) throw new Error('unreadable KEM pin')
+      const cols = peerKeyColumnsFromKem(kem)
+      update.run(cols.peer_x25519_public_key_b64, cols.peer_mlkem768_public_key_b64, r.handshake_id)
+      filled++
+    } catch (e: any) {
+      failed++
+      console.error('[HANDSHAKE DB] peer key columns: KEM pin unreadable, handshake must be re-established', {
+        handshake_id: r.handshake_id,
+        error: e?.message ?? String(e),
+      })
+    }
+  }
+  if (filled > 0 || failed > 0) console.log('[HANDSHAKE DB] peer key columns filled from KEM pins:', { filled, failed })
+  return { filled, failed }
 }

@@ -14,6 +14,8 @@ import type { ContextBlockForCommitment } from './contextCommitment'
 import type { ContextBlockInput } from './types'
 import { getHandshakeRecord, updateHandshakeContextSyncPending, updateHandshakeContextSyncEnqueued } from './db'
 import { getContextStoreByHandshake } from './db'
+import { missingPeerKeys, peerKeysMissingMessage } from './contextSyncActiveGate'
+import { recordHandshakeStepIssue } from './handshakeStepIssues'
 import { buildContextSyncCapsuleWithContent } from './capsuleBuilder'
 import { commitSentV4, emitHandshakeV4 } from './outboundV4'
 import { enqueueOutboundCapsule, processOutboundQueue, logProcessOutboundQueueFailure } from './outboundQueue'
@@ -403,8 +405,15 @@ export function completePendingContextSyncs(db: any, session: SSOSession | undef
         // If we had already received their context_sync (seq>=1), we can now transition to ACTIVE
         const record = getHandshakeRecord(db, row.handshake_id)
         if (record && record.last_seq_received >= 1 && record.last_seq_sent >= 1) {
-          db.prepare("UPDATE handshakes SET state = 'ACTIVE' WHERE handshake_id = ?").run(row.handshake_id)
-          console.log(`[Vault] Handshake ACTIVE (roundtrip complete):`, row.handshake_id)
+          // Same hard gate as buildContextSyncRecord: never ACTIVE without both peer keys.
+          const missing = missingPeerKeys(record)
+          if (missing.length > 0) {
+            console.error('[Vault] ACTIVE refused: peer keys missing', { handshake_id: row.handshake_id, missing })
+            recordHandshakeStepIssue(row.handshake_id, 'peer_keys', peerKeysMissingMessage(missing))
+          } else {
+            db.prepare("UPDATE handshakes SET state = 'ACTIVE' WHERE handshake_id = ?").run(row.handshake_id)
+            console.log(`[Vault] Handshake ACTIVE (roundtrip complete):`, row.handshake_id)
+          }
         }
       } else {
         console.warn(`[Vault] Context sync failed for ${row.handshake_id}:`, result.reason)

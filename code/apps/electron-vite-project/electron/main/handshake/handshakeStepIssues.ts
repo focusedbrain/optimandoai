@@ -20,6 +20,8 @@ export type HandshakeStepName =
   | 'post_accept'
   /** H2: the initiator refused a received accept because its privacy block is invalid. */
   | 'accept_privacy'
+  /** The peer's X25519 / ML-KEM-768 public keys are missing: the handshake must not become ACTIVE. */
+  | 'peer_keys'
 
 export interface HandshakeStepIssue {
   step: HandshakeStepName
