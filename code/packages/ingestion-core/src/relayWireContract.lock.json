@@ -2,7 +2,7 @@
   "version": 5,
   "files": {
     "packages/ingestion-core/src/relayWireContract.ts": "957151a9e02ebb780da17de12d9a8f89a9aaab2fc2af54f57c7309608e621fd6",
-    "packages/coordination-service/src/server.ts": "66b256bfc88ef2c976fe399fa3d0b07fcb86be61e618d5e15399d9f6bf47b152",
+    "packages/coordination-service/src/server.ts": "ff801b373682028b5f45f35861e7882793626f1c65265ddad13eae71849eeb73",
     "packages/coordination-service/src/wsManager.ts": "a897e27799142fc434d90a01e3089b443a0ce68f99c5afa0489c65120c20d7c4",
     "packages/coordination-service/src/auth.ts": "47b29b5aace010c1ee3e265726651f38ccabb74f93ca8712f7192b7878988dfa",
     "packages/coordination-service/src/rateLimiter.ts": "46b38b77d2cec3c1b2970316c06f4e072f71f42b0a79a5afcbb90affe74bfcf0",
@@ -10,11 +10,11 @@
     "packages/coordination-service/src/p2pSignal.ts": "0ede2889d507e5847541c7c81144dc243dee4b0f001eec3f1f09fa615822b601",
     "packages/coordination-service/src/handshakeRegistry.ts": "01ec875f2f75f3a66066a47d2c3b109f37b777afc088d632df1dfd0e7006a21e",
     "packages/coordination-service/src/pairingCodeRegistry.ts": "be8dc42d344b44ee4090f4bca5821cd55ba60a43b4c8d47876103b2fb85b1b37",
-    "packages/coordination-service/src/config.ts": "2917b6401d30a00216378431b275106119740cb9e592dd7484f08d64b5500f47"
+    "packages/coordination-service/src/config.ts": "b918fcb1c8e86da25789c4b8ce42203df66d364c259e2029241e6b0a2de786c4"
   },
   "contract_tests": "445422ec8054c93bb67bd2d03196a40714fe00fbaf4ef4cc6e0e8a6b75fc3a6e",
   "decision": {
-    "reason": "connection handling only: no route, field, frame or client-visible version changed",
+    "reason": "connection limits set above what clients send; no route, field, frame or client-visible version changed",
     "version": 5
   }
 }

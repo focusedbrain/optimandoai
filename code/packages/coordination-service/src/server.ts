@@ -38,7 +38,7 @@ import {
 } from './handshakeRegistry.js'
 import { createWsManager } from './wsManager.js'
 import { logContainedFailure } from './containedFailure.js'
-import { createConnectionLog, endAfterCloseWait } from './wsConnections.js'
+import { WS_LIMITS, closeConnection, createConnectionLog, endAfterCloseWait } from './wsConnections.js'
 import { createHealth } from './health.js'
 import {
   P2P_SIGNAL_MAX_BODY_BYTES,
@@ -1417,9 +1417,15 @@ export async function createServer(config: CoordinationConfig): Promise<{
     server = http.createServer(handler)
   }
 
+  const wsLimits = { ...WS_LIMITS, ...config.ws_limits }
+  const logConnection = createConnectionLog()
+  /** Open sockets that are not signed in. */
+  const notSignedIn = new Set<import('ws').WebSocket>()
+
   const wss = new WebSocketServer({
     server,
     path: '/beap/ws',
+    maxPayload: wsLimits.maxPayloadBytes,
     // U+0000 in the device id (a looked-up and stored field) is refused at the upgrade with 400 (F6).
     verifyClient: (info, done) => {
       const q = new URL(info.req.url ?? '/', 'ws://relay.invalid').searchParams
@@ -1427,11 +1433,14 @@ export async function createServer(config: CoordinationConfig): Promise<{
         done(false, 400, 'Bad Request')
         return
       }
+      if (notSignedIn.size >= wsLimits.maxNotSignedIn) {
+        logConnection('WS not accepted: too many connections waiting for sign-in')
+        done(false, 503, 'Service Unavailable')
+        return
+      }
       done(true)
     },
   })
-
-  const logConnection = createConnectionLog()
 
   const onConnection = async (ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> => {
     const url = new URL(req.url ?? '/', 'ws://relay.invalid')
@@ -1440,21 +1449,25 @@ export async function createServer(config: CoordinationConfig): Promise<{
     // (where proxies and access logs keep it) is refused, whatever else the request carries; there
     // is no second way in. The URL is never logged.
     if (url.searchParams.has('token') || url.searchParams.has('access_token')) {
-      ws.close(WS_CLOSE_TOKEN_IN_URL, 'token_in_url_refused: send the token in the Authorization header')
+      closeConnection(ws, WS_CLOSE_TOKEN_IN_URL, 'token_in_url_refused: send the token in the Authorization header')
       return
     }
     const token = auth.extractBearerToken(req.headers.authorization)
 
     if (!token) {
-      ws.close(4001, 'Unauthorized')
+      closeConnection(ws, 4001, 'Unauthorized')
       return
     }
 
-    const identity = await auth.validateOidcToken(token)
+    const signInTimer = setTimeout(() => {
+      logConnection('WS sign-in took too long')
+      closeConnection(ws, 1013, 'Try Again Later')
+    }, wsLimits.signInTimeoutMs)
+    const identity = await auth.validateOidcToken(token).finally(() => clearTimeout(signInTimer))
     // The socket may have closed in the meantime; only an open one is registered.
     if (ws.readyState !== ws.OPEN) return
     if (!identity) {
-      ws.close(4001, 'Unauthorized')
+      closeConnection(ws, 4001, 'Unauthorized')
       return
     }
 
@@ -1463,10 +1476,11 @@ export async function createServer(config: CoordinationConfig): Promise<{
         current: wsManager.getConnectedCount(),
         limit: config.max_connections,
       })
-      ws.close(1013, 'Try Again Later')
+      closeConnection(ws, 1013, 'Try Again Later')
       return
     }
 
+    notSignedIn.delete(ws)
     log.info('WS connected', { userId: identity.userId, deviceId })
 
     ws.on('pong', () => wsManager.onPong(ws))
@@ -1623,10 +1637,12 @@ export async function createServer(config: CoordinationConfig): Promise<{
       logConnection('WS connection ended with an error')
       endAfterCloseWait(ws)
     })
+    notSignedIn.add(ws)
+    ws.once('close', () => notSignedIn.delete(ws))
     onConnection(ws, req).catch((err) => {
       logContainedFailure('ws_connection', err)
       try {
-        ws.close(1011, 'Internal error')
+        closeConnection(ws, 1011, 'Internal error')
       } catch {
         /* already closed */
       }

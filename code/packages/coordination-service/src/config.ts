@@ -3,6 +3,7 @@
  * Load from environment variables.
  */
 
+import type { WsLimits } from './wsConnections.js'
 import { loadPgConnectionConfig, RelayDatabaseConfigError, type PgConnectionConfig } from './pgConfig.js'
 import { loadRoutingKeys, RoutingKeyError, type RoutingKeys } from './emailRoute.js'
 
@@ -31,6 +32,8 @@ export interface CoordinationConfig {
   capsule_retention_days: number
   ws_heartbeat_interval: number
   max_connections: number
+  /** Replaces single WebSocket limits (WS_LIMITS); not read from the environment. */
+  ws_limits?: Partial<WsLimits>
   /** Session TTL in seconds — handshakes older than this are purged. */
   session_ttl_seconds: number
 }
