@@ -2,7 +2,7 @@
   "version": 5,
   "files": {
     "packages/ingestion-core/src/relayWireContract.ts": "957151a9e02ebb780da17de12d9a8f89a9aaab2fc2af54f57c7309608e621fd6",
-    "packages/coordination-service/src/server.ts": "261e4b8c436f4555a84a3a777dd23367fd5af81853a01e2e043dcb5eda8b8554",
+    "packages/coordination-service/src/server.ts": "66b256bfc88ef2c976fe399fa3d0b07fcb86be61e618d5e15399d9f6bf47b152",
     "packages/coordination-service/src/wsManager.ts": "a897e27799142fc434d90a01e3089b443a0ce68f99c5afa0489c65120c20d7c4",
     "packages/coordination-service/src/auth.ts": "47b29b5aace010c1ee3e265726651f38ccabb74f93ca8712f7192b7878988dfa",
     "packages/coordination-service/src/rateLimiter.ts": "46b38b77d2cec3c1b2970316c06f4e072f71f42b0a79a5afcbb90affe74bfcf0",
@@ -14,7 +14,7 @@
   },
   "contract_tests": "445422ec8054c93bb67bd2d03196a40714fe00fbaf4ef4cc6e0e8a6b75fc3a6e",
   "decision": {
-    "reason": "Store failures contained: log lines added to contained WebSocket failures; a failure while a WebSocket connection is set up closes that socket with the standard 1011 instead of an unhandled rejection. No route, field, error code, frame or limit of a working relay changed.",
+    "reason": "connection handling only: no route, field, frame or client-visible version changed",
     "version": 5
   }
 }

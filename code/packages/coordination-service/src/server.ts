@@ -38,6 +38,7 @@ import {
 } from './handshakeRegistry.js'
 import { createWsManager } from './wsManager.js'
 import { logContainedFailure } from './containedFailure.js'
+import { createConnectionLog, endAfterCloseWait } from './wsConnections.js'
 import { createHealth } from './health.js'
 import {
   P2P_SIGNAL_MAX_BODY_BYTES,
@@ -1430,8 +1431,10 @@ export async function createServer(config: CoordinationConfig): Promise<{
     },
   })
 
+  const logConnection = createConnectionLog()
+
   const onConnection = async (ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> => {
-    const url = new URL(req.url ?? '/', `wss://${req.headers.host ?? 'localhost'}`)
+    const url = new URL(req.url ?? '/', 'ws://relay.invalid')
     const deviceId = url.searchParams.get('device_id') || 'default'
     // Decision D-B: the login token travels only in the Authorization header. A token in the URL
     // (where proxies and access logs keep it) is refused, whatever else the request carries; there
@@ -1448,6 +1451,8 @@ export async function createServer(config: CoordinationConfig): Promise<{
     }
 
     const identity = await auth.validateOidcToken(token)
+    // The socket may have closed in the meantime; only an open one is registered.
+    if (ws.readyState !== ws.OPEN) return
     if (!identity) {
       ws.close(4001, 'Unauthorized')
       return
@@ -1614,6 +1619,10 @@ export async function createServer(config: CoordinationConfig): Promise<{
   }
   // A failure while a connection is set up closes that socket (1011); it never ends the process.
   wss.on('connection', (ws: import('ws').WebSocket, req: http.IncomingMessage) => {
+    ws.on('error', () => {
+      logConnection('WS connection ended with an error')
+      endAfterCloseWait(ws)
+    })
     onConnection(ws, req).catch((err) => {
       logContainedFailure('ws_connection', err)
       try {
