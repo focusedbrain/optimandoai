@@ -14,7 +14,7 @@
     "@repo/ingestion-core": "workspace:*",
     "jose": "^5.2.0",
     "pg": "8.16.3",
-    "ws": "^8.18.0"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
